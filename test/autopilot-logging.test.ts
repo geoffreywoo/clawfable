@@ -713,7 +713,7 @@ describe('autopilot remote debug logging', () => {
       mocks.getPostLog.mockResolvedValue([1,2].map(i => ({ agentId: '13', tweetId: `posted-${i}`, xTweetId: `x-${i}`,
         content: `Earlier original ${i}`, format: 'observation', topic: 'startups', source: 'autopilot', action: 'posted',
         postedAt: new Date(Date.now() - i * 3 * 3600000).toISOString() })));
-      expect(await runAutopilot(agent)).toMatchObject({ action: 'skipped', reason: '2 originals confirmed this Pacific day; next action is tomorrow’s first slot.' });
+      expect(await runAutopilot(agent)).toMatchObject({ action: 'skipped', reason: 'Daily original limit (2) reached; next action is tomorrow’s first slot.' });
       expect(mocks.dispatchOriginalPost).not.toHaveBeenCalled();
       expect(mocks.postTweet).not.toHaveBeenCalled();
     });
