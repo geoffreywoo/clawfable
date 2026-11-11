@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {aiBudgetDay} from './ai-budget';
 import type {PostLogEntry} from './types';
+import {effectivePostsPerDay} from './survivability';
 
 const SLOT_MINUTES=[30,315,600,885,1170];
 function pacificInstant(day:string,minutes:number):number {
@@ -14,17 +15,23 @@ function pacificInstant(day:string,minutes:number):number {
   }
   return instant;
 }
-export function originalPostingCadence(agentId:string,originalLog:PostLogEntry[],now=Date.now()) {
+export function originalPostingCadence(agentId:string,originalLog:PostLogEntry[],now=Date.now(),postsPerDay=5) {
+  const dailyTarget=effectivePostsPerDay(Number.isFinite(postsPerDay) ? postsPerDay : 1);
+  // Keep the existing five-slot schedule unchanged. Lower-volume accounts
+  // prefer daytime slots; two/day runs near 10:00 and 19:30 Pacific.
+  const selectedMinutes=dailyTarget===1 ? [600] : dailyTarget===2 ? [600,1170]
+    : dailyTarget===3 ? [315,600,1170] : dailyTarget===4 ? SLOT_MINUTES.slice(1) : SLOT_MINUTES;
   const day=aiBudgetDay(new Date(now));
   const confirmed=[...new Map(originalLog.filter(e=>e.xTweetId && Number.isFinite(Date.parse(e.postedAt))).map(e=>[e.xTweetId,e])).values()];
   const today=confirmed.filter(e=>aiBudgetDay(new Date(e.postedAt))===day);
-  const slots=SLOT_MINUTES.map((minute,index)=>{
+  const slots=selectedMinutes.map((minute)=>{
+    const index=SLOT_MINUTES.indexOf(minute);
     const jitter=createHash('sha256').update(`${agentId}:${day}:${index}`).digest().readUInt16BE(0)%21-10;
     return pacificInstant(day,minute+jitter);
   });
   const last=Math.max(0,...confirmed.map(e=>Date.parse(e.postedAt)));
   // Missed slots can recover without clustering a backlog into one hour.
   // The independent rolling-24h cap in autopilot remains binding.
-  const nextAt=today.length>=5 ? null : Math.max(slots[today.length],last+2*3600_000);
-  return {day,confirmedOriginals:today.length,slots:slots.map(t=>new Date(t).toISOString()),due:nextAt!==null && nextAt<=now,nextAt:nextAt===null?null:new Date(nextAt).toISOString()};
+  const nextAt=today.length>=dailyTarget ? null : Math.max(slots[today.length],last+2*3600_000);
+  return {day,dailyTarget,confirmedOriginals:today.length,slots:slots.map(t=>new Date(t).toISOString()),due:nextAt!==null && nextAt<=now,nextAt:nextAt===null?null:new Date(nextAt).toISOString()};
 }

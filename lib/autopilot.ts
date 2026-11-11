@@ -1631,10 +1631,10 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
     cadenceAnchor ? `${agentId}:${cadenceAnchor}` : null,
   );
   if (durableGenerationEnabled(agent.id,settings)) {
-    const cadence=originalPostingCadence(agent.id,postLog.filter(isSuccessfulOriginalPostLogEntry));
+    const cadence=originalPostingCadence(agent.id,postLog.filter(isSuccessfulOriginalPostLogEntry),Date.now(),settings.postsPerDay);
     if(!cadence.due) return {agentId,action:repliesSent?'replied':'skipped',repliesSent,reason:cadence.nextAt
-      ? `Next original slot: ${cadence.nextAt}. ${cadence.confirmedOriginals}/5 confirmed this Pacific day.`
-      : 'Five originals confirmed this Pacific day; next action is tomorrow’s first slot.'};
+      ? `Next original slot: ${cadence.nextAt}. ${cadence.confirmedOriginals}/${cadence.dailyTarget} confirmed this Pacific day.`
+      : `${cadence.dailyTarget} originals confirmed this Pacific day; next action is tomorrow’s first slot.`};
   } else if (cadenceAnchor) {
     const elapsed = Date.now() - new Date(cadenceAnchor).getTime();
     if (elapsed < minIntervalMs) {

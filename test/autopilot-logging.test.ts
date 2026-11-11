@@ -706,6 +706,18 @@ describe('autopilot remote debug logging', () => {
       expect(mocks.getGenerationCanary).not.toHaveBeenCalled();
     });
 
+    it('honors the configured two-original daily cap in durable production without dispatching', async () => {
+      const agent = setupCanaryPosting();
+      mocks.getProtocolSettings.mockResolvedValue({ ...baseSettings, postsPerDay: 2, durableGenerationEnabled: true });
+      mocks.getQueuedTweets.mockResolvedValue([editorialTweet()]);
+      mocks.getPostLog.mockResolvedValue([1,2].map(i => ({ agentId: '13', tweetId: `posted-${i}`, xTweetId: `x-${i}`,
+        content: `Earlier original ${i}`, format: 'observation', topic: 'startups', source: 'autopilot', action: 'posted',
+        postedAt: new Date(Date.now() - i * 3 * 3600000).toISOString() })));
+      expect(await runAutopilot(agent)).toMatchObject({ action: 'skipped', reason: '2 originals confirmed this Pacific day; next action is tomorrow’s first slot.' });
+      expect(mocks.dispatchOriginalPost).not.toHaveBeenCalled();
+      expect(mocks.postTweet).not.toHaveBeenCalled();
+    });
+
     it('carries the same editorial receipt through queue admission and posting', async () => {
       const agent = setupCanaryPosting('13', false);
       const tweet = editorialTweet();

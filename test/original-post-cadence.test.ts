@@ -28,3 +28,47 @@ it('keeps local slot times correct across both daylight-saving transitions',()=>
    expect(minutes[1]).toBeGreaterThanOrEqual(305);expect(minutes[1]).toBeLessThanOrEqual(325);
  }
 });
+
+it('honors two/day with daytime slots, stable jitter and no third publication',()=>{
+ const now=Date.parse('2026-11-11T08:00:00Z');
+ const initial=originalPostingCadence('13',[],now,2);
+ expect(initial.dailyTarget).toBe(2);expect(initial.slots).toHaveLength(2);
+ expect(originalPostingCadence('13',[],now+3600000,2).slots).toEqual(initial.slots);
+ const localMinutes=initial.slots.map(slot=>{
+   const [h,m]=new Intl.DateTimeFormat('en-GB',{timeZone:'America/Los_Angeles',hour:'2-digit',minute:'2-digit'}).format(new Date(slot)).split(':').map(Number);
+   return h*60+m;
+ });
+ expect(localMinutes[0]).toBeGreaterThanOrEqual(590);expect(localMinutes[0]).toBeLessThanOrEqual(610);
+ expect(localMinutes[1]).toBeGreaterThanOrEqual(1160);expect(localMinutes[1]).toBeLessThanOrEqual(1180);
+ const log:any[]=[];
+ for(const [i,slot] of initial.slots.entries()) {
+   expect(originalPostingCadence('13',log,Date.parse(slot),2).due).toBe(true);
+   log.push({xTweetId:String(i),postedAt:slot});
+ }
+ expect(originalPostingCadence('13',log,now+23*3600000,2)).toMatchObject({due:false,nextAt:null,confirmedOriginals:2,dailyTarget:2});
+});
+it('applies a reduced target immediately even after the old daily allowance was used',()=>{
+ const now=Date.parse('2026-11-11T06:00:00Z');
+ const log:any[]=[1,2,3,4].map(i=>({xTweetId:String(i),postedAt:new Date(now-i*3600000).toISOString()}));
+ expect(originalPostingCadence('13',log,now,2)).toMatchObject({due:false,nextAt:null,confirmedOriginals:4,dailyTarget:2});
+});
+it('resets the configured cap on the next Pacific day without counting duplicate receipts',()=>{
+ const now=Date.parse('2026-11-11T08:00:00Z');
+ const prior:any={xTweetId:'prior',postedAt:'2026-11-11T05:00:00Z'};
+ const fresh=originalPostingCadence('13',[prior,prior],now,2);
+ expect(fresh).toMatchObject({confirmedOriginals:0,dailyTarget:2,due:false});
+});
+it('bounds invalid daily targets and preserves the five/day safety ceiling',()=>{
+ for(const [requested,expected] of [[0,1],[NaN,1],[Infinity,1],[12,5],[2.4,2]]) {
+   const result=originalPostingCadence('13',[],Date.parse('2026-11-11T08:00:00Z'),requested);
+   expect(result.dailyTarget).toBe(expected);expect(result.slots).toHaveLength(expected);
+ }
+});
+it('keeps two/day daytime slots correct across both daylight-saving transitions',()=>{
+ for(const day of ['2026-03-08','2026-11-01']) {
+   const result=originalPostingCadence('13',[],Date.parse(`${day}T12:00:00Z`),2);
+   const hours=result.slots.map(s=>Number(new Intl.DateTimeFormat('en-GB',{timeZone:'America/Los_Angeles',hour:'2-digit',hourCycle:'h23'}).format(new Date(s))));
+   expect(hours[0]).toBeGreaterThanOrEqual(9);expect(hours[0]).toBeLessThanOrEqual(10);
+   expect(hours[1]).toBe(19);
+ }
+});
