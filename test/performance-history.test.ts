@@ -40,6 +40,14 @@ describe('performance history evidence', () => {
     });
   });
 
+  it('recovers missing labels only from the same copy', () => {
+    const old = performance();
+    const recent = performance({ checkedAt: '2026-07-02T00:00:00Z', topic: 'general', format: 'unknown' });
+    expect(collapsePerformanceSnapshotsWithStats([old, recent]).entries[0]).toMatchObject({ topic: 'energy', format: 'hot_take' });
+    expect(collapsePerformanceSnapshotsWithStats([old, { ...recent, content: 'A new version of the post.' }]).entries[0])
+      .toMatchObject({ topic: 'general', format: 'unknown' });
+  });
+
   it('keeps manual prose as a native anchor but salvages only safe mechanics from patterned system winners', () => {
     const manual = assessHistoricalWinner(performance({
       source: 'timeline',

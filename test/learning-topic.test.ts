@@ -1,3 +1,4 @@
+import { useCurrentPortfolioFixtureDate } from './fixtures/portfolio-registry-clock';
 import { describe, expect, it } from 'vitest';
 import { buildAntiFundPortfolioContext, ANTIFUND_PORTFOLIO_COMPANIES } from '@/lib/antifund-portfolio';
 import { canonicalizeLearningTopic, isEligibleForAccountPolicyLearning } from '@/lib/learning-topic';
@@ -12,6 +13,7 @@ describe('learning topic policy', () => {
   });
 
   it('excludes random sports from Geoffrey learning while preserving qualified portfolio business posts', () => {
+    useCurrentPortfolioFixtureDate();
     const agent = { handle: 'geoffwoo' };
     const betr = ANTIFUND_PORTFOLIO_COMPANIES.find((company) => company.id === 'betr')!;
     const context = buildAntiFundPortfolioContext(betr, 'constructive_conviction');

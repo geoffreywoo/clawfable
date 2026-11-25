@@ -3,7 +3,7 @@ import { collapsePerformanceSnapshots } from './performance-history';
 import { buildPerformanceSignalBaseline, computeRelativeSpreadSignal, isMaturePerformance, type PerformanceSignalBaseline } from './performance-signals';
 import { computeActionRewards } from './virality-signals';
 
-export const PERFORMANCE_REWARD_DERIVATION_VERSION = 'mature-spread-action-2026-09-04-v1';
+export const PERFORMANCE_REWARD_DERIVATION_VERSION = 'mature-spread-action-2026-11-25-v2';
 
 /** Recompute derived rewards from measured metrics; never mutate stored evidence. */
 export function deriveMaturePerformanceReward(entry: TweetPerformance, baseline: PerformanceSignalBaseline): TweetPerformance {

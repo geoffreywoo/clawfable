@@ -52,6 +52,7 @@ vi.mock('@/lib/generation-v2', async importOriginal => {
       if (options.requestedTopic && options.requestedTopic === harness.blockedTopic) return [];
       return [{ id: options.requestedTopic ? `subject-${options.requestedTopic}` : 'subject-health', topic: options.requestedTopic || 'health', title: options.requestedTopic || 'An ordinary evening',
       summary: 'A subjective view about a quiet evening.', authorOpportunity: 'A short personal preference without invented experience.',
+      personalTopicSignals: ['paperback:train'], personalTopicSignalPremises: ['Private original premise about my commute.'],
       sourceLane: harness.network ? 'trend_aligned_exploit' : 'manual_core_exploit', evidenceMode: 'operator_opinion', evidence: [], evidenceIds: [],
       sourceDocumentIds: [], qualifiedClaimIds: [], storyClusterId: null, trendTopicId: harness.network ? 'network-health' : null,
       trendHeadline: null, sourceBrief: 'Subjective preference, no event evidence.', identityScore: .9,
@@ -196,6 +197,37 @@ describe('production original adapter', () => {
     } finally { history.mockRestore(); }
   });
 
+  it('puts comparable outcomes for the selected topic into the paid writing flow without past copy or extra calls', async () => {
+    const input = await setup();
+    const postedAt = new Date(Date.now() - 2 * 86400000).toISOString();
+    const checkedAt = new Date(Date.now() - 86400000).toISOString();
+    const tweets = await Promise.all(Array.from({ length: 6 }, (_, index) => createTweet({
+      agentId: input.agentId, type: 'original', status: 'posted', topic: 'health', xTweetId: `999000000000000${index}`,
+      scheduledAt: null, quoteTweetId: null, quoteTweetAuthor: null, format: 'observation',
+      content: index < 3 ? `Who wants the kitchen shift ${index}?` : `The kitchen has a different layout every week ${index}.`,
+    })));
+    const published = tweets.map(tweet => ({ ...tweet, postedAt }));
+    const tweetRead = vi.spyOn(storageStore, 'getTweets').mockResolvedValue(published);
+    const history = vi.spyOn(storageStore, 'getPerformanceHistory').mockResolvedValue(published.map((tweet, index) => ({
+      tweetId: tweet.id, xTweetId: tweet.xTweetId!, content: tweet.content, topic: 'health', format: 'observation',
+      source: 'manual', checkedAt, postedAt, likes: 10, retweets: index < 3 ? 5 : 1, impressions: 1000,
+      replies: 0, engagementRate: 2, wasViral: false,
+    })));
+    try {
+      expect(await generateOriginalProduction(input)).toHaveLength(1);
+      const [ideation, writing, judging] = harness.generate.mock.calls.map(([options]) => JSON.parse(options.prompt));
+      expect(harness.generate).toHaveBeenCalledTimes(3);
+      const hints = writing.context.spreadEvidence;
+      expect(hints).toHaveLength(1);
+      expect(hints[0].withShape).toEqual({ posts: 3, medianRepostsPer1000Impressions: 5 });
+      expect(ideation.sharedContext.spreadEvidence).toEqual(hints);
+      expect(judging.originalEditorialContext.spreadEvidence).toEqual(hints);
+      expect(JSON.stringify(hints)).not.toMatch(/kitchen|spread-comparison/);
+      const [subject] = input.jobSession!.job.checkpoints.subjects_ready as any[];
+      expect(subject.editorialContext.spreadEvidence[0].id).toMatch(/^spread-comparison:/);
+    } finally { tweetRead.mockRestore(); history.mockRestore(); }
+  });
+
   it('records unavailable optional topic learning and keeps the three-stage worker running', async () => {
     const history = vi.spyOn(storageStore, 'getPerformanceHistory').mockRejectedValue(new Error('analytics unavailable'));
     try {
@@ -244,6 +276,14 @@ describe('production original adapter', () => {
       type: 'original', status: 'posted' } as any];
     const result = await generateTweetBatchV2({ ...input, agentId: '13', jobSession: undefined });
     expect(result).toHaveLength(1);
+    const [ideation, writing, final] = harness.generate.mock.calls.map(([request]) => JSON.parse(request.prompt));
+    expect(ideation.subjects[0].ideaCues).toEqual({ subjectCues: [['paperback', 'train']] });
+    expect(ideation.sharedContext.groundedTakePolicy).toBe('grounded-take-1');
+    expect(ideation.sharedContext.supportedFacts).toEqual([]);
+    expect(writing.context.voiceExamples).toEqual(ideation.sharedContext.voiceExamples);
+    expect(writing.idea).not.toHaveProperty('authorReason');
+    for (const payload of [ideation, writing, final]) expect(JSON.stringify(payload)).not.toContain('Private original premise');
+    for (const payload of [writing, final]) expect(payload).not.toHaveProperty('ideaCues');
     expect(result[0].assessmentReceipt).toMatchObject({
       policyVersion: ORIGINAL_EDITORIAL_POLICY_VERSION,
       criticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION,

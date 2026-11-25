@@ -1,6 +1,6 @@
 import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION } from './original-editorial-policy';
 import {
-  buildGenerationBriefsV2, prioritizeCurrentInterestBriefsV2, normalizeIdeaCandidatesV2,
+  buildGenerationBriefsV2, prioritizeCurrentInterestBriefsV2, normalizeIdeaCandidatesV2, originalIdeaCues,
   normalizeDraftContentV2, preflightDraft, qualifyOriginalDrafts,
   sourceDocumentsForBrief, briefForIdea, getGenerationPolicyVersions, countRejections, finalizeTrace, isStoryEditoriallyQualifiedV2,
   type GenerateTweetBatchV2Input, type GenerationBriefV2, type DraftEvaluation,
@@ -27,7 +27,7 @@ import type { RankedPublishingCandidate } from './publishing-candidate';
 import { claimEditorialSteeringForJob, completeEditorialSteeringJob, type EditorialSteeringGuidance } from './editorial-steering';
 import { selectApprovedEditExamples } from './learning-loop';
 import { buildOriginalRepetitionContext } from './original-repetition';
-import { buildEditorialTopicOutcomeLearning } from './editorial-topic-learning';
+import { buildEditorialTopicOutcomeLearning, editorialTopicOutcomePriorFor, type EditorialTopicOutcomeLearning } from './editorial-topic-learning';
 
 export const ORIGINAL_PRODUCTION_VERSION = 'simple-original-4';
 type Subject = GenerationBriefV2 & { editorialContext: OriginalEditorialContext };
@@ -126,7 +126,8 @@ export async function generateOriginalProduction(input: GenerateTweetBatchV2Inpu
       const liveStories = await getStoryClusters(input.agentId, 200);
       if (required.some(subject => subject.storyClusterId && !liveStories.some(story => story.id === subject.storyClusterId && isStoryEditoriallyQualifiedV2(story) && !story.blockReason))) throw new Error('stale_evidence');
     };
-    const prepareSubjects = async (briefs: GenerationBriefV2[], preservePackets = false, steering: EditorialSteeringGuidance[] = []): Promise<Subject[]> => {
+    const prepareSubjects = async (briefs: GenerationBriefV2[], preservePackets = false, steering: EditorialSteeringGuidance[] = [],
+      learning?: EditorialTopicOutcomeLearning | null): Promise<Subject[]> => {
         const hasFrozenContext = (brief: GenerationBriefV2) => preservePackets && (brief as Subject).editorialContext
           && ['original-editorial-context-2', 'original-editorial-context-3'].includes((brief as Subject).editorialContext.contextVersion);
         const [attestation, performance] = await Promise.all([
@@ -152,6 +153,7 @@ export async function generateOriginalProduction(input: GenerateTweetBatchV2Inpu
               query: [brief.topic, brief.title, brief.summary].filter(Boolean).join(' '), now: Date.now(),
               viralLikesThreshold: input.analysis?.engagementPatterns?.viralThreshold }) : undefined,
             verifiedEntityMentions: brief.verifiedEntityMentions, editorialSteering: steering,
+            spreadEvidence: editorialTopicOutcomePriorFor(learning, brief.topic)?.spreadEvidence,
             acceptedEdits: selectApprovedEditExamples((input.signals || []).filter(signal =>
               !['edited_before_queue', 'edited_before_post', 'taste_calibration_edit'].includes(signal.signalType)
               || signal.metadata?.acceptedEdit === true && signal.metadata?.evaluationOnly !== true
@@ -258,7 +260,7 @@ export async function generateOriginalProduction(input: GenerateTweetBatchV2Inpu
         // ordinary eligible subject pool available without a wait or paid retry.
         const preferred = topic ? build(topic).filter(qualifies) : [];
         const combined = [...preferred, ...baseline].filter((row, index, rows) => rows.findIndex(other => other.id === row.id) === index);
-        const subjects = await prepareSubjects(combined.slice(0, 2), false, steering);
+        const subjects = await prepareSubjects(combined.slice(0, 2), false, steering, topicOutcomeLearning);
         const contextIds = [...new Set(subjects.flatMap(subject => subject.editorialContext.editorialSteering?.map(row => row.id) || []))];
         const topicSelectionId = preferred.length ? steering.find(row => row.kind === 'topic' && row.topic === topic)?.id : undefined;
         // Existing receipt/status readers address this stable artifact name.
@@ -269,7 +271,9 @@ export async function generateOriginalProduction(input: GenerateTweetBatchV2Inpu
       },
       validateSubjects: validate,
       ideate: async subjects => {
-        const prompt = buildOriginalIdeationPrompt(subjects.map(s => ({ briefId: s.id, context: s.editorialContext })));
+        const prompt = buildOriginalIdeationPrompt(subjects.map(subject => ({
+          briefId: subject.id, context: subject.editorialContext, ideaCues: originalIdeaCues(subject),
+        })));
         const response = await call('idea_generation', { ...prompt, modelStack: input.modelStack,
           openAiReasoningEffort: 'medium', timeoutMs: 120_000, maxTokens: 2200, temperature: .8 });
         const raw = parseArray(response.text, 'ideas');
@@ -279,9 +283,10 @@ export async function generateOriginalProduction(input: GenerateTweetBatchV2Inpu
           voiceProfile: input.voiceProfile, recentPosts: input.recentPosts, blocks, documents, simpleContract: true,
           surface: 'original', now: new Date(session.job.createdAt).toISOString() });
         return normalized.map(idea => {
+          if (idea.generatorRankScore !== undefined) return idea;
           const original = raw.find(row => row.briefId === idea.briefId && row.publicMove === idea.publicMove);
           return { ...idea, supportingReasoning: original?.supportingReasoning || '', generatorRankScore: Number.isFinite(original?.rankScore) ? original.rankScore : 0 };
-        }).sort((a, b) => b.generatorRankScore - a.generatorRankScore || b.identityScore - a.identityScore);
+        }).sort((a, b) => (b.generatorRankScore ?? 0) - (a.generatorRankScore ?? 0) || b.identityScore - a.identityScore);
       },
       write: async (idea, subjects) => {
         const source = subjects.find(s => s.id === idea.briefId)!;

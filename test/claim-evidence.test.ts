@@ -3,6 +3,15 @@ import { assessClaimEvidence } from '@/lib/claim-evidence';
 import { assessGeneratedWritingPatterns, scoreWritingPatternReuse } from '@/lib/writing-patterns';
 
 describe('claim evidence', () => {
+  it('recognizes a hypothetical role in copy and refuses to use it as evidence of actual work history', () => {
+    const conditional = 'If I ran a restaurant, I would rent a robot dishwasher by the glass.';
+    expect(assessClaimEvidence(conditional).issue).toBeNull();
+    expect(assessClaimEvidence('I ran a restaurant with a robot dishwasher.', [conditional]))
+      .toMatchObject({ hasPersonalExperienceClaim: true, personalExperienceSupported: false });
+    expect(assessClaimEvidence(conditional.replace('by the glass.', 'because we tested the machine.')))
+      .toMatchObject({ hasPersonalExperienceClaim: true, personalExperienceSupported: false });
+  });
+
   it('allows an explicit forecast horizon without waiving other invented numbers', () => {
     const forecast = assessClaimEvidence(
       'i think within 12 months AI teams will be the default',

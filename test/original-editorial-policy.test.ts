@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { normalizeIdeaCandidatesV2, preflightDraft, qualifyContinuousOriginalDrafts, originalReturnComparisonTexts, type GenerateTweetBatchV2Input } from '@/lib/generation-v2';
 import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, isCurrentOriginalEditorialDecision, originalEditorialPreflightBlockers } from '@/lib/original-editorial-policy';
 import { EDITORIAL_DIMENSIONS, EDITORIAL_HARD_BLOCKERS, type EditorialAssessment } from '@/lib/editorial-contract';
+import { GROUNDED_TAKE_POLICY_VERSION } from '@/lib/grounded-take-policy';
 import { buildSubjectPacket } from '@/lib/subject-packet';
 import { buildOriginalEditorialContext } from '@/lib/original-editorial-context';
 import { getGeneratedPublishIssue } from '@/lib/generation-origin';
@@ -225,6 +226,27 @@ describe('continuous original editorial decision', () => {
     expect(getGeneratedPublishIssue(selected[0], { agentId: '13', accountHandle: 'geoffwoo' })).toBeNull();
     expect(call.mock.calls[0][1].system).toContain('Do not demand a forecast');
     expect(call.mock.calls[0][1].system).not.toContain('frontierLead');
+  });
+
+  it.each([true, false])('resolves tied approvals using the voice, substance and shareability of marked takes (marked %s)', async marked => {
+    const { input, evaluations, assessments, call } = fixture([.85, .85, .85]);
+    if (marked) input.originalEditorialContext!.groundedTakePolicy = GROUNDED_TAKE_POLICY_VERSION;
+    else delete input.originalEditorialContext!.groundedTakePolicy;
+    // Same underlying preference. The loudest version has weak voice and
+    // substance; the flat version has little interest or originality.
+    evaluations[0].draft.content = 'networking is dead. agree or disagree?';
+    evaluations[1].draft.content = 'a quiet dinner sounds nice.';
+    evaluations[2].draft.content = 'i would trade the whole reception for dinner with one person i came to see.';
+    Object.assign(assessments[0].dimensions.voice, { score: .35 });
+    Object.assign(assessments[0].dimensions.substance, { score: .4 });
+    Object.assign(assessments[0].dimensions.interest, { score: .99 });
+    Object.assign(assessments[0].dimensions.originality, { score: .95 });
+    Object.assign(assessments[2].dimensions.originality, { score: .85 });
+    const [selected] = await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] });
+    expect(selected.draftCandidateId).toBe(marked ? 'draft-2' : 'draft-0');
+    expect(selected.judgeScore).toBe(.85);
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(call.mock.calls[0][1].system.includes('the line a knowledgeable reader might quote')).toBe(marked);
   });
 
   it.each(EDITORIAL_HARD_BLOCKERS)('rejects %s even at a perfect editorial score', async blocker => {

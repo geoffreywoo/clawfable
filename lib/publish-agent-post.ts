@@ -17,6 +17,7 @@ import { readJsonObjectBody } from '@/lib/request-validation';
 import { mediaForOperatorTweet } from '@/lib/antihunter-media';
 import { hasOperatorXBudget } from '@/lib/antihunter-x-budget';
 import { isOperatorManagedAgent } from '@/lib/operator-management';
+import { checkManualOriginalDispatch, OriginalDispatchPendingError } from '@/lib/original-post-dispatch';
 
 // Shared by the authenticated web route and the trusted local operator CLI.
 // Callers must establish account ownership before entering this service.
@@ -78,6 +79,9 @@ export async function publishAgentPost(
       || existingTweet?.replyConversationId
       || null;
     isReply = existingTweet?.type === 'reply' || Boolean(effectiveReplyToId);
+    if (isReply && !effectiveReplyToId) {
+      return NextResponse.json({ error: 'This reply needs an X post to reply to.', code: 'reply_target_required' }, { status: 422 });
+    }
     const generationOriginIssue = existingTweet
       ? getGeneratedPublishIssue(existingTweet, { accountHandle: agent.handle })
       : null;
@@ -220,6 +224,27 @@ export async function publishAgentPost(
         if (freshPolicyIssue) return NextResponse.json({ error: freshPolicyIssue, code: 'account_publish_policy' }, { status: 422 });
       }
       existingTweet = fresh;
+    }
+
+    if (!isReply) {
+      let dispatch: Awaited<ReturnType<typeof checkManualOriginalDispatch>>;
+      try {
+        dispatch = await checkManualOriginalDispatch(agent, dbTweetId, content);
+      } catch {
+        return NextResponse.json({ error: 'Could not verify the previous X dispatch. Try again shortly.',
+          code: 'original_dispatch_unavailable' }, { status: 503 });
+      }
+      if (dispatch?.kind === 'pending') {
+        return NextResponse.json({ error: new OriginalDispatchPendingError().message, code: 'original_dispatch_pending' }, { status: 409 });
+      }
+      if (dispatch?.kind === 'conflict') {
+        return NextResponse.json({ error: 'A confirmed X post conflicts with this draft. Review the original before posting again.',
+          code: 'original_dispatch_conflict' }, { status: 409 });
+      }
+      if (dispatch?.kind === 'confirmed') {
+        return NextResponse.json({ success: true, alreadyPosted: true, localTweetId: dispatch.localTweetId,
+          tweetId: dispatch.receipt.tweetId, tweetUrl: dispatch.receipt.tweetUrl });
+      }
     }
 
     if (!dbTweetId) {

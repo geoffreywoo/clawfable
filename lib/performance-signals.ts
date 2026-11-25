@@ -26,7 +26,7 @@ function finite(value: unknown): number {
   return Number.isFinite(numeric) ? Math.max(0, numeric) : 0;
 }
 
-function median(values: number[], fallback: number): number {
+export function median(values: number[], fallback: number): number {
   const sorted = values.filter(Number.isFinite).sort((left, right) => left - right);
   if (sorted.length === 0) return fallback;
   const middle = Math.floor(sorted.length / 2);
@@ -127,13 +127,13 @@ export function computeRelativeSpreadSignal(
     { value: finite(entry.engagementRate), baseline: baseline.engagementRate, weight: 0.05, direct: true, projectable: false },
     {
       value: finite(entry.quotes),
-      baseline: baseline.quotes || 1,
+      baseline: baseline.quotes ?? 0,
       weight: 0.25,
       direct: typeof entry.quotes === 'number' && baseline.quotes !== null,
     },
     {
       value: finite(entry.bookmarks),
-      baseline: baseline.bookmarks || 1,
+      baseline: baseline.bookmarks ?? 0,
       weight: 0.23,
       direct: typeof entry.bookmarks === 'number' && baseline.bookmarks !== null,
     },

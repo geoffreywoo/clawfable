@@ -22,6 +22,16 @@ const PERSONAL_EXPERIENCE_PATTERNS = [
   /^(?:personal|my|house)\s+rule\s*:/im,
 ];
 
+/** A counterfactual role with a matching conditional action asserts no work
+ * history. Mask only its verb for experience detection; keep the full text
+ * for measurements, quotes and any other personal or factual assertion. */
+export function withoutHypotheticalOperatorRole(content: string): string {
+  return content.replace(
+    /((?:^|[.!?]\s+|\n)\s*if\s+)(i|we)\s+ran(?=\s+a\s+(?:restaurant|factory|fund|business|company|startup|shop|school|hospital)\b,?\s+\2(?:['’]d|\s+would)\s+\w)/gi,
+    '$1$2 were running',
+  );
+}
+
 const SUPPORT_STOPWORDS = new Set([
   'about', 'after', 'again', 'against', 'because', 'before', 'being', 'between', 'could', 'founder',
   'from', 'have', 'into', 'just', 'more', 'owner', 'said', 'showed', 'some', 'that', 'their', 'them',
@@ -69,7 +79,8 @@ function personalClaimIsSupported(content: string, supportTexts: string[]): bool
   if (candidateTokens.size === 0) return false;
 
   for (const source of supportTexts) {
-    if (!PERSONAL_EXPERIENCE_PATTERNS.some((pattern) => pattern.test(source))) continue;
+    const sourceAssertions = withoutHypotheticalOperatorRole(source);
+    if (!PERSONAL_EXPERIENCE_PATTERNS.some((pattern) => pattern.test(sourceAssertions))) continue;
     const sourceTokens = evidenceTokens(source);
     const shared = [...candidateTokens].filter((token) => sourceTokens.has(token)).length;
     const denominator = Math.max(1, Math.min(candidateTokens.size, sourceTokens.size));
@@ -209,7 +220,8 @@ export function assessClaimEvidence(
   options: ClaimEvidenceOptions = {},
 ): ClaimEvidenceAssessment {
   const cleanSupport = supportTexts.map((text) => String(text || '').trim()).filter(Boolean);
-  const hasPersonalExperienceClaim = PERSONAL_EXPERIENCE_PATTERNS.some((pattern) => pattern.test(content));
+  const assertions = withoutHypotheticalOperatorRole(content);
+  const hasPersonalExperienceClaim = PERSONAL_EXPERIENCE_PATTERNS.some((pattern) => pattern.test(assertions));
   const personalExperienceSupported = !hasPersonalExperienceClaim || personalClaimIsSupported(content, cleanSupport);
   const allowedForecastTiming = options.allowForecastTimingNumbers
     ? forecastTimingClaims(content)

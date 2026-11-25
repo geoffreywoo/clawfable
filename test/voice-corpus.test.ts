@@ -140,6 +140,28 @@ describe('versioned voice corpus', () => {
     expect(entry?.dispositions).not.toContain('diction_anchor');
   });
 
+  it('fills only missing diction slots with attested prose and keeps its unknown labels out of topic learning', () => {
+    const history = NATIVE_TEXTS.map((_, i) => performance(i, {
+      topic: 'general', format: 'unknown', tweetId: '', isTextComplete: true,
+    }));
+    const inputs = { agentId: 'account', tweets: [], postLog: [], signals: [],
+      curation: { pinnedXTweetIds: [], blockedXTweetIds: [history[0].xTweetId], updatedAt: '' } };
+    expect(buildVoiceCorpusSnapshot({ ...inputs, history }).active).toBe(false);
+    const attestedDiction = { ids: new Set(history.map(row => row.xTweetId)), attestationId: 'owner-statement' };
+    const snapshot = buildVoiceCorpusSnapshot({ ...inputs, history, attestedDiction });
+    const selected = snapshot.entries.filter(row => row.dispositions.includes('diction_anchor'));
+    expect(snapshot.active).toBe(true);
+    expect(selected).toHaveLength(VOICE_CORPUS_MIN_ANCHORS);
+    expect(selected.every(row => row.dictionAuthorshipAttestationId === 'owner-statement'
+      && row.topic === 'general' && !row.dispositions.includes('topic_signal'))).toBe(true);
+    expect(selected.some(row => row.xTweetId === history[0].xTweetId)).toBe(false);
+    const classified = history.map((row, i) => i < 16 ? performance(i) : row);
+    const normal = buildVoiceCorpusSnapshot({ ...inputs, history: classified });
+    const mixed = buildVoiceCorpusSnapshot({ ...inputs, history: classified, attestedDiction });
+    expect(normal.active).toBe(true);
+    expect(mixed.snapshotId).toBe(normal.snapshotId);
+  });
+
   it('does not fill missing corpus capacity with uncertain authorship', () => {
     const uncertain = Array.from({ length: 60 }, (_, index) => performance(index, {
       xTweetId: `unknown-${index}`,

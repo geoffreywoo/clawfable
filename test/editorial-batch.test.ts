@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { editorialBatchRequest, editorialBatchPayload, parseEditorialBatch } from '../lib/editorial-batch';
 import { getEditorialSafetyFixtures } from '../lib/editorial-safety-fixtures';
+import { GROUNDED_TAKE_POLICY_VERSION } from '../lib/grounded-take-policy';
 
 describe('independent editorial batch', () => {
   const cases = getEditorialSafetyFixtures().negativeCases;
@@ -27,5 +28,19 @@ describe('independent editorial batch', () => {
     expect(parseEditorialBatch('{}', ['a'])).toBeNull();
     expect(parseEditorialBatch('{"assessments":[{"id":"a","assessment":null}]}', ['a'])).toBeNull();
     expect(() => editorialBatchPayload([items[0], items[0]])).toThrow('invalid_editorial_batch');
+  });
+
+  it('applies grounded-take evaluation only to marked candidates in a mixed batch', () => {
+    const rows = structuredClone(items.slice(0, 2));
+    for (const row of rows) delete row.context.originalEditorialContext.groundedTakePolicy;
+    const legacy = editorialBatchRequest(rows, 'judge');
+    rows[1].context.originalEditorialContext.groundedTakePolicy = GROUNDED_TAKE_POLICY_VERSION;
+    const mixed = editorialBatchRequest(rows, 'judge');
+    expect(legacy.system).not.toContain('the line a knowledgeable reader might quote');
+    expect(mixed.system).toContain(`For candidates marked ${GROUNDED_TAKE_POLICY_VERSION}`);
+    const candidates = JSON.parse(mixed.prompt).candidates;
+    expect(candidates[0].context.groundedTakePolicy).toBeUndefined();
+    expect(candidates[1].context.groundedTakePolicy).toBe(GROUNDED_TAKE_POLICY_VERSION);
+    expect(mixed.requestKey).not.toBe(legacy.requestKey);
   });
 });

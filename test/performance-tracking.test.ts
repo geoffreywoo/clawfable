@@ -86,6 +86,7 @@ vi.mock('@/lib/analysis', () => ({
   analyzeAccount: mocks.analyzeAccount,
 }));
 
+import * as ai from '@/lib/ai';
 import { captureFollowerSnapshotIfDue, checkPerformance, maybeReanalyze } from '@/lib/performance';
 import { TwitterActionError } from '@/lib/twitter-debug';
 
@@ -178,6 +179,53 @@ describe('performance tracking X API failures', () => {
         reason: expect.stringContaining('X performance timeline read rate limited until 2026-04-07T12:20:00.000Z'),
       }),
     );
+  });
+
+  it('retains historical classifications across later measurement checkpoints', async () => {
+    const postedAt = new Date(Date.now() - 3 * 24 * 60 * 60_000).toISOString();
+    const text = 'A newly opened factory waits for its first paying customer.';
+    const base = { xTweetId: 'external-1', content: text, postedAt, checkedAt: postedAt,
+      performanceCheckpoint: 'initial_15m', source: 'timeline', topic: 'manufacturing', format: 'observation',
+      likes: 1, retweets: 0, replies: 0, impressions: 100, quotes: 0, bookmarks: 0 };
+    mocks.getPerformanceHistory.mockResolvedValue([{ ...base, topic: 'general', format: 'unknown',
+      checkedAt: new Date(Date.parse(postedAt) + 1800_000).toISOString() }, base]);
+    mocks.getUserTimeline.mockResolvedValue([{ id: base.xTweetId, text, createdAt: postedAt, likes: 2, retweets: 1, impressions: 150 }]);
+    const classify = vi.spyOn(ai, 'generateText');
+    try {
+      expect(await checkPerformance(agent as any)).toBe(1);
+      expect(classify).not.toHaveBeenCalled();
+      expect(mocks.addPerformanceEntry).toHaveBeenCalledWith(agent.id,
+        expect.objectContaining({ format: 'observation', topic: 'manufacturing' }));
+    } finally { classify.mockRestore(); }
+  });
+
+  it('does not write another late metric checkpoint for a failed classification-only retry', async () => {
+    const postedAt = new Date(Date.now() - 4 * 24 * 60 * 60_000).toISOString();
+    const text = 'The production line sits idle until the customer signs off.';
+    mocks.getPerformanceHistory.mockResolvedValue([{ xTweetId: 'external-1', content: text, postedAt,
+      checkedAt: new Date().toISOString(), performanceCheckpoint: 'late', source: 'timeline',
+      topic: 'general', format: 'unknown', likes: 1, retweets: 0, replies: 0, quotes: 0, bookmarks: 0, impressions: 100 }]);
+    mocks.getUserTimeline.mockResolvedValue([{ id: 'external-1', text, createdAt: postedAt, likes: 1, retweets: 0 }]);
+    const classify = vi.spyOn(ai, 'generateText').mockRejectedValue(new Error('classifier unavailable'));
+    try {
+      expect(await checkPerformance(agent as any)).toBe(0);
+      expect(classify).toHaveBeenCalledOnce();
+      expect(mocks.addPerformanceEntry).not.toHaveBeenCalled();
+    } finally { classify.mockRestore(); }
+  });
+
+  it('records newly verified full text even when a classification-only retry fails', async () => {
+    const postedAt = new Date(Date.now() - 4 * 24 * 60 * 60_000).toISOString();
+    const text = 'A real customer can tell you exactly where the demo stops working.';
+    mocks.getPerformanceHistory.mockResolvedValue([{ xTweetId: 'external-2', content: text, postedAt,
+      checkedAt: new Date().toISOString(), performanceCheckpoint: 'late', source: 'timeline',
+      topic: 'general', format: 'unknown', likes: 1, retweets: 0, replies: 0, quotes: 0, bookmarks: 0, impressions: 100 }]);
+    mocks.getUserTimeline.mockResolvedValue([{ id: 'external-2', text, createdAt: postedAt, likes: 1, retweets: 0, isTextComplete: true }]);
+    const classify = vi.spyOn(ai, 'generateText').mockRejectedValue(new Error('classifier unavailable'));
+    try {
+      expect(await checkPerformance(agent as any)).toBe(1);
+      expect(mocks.addPerformanceEntry).toHaveBeenCalledWith(agent.id, expect.objectContaining({ isTextComplete: true }));
+    } finally { classify.mockRestore(); }
   });
 
   it('uses the official deep timeline only for an explicit corpus refresh', async () => {

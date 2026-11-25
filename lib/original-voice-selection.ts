@@ -21,21 +21,26 @@ function safeComposedMatch(tweet: Tweet, reference: TweetPerformance, agentId: s
     && (tweet.contentProvenance == null || tweet.contentProvenance === 'operator_written');
 }
 
-/** Select from genuine authored copy before the three-example budget is spent. */
-export function selectOriginalProductionVoiceExamples(input: {
+interface OriginalVoiceInputs {
   agentId: string; references: TweetPerformance[]; tweets: Tweet[]; drafts: DraftCandidate[];
-  attestation?: OwnerAuthorshipAttestation | null; subjectTexts: string[];
-}): OriginalVoiceExample[] {
+  attestation?: OwnerAuthorshipAttestation | null;
+}
+
+function disqualifiedReference(row: VoiceReference) {
+  return row.authorshipProvenance === 'known_clawfable_generated' || row.source === 'autopilot' || heldOutOrCopied(row)
+    || row.voiceCorpusDispositions?.some(disposition => ['mechanics_only', 'negative', 'excluded'].includes(disposition));
+}
+
+function authoredReferences(input: OriginalVoiceInputs, include: (reference: TweetPerformance) => boolean, priorConflicts: TweetPerformance[] = []): OriginalVoiceExample[] {
   const attested = input.attestation?.agentId === input.agentId
     && input.attestation.scope === 'posts_published_outside_clawfable' && input.attestation.source === 'explicit_owner_statement'
     && typeof input.attestation.id === 'string' && Boolean(input.attestation.id.trim());
   const draftTexts = new Set(input.drafts.map(draft => normalizedAuthorshipText(draft.content)));
-  const conflicting = input.references.filter(reference => reference.authorshipProvenance === 'known_clawfable_generated'
-    || reference.source === 'autopilot' || heldOutOrCopied(reference)
-    || reference.voiceCorpusDispositions?.some(disposition => ['mechanics_only', 'negative', 'excluded'].includes(disposition)));
+  const conflicting = [...input.references.filter(disqualifiedReference), ...priorConflicts];
   const conflictingIds = new Set(conflicting.map(reference => reference.xTweetId));
   const conflictingTexts = new Set(conflicting.map(reference => normalizedAuthorshipText(reference.content)));
-  const examples = input.references.flatMap(reference => {
+  return input.references.flatMap(reference => {
+    if (!include(reference)) return [];
     const row = reference as VoiceReference;
     if (row.agentId && row.agentId !== input.agentId || reference.source === 'autopilot' || reference.isTextComplete === false || reference.referenceType
       || typeof reference.xTweetId !== 'string' || !reference.xTweetId.trim() || reference.xTweetId !== reference.xTweetId.trim()
@@ -50,7 +55,23 @@ export function selectOriginalProductionVoiceExamples(input: {
       provenance: reference.authorshipProvenance || 'unknown', dispositions: reference.voiceCorpusDispositions || [],
       ...(attested ? { authorshipAttestationId: input.attestation!.id } : {}) }];
   });
-  const eligible = eligibleOriginalVoiceExamples(examples);
+}
+
+/** Only complete, external originals covered by the owner's statement can supply missing diction. */
+export function attestedUnclassifiedDictionIds(input: OriginalVoiceInputs, candidateIds: Set<string>, rawHistory: TweetPerformance[]): Set<string> {
+  // A later metrics row cannot clear a prior holdout, foreign ID or app lineage.
+  const priorConflicts = rawHistory.filter((row: VoiceReference) => disqualifiedReference(row) || row.tweetId
+    || row.draftExperimentId || row.experimentBatchId || row.agentId && row.agentId !== input.agentId
+    || row.referenceType || row.referencedTweetId || row.hasMedia);
+  const rows = authoredReferences(input, row =>
+    candidateIds.has(row.xTweetId) && row.source === 'timeline' && row.isTextComplete === true
+    && !row.hasMedia && !row.referencedTweetId && !row.tweetId && typeof row.content === 'string'
+    && row.content.length <= 800 && !/^\s*(?:RT|QT)\s+@/i.test(row.content), priorConflicts);
+  return new Set(rows.filter(row => row.authorshipAttestationId).map(row => row.id));
+}
+
+export function selectOriginalProductionVoiceExamples(input: OriginalVoiceInputs & {subjectTexts: string[]}): OriginalVoiceExample[] {
+  const eligible = eligibleOriginalVoiceExamples(authoredReferences(input, () => true));
   const anchors = eligible.map(example => ({ id: example.id, content: example.content, topic: example.topic || '' }));
   const local = new Set(selectRegisterMatchedDictionAnchors(anchors, input.subjectTexts, anchors.length).map(anchor => anchor.id));
   const crossTopic = new Set(selectCrossTopicDictionAnchors(anchors, input.subjectTexts, anchors.length).map(anchor => anchor.id));

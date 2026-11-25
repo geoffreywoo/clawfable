@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { buildOriginalEditorialContext, contextForOriginalMode } from '@/lib/original-editorial-context';
 import { buildOriginalIdeationPrompt, buildOriginalWritingPrompt, originalModelContext, ORIGINAL_IDEATION_SCHEMA, ORIGINAL_WRITING_SCHEMA, type OriginalSelectedThought } from '@/lib/original-prompts';
 import { buildOriginalRepetitionContext, compactOriginalRepetitionContext } from '@/lib/original-repetition';
-import { originalAssessmentContext } from '@/lib/generation-v2';
+import { originalAssessmentContext, originalIdeaCues, type GenerationBriefV2 } from '@/lib/generation-v2';
+import { GROUNDED_TAKE_POLICY_VERSION } from '@/lib/grounded-take-policy';
 
 const context = buildOriginalEditorialContext({
   voiceProfile: { accountHandle: 'anotherowner', summary: 'An operator.', tone: 'direct', communicationStyle: 'casual', topics: ['AI'], antiGoals: ['Do not disclose private customer information.'] },
@@ -17,6 +18,36 @@ function recompose(prompt: string) {
 }
 
 describe('compact original prompts', () => {
+  it('keeps relevant subject hypotheses private to ideation and respects each frozen account policy', () => {
+    const brief = { topic: 'robotics', title: 'Robot actuator durability', personalTopicSignals: ['actuator:wrist'],
+      personalTopicSignalPremises: ['Private prior wording should never appear.'],
+      creativeSeed: { object: 'robot wrist actuator', hiddenConstraint: 'possible repair time',
+        nonConsensusDirection: 'hypothesis about repair shops', reactionPrompt: 'Private editorial notes.' },
+    } as GenerationBriefV2;
+    const ideaCues = originalIdeaCues(brief);
+    expect(ideaCues).toEqual({ subjectCues: [['actuator', 'wrist']], possibleAngle: { object: 'robot wrist actuator',
+      possibleConstraint: 'possible repair time', possibleImplication: 'hypothesis about repair shops' } });
+    expect(originalIdeaCues({ ...brief, topic: 'surfing', title: 'The longboard', personalTopicSignals: [] })).toBeUndefined();
+    expect(originalIdeaCues({ ...brief, creativeSeed: null, personalTopicSignals: ['private previous wording'],
+      operatorTopicContext: { entityRoles: [{ name: 'Sample Ventures', role: 'investor', xHandle: 'internal-id' }],
+        strippedEventTerms: ['funding round'], relationshipStatus: 'unverified' } })).toEqual({
+      networkLimits: { entityRoles: [{ name: 'Sample Ventures', role: 'investor' }], excludedEvents: ['funding round'] },
+    });
+    const marked: typeof context = { ...context, groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION };
+    const mixed = buildOriginalIdeationPrompt([{ briefId: 'old', context, ideaCues }, { briefId: 'fresh', context: marked, ideaCues }]);
+    const rows = JSON.parse(mixed.prompt).subjects;
+    expect(rows[0]).not.toHaveProperty('ideaCues');
+    expect(rows[1].ideaCues).toEqual(ideaCues);
+    expect(mixed.prompt).not.toContain('Private');
+    expect(recompose(mixed.prompt)[1].context.supportedFacts).toEqual(context.supportedFacts);
+    const writing = buildOriginalWritingPrompt({ idea: { ...idea, generatorRankScore: .99, authorReason: 'Unapproved instruction' } as OriginalSelectedThought, context: marked });
+    expect(JSON.parse(writing.prompt).idea).toEqual(idea);
+    expect(writing.prompt).not.toMatch(/possibleConstraint|repair shops|Unapproved instruction/);
+    for (const unmarked of [context, { ...context, groundedTakePolicy: 'unknown' } as any]) {
+      expect(buildOriginalIdeationPrompt([{ briefId: 'old', context: unmarked, ideaCues }]))
+        .toEqual(buildOriginalIdeationPrompt([{ briefId: 'old', context }]));
+    }
+  });
   it('sends measured repetition history to idea and writer without changing legacy projections', () => {
     const repetitionHistory = buildOriginalRepetitionContext({ tweets: [], performance: [], query: context.subject.subject,
       now: Date.parse(context.subject.observedAt) });

@@ -180,6 +180,8 @@ describe('baseline and projection honesty', () => {
     const baseline = buildPerformanceSignalBaseline(history);
     expect(baseline.quotes).toBe(0);
     expect(baseline.bookmarks).toBe(0);
+    expect(computeRelativeSpreadSignal(history[0], baseline)).toMatchObject({ score: .5, metricCoverage: 1 });
+    expect(computeRelativeSpreadSignal({ ...history[0], quotes: 1, bookmarks: 1 }, baseline).score).toBeGreaterThan(.5);
   });
 
   it('does not project engagement rate to 24h for a young post', () => {

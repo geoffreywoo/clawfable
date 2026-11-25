@@ -1,4 +1,5 @@
-import { EDITORIAL_ASSESSMENT_SCHEMA, editorialHash, editorialPrompt, parseEditorialAssessment, type EditorialAssessment, type EditorialContext } from './editorial-contract';
+import { EDITORIAL_ASSESSMENT_SCHEMA, GROUNDED_TAKE_ASSESSMENT, editorialHash, editorialPrompt, parseEditorialAssessment, type EditorialAssessment, type EditorialContext } from './editorial-contract';
+import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import type { originalAssessmentContext } from './generation-v2';
 
 export const EDITORIAL_BATCH_VERSION = 'independent-editorial-batch-1';
@@ -28,7 +29,8 @@ export const INDEPENDENT_EDITORIAL_BATCH_INSTRUCTION = 'Each candidate has its o
 
 export function editorialBatchRequest(items: EditorialBatchItem[], model: string) {
   const empty: EditorialContext = { contentMode: 'opinion', ownerGuidance: [], supportedFacts: [], unresolvedClaims: [], voiceExamples: [], previousPremises: [] };
-  const system = `${editorialPrompt('final', empty, 'batch').system}\n${INDEPENDENT_EDITORIAL_BATCH_INSTRUCTION}`;
+  const groundedTake = items.some(item => item.context.originalEditorialContext.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION);
+  const system = `${editorialPrompt('final', empty, 'batch').system}\n${INDEPENDENT_EDITORIAL_BATCH_INSTRUCTION}${groundedTake ? ` ${GROUNDED_TAKE_ASSESSMENT}` : ''}`;
   const payload = editorialBatchPayload(items);
   return { system, prompt: JSON.stringify(payload), requestKey: editorialHash([EDITORIAL_BATCH_VERSION, model, system, payload]),
     jsonSchema: { type: 'object', additionalProperties: false, required: ['assessments'], properties: {
