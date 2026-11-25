@@ -62,6 +62,7 @@ import { computeActionRewards, computeEarlyVelocityScore } from './virality-sign
 import { assessTasteRisk } from './virality-signals';
 import type { NetworkTopicIntelligenceState } from './network-topic-intelligence';
 import { mutateRemoteValue, type CasMutation } from './kv-atomic';
+import { createSpendLedgerClient, mutateSpendLedger, readSpendLedger } from './spend-ledger-storage';
 import { isMaturePerformance } from './performance-signals';
 import { deriveMaturePerformanceRewards } from './performance-rewards';
 
@@ -220,16 +221,34 @@ async function mutateStoredValue<T, R>(
   }
 }
 
+let spendLedgerClient: ReturnType<typeof createSpendLedgerClient>;
+function remoteSpendLedger(namespace: string) {
+  if (namespace === 'spend' && process.env.KV_REST_API_URL) {
+    return spendLedgerClient ??= createSpendLedgerClient();
+  }
+  return null;
+}
+
 /** Account-owned durable operational state. Never silently use local memory in production. */
+
 export async function mutateAiOperationalState<T, R>(agentId: string, namespace: string,
   update: (current: T | null) => CasMutation<T, R>): Promise<R> {
+  const ledger = remoteSpendLedger(namespace);
+  const key = `agent:${agentId}:ai:${namespace}`;
+  if (ledger) {
+    try { return await mutateSpendLedger(ledger, key, update); }
+    finally { invalidateAllNamespaces(key); }
+  }
   if (process.env.NODE_ENV === 'production' && !await getKvClient()) throw new Error('ai_budget_storage_unavailable');
-  return mutateStoredValue(`agent:${agentId}:ai:${namespace}`, update);
+  return mutateStoredValue(key, update);
 }
 
 export async function getAiOperationalState<T>(agentId: string, namespace: string): Promise<T | null> {
+  const ledger = remoteSpendLedger(namespace);
+  const key = `agent:${agentId}:ai:${namespace}`;
+  if (ledger) return kvGet<T>(key, () => readSpendLedger<T>(ledger, key));
   if (process.env.NODE_ENV === 'production' && !await getKvClient()) throw new Error('ai_budget_storage_unavailable');
-  return kvGet<T>(`agent:${agentId}:ai:${namespace}`);
+  return kvGet<T>(key);
 }
 
 // When a real client is configured, a failed command is retried once and then
@@ -243,14 +262,13 @@ async function withClientRetry<T>(operation: () => Promise<T>): Promise<T> {
   }
 }
 
-async function kvGet<T>(key: string): Promise<T | null> {
+async function kvGet<T>(key: string, remoteRead?: () => Promise<T | null>): Promise<T | null> {
   if (isMemExpired(key)) return null;
   const cached = getCached<T>(key);
   if (cached.hit) return cached.value;
-  const client = await getKvClient();
-  const value = client
-    ? ((await withClientRetry(() => client.get(key))) as T | null)
-    : ((memStore.get(key) as T) ?? null);
+  const client = remoteRead ? null : await getKvClient();
+  const fetchRemote = remoteRead || (client ? () => client.get(key) as Promise<T | null> : null);
+  const value = fetchRemote ? await withClientRetry(fetchRemote) : ((memStore.get(key) as T) ?? null);
   setCached(key, value);
   return value;
 }
