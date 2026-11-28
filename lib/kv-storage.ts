@@ -1263,6 +1263,35 @@ export async function getQueuedTweets(agentId: string): Promise<Tweet[]> {
   return tweets.filter((t): t is Tweet => t !== null && t.status === 'queued').map(normalizeTweetRecord);
 }
 
+export async function getPersistedGenerationCandidate(
+  agentId: string,
+  candidate: Pick<Tweet, 'content' | 'generationRunId' | 'ideaId' | 'draftCandidateId'>,
+  indexed?: Tweet | null,
+): Promise<Tweet | null> {
+  if (!candidate.generationRunId?.startsWith('generation-job-') || !candidate.draftCandidateId || !candidate.ideaId) return null;
+  const namespace = `candidate-tweet:${candidate.draftCandidateId}`;
+  invalidateAllNamespaces(`agent:${agentId}:ai:${namespace}`);
+  const pointer = await getAiOperationalState<{ id: string }>(agentId, namespace);
+  if (pointer !== null && (typeof pointer.id !== 'string' || !pointer.id || (indexed && indexed.id !== pointer.id))) {
+    throw new Error('candidate_persistence_mismatch');
+  }
+  // Older indexed records may predate the per-candidate reservation. A pointer
+  // is authoritative for interrupted writes even when the list is incomplete.
+  const legacy = !pointer && indexed === undefined
+    ? (await getTweets(agentId)).find(tweet => tweet.draftCandidateId === candidate.draftCandidateId) : indexed;
+  const id = pointer?.id || legacy?.id;
+  if (!id) return null;
+  const row = await getTweet(id, { fresh: true });
+  if (!row) return null;
+  if (row.agentId !== agentId || row.id !== id || row.type !== 'original'
+    || row.generationRunId !== candidate.generationRunId || row.ideaId !== candidate.ideaId
+    || row.draftCandidateId !== candidate.draftCandidateId
+    || (row.content !== candidate.content && row.originalContent !== candidate.content)) {
+    throw new Error('candidate_persistence_mismatch');
+  }
+  return row;
+}
+
 export async function repairTweetIndexes(tweet: Tweet): Promise<void> {
   const ids = await kvLrange(KEYS.agentTweets(tweet.agentId),0,-1);
   if (!ids.map(String).includes(tweet.id)) await kvLpush(KEYS.agentTweets(tweet.agentId),tweet.id);

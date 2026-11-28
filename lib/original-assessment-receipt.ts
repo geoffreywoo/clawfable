@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { EXPIRED_ORIGINAL_RECEIPT_MESSAGE } from './source-validity';
 import type { Tweet } from './types';
 import { isCurrentOriginalEditorialDecision } from './original-editorial-policy';
 import {
@@ -72,7 +73,7 @@ export function getOriginalAssessmentReceiptIssue(candidate: ReceiptCandidate, n
     return 'Generated copy changed after assessment; reassessment is required.';
   }
   if (receipt.validUntil && (!Number.isFinite(Date.parse(receipt.validUntil)) || Date.parse(receipt.validUntil) <= now)) {
-    return 'Subject evidence expired; reassessment with current evidence is required.';
+    return EXPIRED_ORIGINAL_RECEIPT_MESSAGE;
   }
   if (!receipt.sourceCopyAssessment && !receipt.editorialDecision) return null;
   if (candidate.generationSurface !== 'original' || candidate.pipelineVersion !== 'v2'
@@ -114,7 +115,7 @@ export function getOriginalAssessmentReceiptIssue(candidate: ReceiptCandidate, n
   }
   if ((candidate.generationEvidenceReferences || []).some(reference => reference.expiresAt
     && (!Number.isFinite(Date.parse(reference.expiresAt)) || Date.parse(reference.expiresAt) <= now))) {
-    return 'Subject evidence expired; reassessment with current evidence is required.';
+    return EXPIRED_ORIGINAL_RECEIPT_MESSAGE;
   }
   return null;
 }

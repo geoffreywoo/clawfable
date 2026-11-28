@@ -3,7 +3,7 @@ import { repairTweetIndexes } from './kv-storage';
 import { durableGenerationEnabled, acknowledgeGenerationQueue, recordGenerationCanary, getGenerationCanary, getGenerationJob } from './generation-job';
 import { originalQueueBlockerReason, generationFailureDiagnostics } from './original-queue-blocker';
 import { recordEmptyQueueRun } from './generation-efficiency';
-import { dispatchOriginalPost,reconcileOriginalPostDispatch,OriginalDispatchPendingError } from './original-post-dispatch';
+import { checkManualOriginalDispatch,dispatchOriginalPost,reconcileOriginalPostDispatch,OriginalDispatchPendingError } from './original-post-dispatch';
 import { originalPostingCadence } from './original-post-cadence';
 import { recordAutopostReadyOutput } from './ai-budget';
 import { isOperatorManagedAgent, OPERATOR_MANAGED_AUTOPILOT_REASON } from './operator-management';
@@ -20,6 +20,7 @@ import type { Agent, GenerationEvidenceReference, GenerationRunTrace, Mention, P
 import {
   addLearningSignal,
   getProtocolSettings,
+  getPersistedGenerationCandidate,
   getAgent,
   updateProtocolSettings,
   getQueuedTweets,
@@ -53,6 +54,7 @@ import {
 import { generatePublishingBatchV2 } from './publishing-v2';
 import { getCommittedTweetCopyMemoryV2 } from './generation-v2';
 import { getGeneratedPublishIssue } from './generation-origin';
+import { EXPIRED_ORIGINAL_RECEIPT_MESSAGE } from './source-validity';
 import { hasCurrentOriginalAssessmentReceipt, hasCurrentProductionEditorialReceipt } from './original-assessment-receipt';
 import { getOriginalRepetitionPublishIssue, isValidOriginalRepetitionProof } from './original-repetition';
 import { editorialHash } from './editorial-contract';
@@ -3171,8 +3173,22 @@ export async function refillQueue(
         ]);
       };
       for (const item of items) {
-        const committed = admissionHistory.find(tweet=>tweet.draftCandidateId && tweet.draftCandidateId === item.draftCandidateId);
+        const durableOriginal = durableGenerationEnabled(agent.id, settings)
+          && item.generationSurface === 'original' && item.generationRunId?.startsWith('generation-job-');
+        const indexed = admissionHistory.find(tweet=>tweet.draftCandidateId && tweet.draftCandidateId === item.draftCandidateId);
+        const committed = durableOriginal ? await getPersistedGenerationCandidate(agent.id, item, indexed || null) : indexed;
         if (committed) {
+          const expiry = durableOriginal && !committed.xTweetId && committed.status !== 'posted'
+            && committed.status !== 'deleted_from_x' && getGeneratedPublishIssue(committed, { agentId: agent.id, accountHandle: agent.handle }) === EXPIRED_ORIGINAL_RECEIPT_MESSAGE;
+          if (expiry) {
+            await repairTweetIndexes(committed);
+            // A previously dispatched write must finish reconciliation before the worker advances.
+            const dispatch = await checkManualOriginalDispatch(agent, committed.id, committed.content);
+            if (dispatch && dispatch.kind !== 'confirmed') throw new OriginalDispatchPendingError();
+            if (dispatch) await acknowledgeGenerationQueue(agent.id, item.generationRunId!, true);
+            else await rejectCandidate(item, 'generated_publish_issue', EXPIRED_ORIGINAL_RECEIPT_MESSAGE);
+            continue;
+          }
           // A crash replay can find its own queued copy after another return
           // consumed the allowance. Preserve known X receipts for reconciliation.
           const repetitionIssue = committed.status === 'queued' && !committed.xTweetId
