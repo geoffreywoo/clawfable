@@ -15,6 +15,29 @@ export const getOriginalPostDispatch=(agentId:string)=>getAiOperationalState<Ori
 export class OriginalDispatchPendingError extends Error {
   constructor(){super('X publication outcome is unresolved. Reconcile the official receipt before another original write.');}
 }
+
+/** Inspect the durable writer's latest attempt after acquiring the account post lock. */
+export async function checkManualOriginalDispatch(agent: Agent, localTweetId: string | null, content: string) {
+  // Only this account has a durable original writer. A recorded dispatch still
+  // matters if an operator has since switched durable generation off.
+  const agentId = String(agent.id);
+  if (agentId !== '13') return null;
+  // A previous worker can have recorded the write while this process cached a
+  // miss. The CAS snapshot bypasses that cache; skip leaves the journal untouched.
+  const dispatch = await mutateAiOperationalState<OriginalPostDispatch | null, OriginalPostDispatch | null>(
+    agentId, NAMESPACE, current => ({ value: current, result: current, skip: true }),
+  );
+  if (!dispatch || dispatch.state === 'rejected') return null;
+  if (dispatch.state !== 'confirmed' || !dispatch.receipt?.tweetId) return { kind: 'pending' as const };
+  const dispatchedTweetId = String(dispatch.tweetId);
+  const sameDraft = localTweetId != null && String(localTweetId) === dispatchedTweetId;
+  const sameCopy = sanitizeTweetText(content) === dispatch.content;
+  if (!sameDraft && !sameCopy) return null;
+  if (!sameCopy || (localTweetId != null && !sameDraft) || String(agent.xUserId) !== String(dispatch.authorId)) {
+    return { kind: 'conflict' as const };
+  }
+  return { kind: 'confirmed' as const, receipt: dispatch.receipt, localTweetId: dispatchedTweetId };
+}
 async function confirm(agentId:string,attempt:OriginalPostDispatch,receipt:NonNullable<OriginalPostDispatch['receipt']>,confirmedAt=new Date().toISOString()) {
   return mutateAiOperationalState<OriginalPostDispatch,OriginalPostDispatch>(agentId,NAMESPACE,current=>{
     if(!current || current.id!==attempt.id) throw new OriginalDispatchPendingError();

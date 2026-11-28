@@ -10,6 +10,7 @@ import type { Agent, TweetPerformance, AgentLearnings, StyleFingerprint, Operato
 import {
   createTweet,
   getTweets,
+  getDraftCandidates,
   getPerformanceHistory,
   addPerformanceEntry,
   getLearnings,
@@ -55,7 +56,9 @@ import {
 } from './performance-signals';
 import { canonicalizeLearningTopic, isEligibleForAccountPolicyLearning } from './learning-topic';
 import { isGeoffreyAccount } from './account-taste';
-import { applyVoiceCorpusMetadata, buildVoiceCorpusSnapshot } from './voice-corpus';
+import { applyVoiceCorpusMetadata, buildVoiceCorpusSnapshot, CLASSIFICATION_PENDING } from './voice-corpus';
+import { getOwnerAuthorshipAttestation } from './owner-authorship';
+import { attestedUnclassifiedDictionIds } from './original-voice-selection';
 import { classifyAudienceVoiceComplaint } from './audience-feedback';
 import { formatActionError, getTwitterRateLimitResetAt, isInvalidTwitterCredentialError, isRateLimitTwitterError, isTransientTwitterError } from './twitter-debug';
 import { hasRecentReadEndpointFailure } from './twitter-read-backoff';
@@ -759,7 +762,8 @@ export async function checkPerformance(
 
   // Get existing performance entries to avoid re-checking
   const existing = await getPerformanceHistory(agent.id, 2000);
-  const latestByXId = latestPerformanceByXId(existing);
+  const collapsed = collapsePerformanceSnapshots(existing);
+  const latestByXId = latestPerformanceByXId(collapsed);
   const [postLog, signals, settings] = await Promise.all([
     getPostLog(agent.id, 200),
     getLearningSignals(agent.id, 500),
@@ -850,7 +854,7 @@ export async function checkPerformance(
 
   const analysis = await getAnalysis(agent.id);
   const viralThreshold = analysis?.engagementPatterns?.viralThreshold || 30;
-  const performanceBaseline = buildPerformanceSignalBaseline(collapsePerformanceSnapshots(existing));
+  const performanceBaseline = buildPerformanceSignalBaseline(collapsed);
 
   // Collect new checkpoints plus bounded classification and metric-migration
   // backlogs. Fresh snapshots let later runs move through old rows without
@@ -893,9 +897,22 @@ export async function checkPerformance(
     const isOurs = ourXIds.has(String(timelineTweet.id));
     const ourTweet = isOurs ? ourTweetMap.get(String(timelineTweet.id)) : null;
     const classification = classifications.get(String(timelineTweet.id));
-    const inferredFeatures = extractCandidateFeatureTags(timelineTweet.text, {
-      topic: ourTweet?.topic || replyLogEntry(postLog, String(timelineTweet.id))?.topic || classification?.topic || 'general',
-    });
+    const previous = latestByXId.get(String(timelineTweet.id));
+    const sameText = previous?.content === timelineTweet.text ? previous : undefined;
+    const logged = replyLogEntry(postLog, String(timelineTweet.id));
+    const format = [ourTweet?.format, logged?.format, classification?.format, sameText?.format]
+      .find(label => label && label !== 'unknown') || 'unknown';
+    const topic = [ourTweet?.topic, logged?.topic, classification?.topic, sameText?.topic]
+      .find(label => label && !['unknown', 'general'].includes(label.toLowerCase())) || 'general';
+
+    // A failed classification-only retry must not evict older posts from the bounded history.
+    const sameSourceMetadata = sameText && previous.referenceType === timelineTweet.referenceType
+      && previous.referencedTweetId === timelineTweet.referencedTweetId
+      && previous.hasMedia === timelineTweet.hasMedia && previous.isTextComplete === timelineTweet.isTextComplete;
+    if (sameSourceMetadata && format === previous.format && topic === previous.topic
+      && !directMetricBackfillIds.has(String(timelineTweet.id))
+      && !shouldTrackPerformanceCheckpoint(previous, timelineTweet.createdAt, checkedAtForRun)) continue;
+    const inferredFeatures = extractCandidateFeatureTags(timelineTweet.text, { topic });
 
     const totalEngagement = timelineTweet.likes
       + timelineTweet.retweets
@@ -905,8 +922,6 @@ export async function checkPerformance(
     const engagementRate = timelineTweet.impressions > 0
       ? Math.round((totalEngagement / timelineTweet.impressions) * 10000) / 100
       : 0;
-    const format = ourTweet?.format || replyLogEntry(postLog, String(timelineTweet.id))?.format || classification?.format || 'unknown';
-    const topic = ourTweet?.topic || replyLogEntry(postLog, String(timelineTweet.id))?.topic || classification?.topic || 'general';
     const targetAudienceSegment = ourTweet?.targetAudienceSegment || inferAudienceSegment(timelineTweet.text, topic);
     const promptStrategy = ourTweet?.promptStrategy || inferPromptStrategy({
       creativeLane: ourTweet?.creativeLane,
@@ -1138,15 +1153,26 @@ export async function buildLearnings(agent: Agent, options: { backfillAudienceFe
     return emptyLearnings;
   }
 
-  const voiceCorpusSnapshot = buildVoiceCorpusSnapshot({
-    agentId: agent.id,
-    accountHandle: agent.handle,
-    history,
-    tweets: allTweets,
-    postLog,
-    signals,
-    curation: manualExampleCuration,
-  });
+  const corpusInput = { agentId: agent.id, accountHandle: agent.handle, history, tweets: allTweets,
+    postLog, signals, curation: manualExampleCuration };
+  let voiceCorpusSnapshot = buildVoiceCorpusSnapshot(corpusInput);
+  if (!voiceCorpusSnapshot.active) {
+    const candidates = voiceCorpusSnapshot.entries.filter(entry => entry.provenance === 'timeline_unmatched'
+      && entry.exclusionReasons.length === 1 && entry.exclusionReasons[0] === CLASSIFICATION_PENDING);
+    if (candidates.length) {
+      const attestation = await getOwnerAuthorshipAttestation(agent.id).catch(() => null);
+      if (attestation) {
+        // A failed lineage read cannot establish authorship. Ordinary learning still has its primary corpus.
+        const drafts = await getDraftCandidates(agent.id, 1000).catch(() => null);
+        if (drafts) {
+          const ids = attestedUnclassifiedDictionIds({ agentId: agent.id, references: history,
+            tweets: allTweets, drafts, attestation }, new Set(candidates.map(entry => entry.xTweetId)), rawHistory);
+          if (ids.size) voiceCorpusSnapshot = buildVoiceCorpusSnapshot({ ...corpusInput,
+            attestedDiction: { ids, attestationId: attestation.id } });
+        }
+      }
+    }
+  }
   await saveVoiceCorpusSnapshot(agent.id, voiceCorpusSnapshot);
   history = applyVoiceCorpusMetadata(history, voiceCorpusSnapshot);
 

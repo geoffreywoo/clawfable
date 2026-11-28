@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { founderBrief, founderDraft, founderIdea } from './fixtures/founder-critic-execution';
 import { claimGenerationJob, GenerationJobSession } from '@/lib/generation-job';
 
@@ -348,7 +348,12 @@ const storyClusters = researchTopics.map(([topic, entity, title, summary], index
 }));
 
 describe('generateTweetBatchV2 integration', () => {
+  afterEach(() => vi.useRealTimers());
   beforeEach(() => {
+    // Keep the fixture's August 2 evidence inside its real 24-hour window.
+    // Native timers still run provider timeouts and rejected promises normally.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-08-02T02:00:00Z'));
     vi.clearAllMocks();
     mocks.durableState.clear();
     mocks.generateOriginalProduction.mockReset();

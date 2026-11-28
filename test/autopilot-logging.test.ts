@@ -1,3 +1,4 @@
+import { useCurrentPortfolioFixtureDate } from './fixtures/portfolio-registry-clock';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { editorialTweet } from './fixtures/original-editorial-receipt';
 import type { PostLogEntry, Tweet, TweetPerformance } from '../lib/types';
@@ -2123,6 +2124,7 @@ describe('autopilot remote debug logging', () => {
   });
 
   it('keeps a qualified Betr live-development draft eligible while standing promotion stays narrow', async () => {
+    useCurrentPortfolioFixtureDate();
     const portfolioDraft = {
       ...validQueuedTweet,
       ...currentGeoffreyCertification,
@@ -2186,6 +2188,7 @@ describe('autopilot remote debug logging', () => {
   });
 
   it('quarantines stale non-priority conviction drafts without teaching a negative company lesson', async () => {
+    useCurrentPortfolioFixtureDate();
     const elevenLabsDraft = {
       ...validQueuedTweet,
       ...currentGeoffreyCertification,

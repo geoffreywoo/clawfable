@@ -7,6 +7,14 @@ export const ORIGINAL_EDITORIAL_CRITIC_VERSION = 'original-editorial-critic-1';
 export const ORIGINAL_EDITORIAL_QUALITY_THRESHOLD = 0.75;
 export const ORIGINAL_EDITORIAL_THRESHOLD = ORIGINAL_EDITORIAL_QUALITY_THRESHOLD;
 
+/** Only break an exact editorial tie. An off-voice or hollow provocation cannot
+ * win solely from an inflated audience-interest score. All inputs are already
+ * recorded in the assessment, and none is a separate qualification threshold. */
+export function groundedTakeTieBreak(assessment: EditorialAssessment): number {
+  const { voice, substance, interest, originality } = assessment.dimensions;
+  return Math.min(voice.score, substance.score, interest.score, originality.score);
+}
+
 export function originalEditorialPreflightBlockers(codes: string[]): EditorialHardBlocker[] {
   return [...new Set(codes.flatMap((code): EditorialHardBlocker[] => {
     // Broad certainty is a writing heuristic, not evidence of invented experience.

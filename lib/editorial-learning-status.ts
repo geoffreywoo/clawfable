@@ -79,6 +79,7 @@ function jobReport(job: GenerationJob, tweets: Tweet[]) {
         }),
         authoredVoicePolicy: context.authoredVoicePolicy === 'authored-voice-primary-1' ? context.authoredVoicePolicy : null,
       } : {}),
+      ...(Array.isArray(context.spreadEvidence) ? { spreadComparisonIds: rowIds(context.spreadEvidence) } : {}),
       steeringIds: rowIds(context.editorialSteering),
       acceptedEditSignalIds: Array.isArray(context.acceptedEdits) ? strings(context.acceptedEdits.map((row: unknown) => object(row)?.signalId)) : [],
       topicOutcomeLearning: topicPrior(subject.topicOutcomeLearning) }];

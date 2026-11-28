@@ -44,14 +44,15 @@ function mergeEntries(primary: TweetPerformance, secondary: TweetPerformance): T
     ? (primary.postedAt || secondary.postedAt)
     : secondary.postedAt;
 
+  const sameCopy = primary.content === secondary.content;
   return {
     ...secondary,
     ...primary,
     tweetId: primary.tweetId || secondary.tweetId,
     xTweetId: primary.xTweetId || secondary.xTweetId,
     content: primary.content || secondary.content,
-    format: primary.format !== 'unknown' ? primary.format : secondary.format,
-    topic: (primary.topic && primary.topic !== 'general' && primary.topic !== 'unknown') ? primary.topic : secondary.topic,
+    format: sameCopy && (!primary.format || primary.format === 'unknown') ? secondary.format : primary.format,
+    topic: sameCopy && (!primary.topic || ['general', 'unknown'].includes(primary.topic.toLowerCase())) ? secondary.topic : primary.topic,
     hook: primary.hook || secondary.hook,
     tone: primary.tone || secondary.tone,
     specificity: primary.specificity || secondary.specificity,

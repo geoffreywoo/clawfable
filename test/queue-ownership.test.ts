@@ -1,3 +1,4 @@
+import { useCurrentPortfolioFixtureDate } from './fixtures/portfolio-registry-clock';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createAgent,
@@ -82,6 +83,7 @@ describe('queue ownership route guard', () => {
   });
 
   it('preserves canonical portfolio provenance when an operator edits a qualified sports-adjacent draft', async () => {
+    useCurrentPortfolioFixtureDate();
     const agent = await createAgent({
       handle: 'portfolio-edit-qualified',
       name: 'Geoff Woo',

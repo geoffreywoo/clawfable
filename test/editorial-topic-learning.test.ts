@@ -46,6 +46,48 @@ describe('mature topic outcome learning', () => {
     expect(build({ tweets: [...tweets].reverse(), performance: [...performance, projectedEarly, laterLow, earlierHigh].reverse() })).toEqual(result);
   });
 
+  it('compares the median repost rate within a topic using distinct published originals', () => {
+    const tweets = Array.from({ length: 8 }, (_, index) => original(index, 'robotics', {
+      content: index < 4 ? `Will robots work the kitchen shift ${index}?` : `The kitchen has a different layout on each shift ${index}.`,
+    }));
+    const performance = tweets.map((tweet, index) => measurement(tweet, index < 4 ? 1 : 10000, {
+      impressions: index < 4 ? 1000 : 10000, retweets: index < 4 ? [4, 6, 8, 300][index] : 10,
+      wasViral: index >= 4, hook: 'prediction', structure: 'list',
+    }));
+    const topic = (rows: TweetPerformance[]) => build({ tweets, performance: rows }).topics[0];
+    const comparisons = topic([...performance, ...performance]).spreadEvidence!;
+    // Every post is one line, so only the difference in openings qualifies.
+    expect(comparisons).toHaveLength(1);
+    expect(comparisons[0]).toMatchObject({
+      id: expect.stringMatching(/^spread-comparison:/), shape: expect.stringMatching(/^question/),
+      withShape: { posts: 4, medianRepostsPer1000Impressions: 7 },
+      otherShapes: { posts: 4, medianRepostsPer1000Impressions: 1 },
+    });
+    expect(JSON.stringify(comparisons)).not.toMatch(/kitchen|prediction|list/);
+    expect(topic([...performance].reverse()).spreadEvidence).toEqual(comparisons);
+    // Neither a single viral outlier nor a larger raw repost count on more impressions sets the recommendation.
+    expect(topic(performance.map((row, index) => ({ ...row, retweets: index < 3 ? 1 : row.retweets }))).spreadEvidence).toBeUndefined();
+    const splitTopics = tweets.map((tweet, index) => ({ ...tweet, topic: index < 4 ? 'robots' : 'labor' }));
+    expect(build({ tweets: splitTopics, performance }).topics.every(prior => !prior.spreadEvidence)).toBe(true);
+  });
+
+  it('omits sparse, low-exposure and noncomparable text without manufacturing a writing recommendation', () => {
+    const tweets = Array.from({ length: 6 }, (_, index) => original(index, 'health', {
+      content: index < 3 ? `Who would take the late shift ${index}?` : `I put the last shift on the calendar ${index}.`,
+    }));
+    const rows = tweets.map((tweet, index) => measurement(tweet, 10, { retweets: index < 3 ? 10 : 1 }));
+    const ambiguous = { ...rows[0], hasMedia: true };
+    expect(build({ tweets, performance: [...rows, ambiguous] }).topics[0].spreadEvidence).toBeUndefined();
+    expect(build({ tweets, performance: [ambiguous, ...rows] }).topics[0].spreadEvidence).toBeUndefined();
+    for (const change of [{ impressions: 0 }, { impressions: 99 }, { hasMedia: true }, { isTextComplete: false },
+      { content: 'Unrelated copy for another post.' }, { referenceType: 'quoted' as const },
+      { voiceCorpusDispositions: ['negative'] as TweetPerformance['voiceCorpusDispositions'] },
+      { checkedAt: iso(Date.parse(rows[0].postedAt) + 2 * 3_600_000) }]) {
+      const changed = [{ ...rows[0], ...change }, ...rows.slice(1), ...Array(10).fill(rows[1])];
+      expect(build({ tweets, performance: changed }).topics[0].spreadEvidence, JSON.stringify(change)).toBeUndefined();
+    }
+  });
+
   it('requires five distinct mature originals and two topic posts, with neutral cold start', () => {
     const { tweets, performance } = fixture();
     expect(build({ performance: Array(20).fill(performance[0]) }).topics).toEqual([]);

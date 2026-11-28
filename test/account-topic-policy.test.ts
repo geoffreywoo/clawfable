@@ -1,3 +1,4 @@
+import { useCurrentPortfolioFixtureDate } from './fixtures/portfolio-registry-clock';
 import { describe, expect, it } from 'vitest';
 import {
   ACCOUNT_TOPIC_POLICY_VERSION,
@@ -32,6 +33,7 @@ describe('account topic policy', () => {
   });
 
   it('allows sports-adjacent portfolio companies only for a company-business angle', () => {
+    useCurrentPortfolioFixtureDate();
     const betrContext = buildAntiFundPortfolioContext(
       ANTIFUND_PORTFOLIO_COMPANIES.find((company) => company.id === 'betr')!,
       'constructive_conviction',
@@ -53,6 +55,7 @@ describe('account topic policy', () => {
   });
 
   it('applies the same narrow exception at the final account publishing gate', () => {
+    useCurrentPortfolioFixtureDate();
     const betrContext = buildAntiFundPortfolioContext(
       ANTIFUND_PORTFOLIO_COMPANIES.find((company) => company.id === 'betr')!,
       'constructive_conviction',

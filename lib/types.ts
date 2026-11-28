@@ -1446,6 +1446,8 @@ export type VoiceCorpusDisposition =
   | 'excluded';
 
 export interface VoiceCorpusEntry {
+  /** Unclassified external prose admitted for diction under an explicit account attestation. */
+  dictionAuthorshipAttestationId?: string;
   xTweetId: string;
   tweetId: string | null;
   content: string;

@@ -7,7 +7,8 @@ import { assessOriginalRepetition, compactOriginalRepetitionContext, parseOrigin
 import { finalCopyRejectionCodes } from './final-copy-policy';
 import { originalModelRequestKey, runOriginalModelStage } from './original-model-stage';
 import { EDITORIAL_PRINCIPLES as DURABLE_EDITORIAL_CONTRACT, editorialAssessmentRequest, EDITORIAL_ASSESSMENT_SCHEMA, parseEditorialAssessment, candidateEditorialDecision, editorialHash } from './editorial-contract';
-import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, originalEditorialPreflightBlockers, type OriginalEditorialDecision } from './original-editorial-policy';
+import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, originalEditorialPreflightBlockers, groundedTakeTieBreak, type OriginalEditorialDecision } from './original-editorial-policy';
+import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import { buildSubjectPacket, type SubjectPacket } from './subject-packet';
 import { attributedSourceClaim, isCurrentSourceEvidence } from './source-validity';
 import { GenerationJobSession, claimGenerationJob, jobFingerprint, GENERATION_JOB_VERSION, retireGenerationCanary } from './generation-job';
@@ -81,7 +82,7 @@ import {
   upsertDraftCandidates,
   upsertIdeaCandidates,
 } from './kv-storage';
-import { assessClaimEvidence } from './claim-evidence';
+import { assessClaimEvidence, withoutHypotheticalOperatorRole } from './claim-evidence';
 import {
   assessAccountTaste,
   buildGeoffreyNativeV2WriterContract,
@@ -2912,6 +2913,28 @@ function relevantAstraInspiration(brief: GenerationBriefV2): boolean {
   return subject.some((token) => stimulus.has(token));
 }
 
+/** Private subject choices for ideation. Prior copy and source claims have separate channels. */
+export function originalIdeaCues(brief: GenerationBriefV2) {
+  const subjectCues = (brief.personalTopicSignals || []).slice(0, 3)
+    .map(signal => signal.split(':').filter(token => /^[a-z0-9_][a-z0-9_.+-]{0,99}$/i.test(token)).slice(0, 7))
+    .filter(tokens => tokens.length > 0);
+  const seed = relevantAstraInspiration(brief) ? brief.creativeSeed : null;
+  // Drop an oversized hypothesis in full so we never cut off its qualifier.
+  const angle = seed && [seed.object, seed.hiddenConstraint, seed.nonConsensusDirection]
+    .every(value => typeof value === 'string' && value.length <= 360) && seed.object.trim()
+    ? { object: seed.object, possibleConstraint: seed.hiddenConstraint, possibleImplication: seed.nonConsensusDirection }
+    : null;
+  const network = brief.operatorTopicContext;
+  return subjectCues.length || angle || network ? {
+    ...(subjectCues.length ? { subjectCues } : {}),
+    ...(angle ? { possibleAngle: angle } : {}),
+    ...(network ? { networkLimits: {
+      entityRoles: network.entityRoles.map(({ name, role }) => ({ name, role })),
+      excludedEvents: network.strippedEventTerms,
+    } } : {}),
+  } : undefined;
+}
+
 /** Same evidence and SOUL meaning, with idea development separated from copy-scoring instructions. */
 export function buildAstraIdeaGenerationPromptV2(...args: Parameters<typeof buildIdeaGenerationPromptV2>): string {
   const [briefs, voiceProfile, semanticMemory = [], learning, exclusions = [], anchors = [], retryFailures = [], subjectPatterns = {}, spreadReferences = []] = args;
@@ -3569,7 +3592,7 @@ export function hasUnsupportedOperatorEvidenceV2(text: string, lockEvidenceConce
   });
   const speculativeNumbers = OPERATOR_SPECULATIVE_NUMBER_POSTURE.test(text)
     && !hasUnsupportedOperatorNumber(text);
-  return unsupportedOperatorFact(text)
+  return unsupportedOperatorFact(withoutHypotheticalOperatorRole(text))
     || (assessment.hasPersonalExperienceClaim && !assessment.personalExperienceSupported)
     || (!speculativeNumbers && assessment.unsupportedNumbers.length > 0)
     || assessment.unsupportedQuotes.length > 0
@@ -3866,6 +3889,8 @@ export function normalizeIdeaCandidatesV2({
     const briefId = stringField(entry, 'briefId', 100) || stringField(entry, 'brief_id', 100);
     const sourceBrief = briefs.find((item) => item.id === briefId);
     if (!sourceBrief) return [];
+    const originalContext = simpleContract
+      ? (sourceBrief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext : undefined;
     const subjectiveOnly = simpleContract && entry.contentMode === 'opinion' && Array.isArray(entry.evidenceIds) && entry.evidenceIds.length === 0;
     const brief = subjectiveOnly ? subjectiveBrief(sourceBrief) : sourceBrief;
     const rawPublicMove = stringField(entry, 'publicMove', 280) || stringField(entry, 'public_move', 280);
@@ -3904,6 +3929,13 @@ export function normalizeIdeaCandidatesV2({
       creativeSeedId: brief.creativeSeed?.id || null,
       topic: brief.topic,
       publicMove,
+      ...(originalContext?.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION && 'rankScore' in entry ? {
+        // Whitespace cleanup preserves the proposition. A substantively
+        // shortened comparison needs its own judgment before reusing a score.
+        generatorRankScore: rawPublicMove === publicMove && typeof entry.rankScore === 'number'
+          && Number.isFinite(entry.rankScore) && entry.rankScore >= 0 && entry.rankScore <= 1 ? entry.rankScore : 0,
+        supportingReasoning: rawPublicMove === publicMove ? stringField(entry, 'supportingReasoning', 400) : '',
+      } : {}),
       ...(simpleContract ? {contentMode: ['observation','opinion','prediction','factual_claim'].includes(String(entry.contentMode)) ? entry.contentMode as IdeaCandidate['contentMode'] : 'opinion' as const} : {}),
       claim,
       tension,
@@ -3922,8 +3954,7 @@ export function normalizeIdeaCandidatesV2({
       createdAt: now,
       updatedAt: now,
     };
-    const repetitionHistory = simpleContract
-      ? (sourceBrief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext?.repetitionHistory : undefined;
+    const repetitionHistory = originalContext?.repetitionHistory;
     candidate.noveltyScore = ideaNovelty(candidate, originalReturnComparisonTexts(publicMove, recentPosts, repetitionHistory));
     candidate.identityScore = ideaIdentityScore(candidate, brief, voiceProfile);
     if (brief.evidenceMode === 'verified_source' && candidate.evidenceIds.length === 0) {
@@ -4052,18 +4083,24 @@ export function normalizeIdeaCandidatesV2({
   });
 
   const eligible = candidates.filter((candidate) => candidate.status !== 'rejected');
+  // Compare the best eligible expression first. The original array and its
+  // stable candidate IDs retain emission order for auditing and paid replay.
+  if (eligible.some(candidate => candidate.generatorRankScore !== undefined)) {
+    eligible.sort((a, b) => (b.generatorRankScore ?? 0) - (a.generatorRankScore ?? 0));
+  }
+  // Every sourced reaction to a brief can cite the very same fact. Compare
+  // the competing public judgments without counting that shared evidence.
+  const comparison = (candidate: IdeaCandidate) => candidate.generatorRankScore !== undefined
+    ? { content: ideaPublicMove(candidate) }
+    : { content: ideaText(candidate), thesis: ideaPublicMove(candidate), topic: candidate.topic };
   const accepted: IdeaCandidate[] = [];
   for (const candidate of eligible) {
-    const duplicate = accepted.some((other) => (
-      other.briefId === candidate.briefId
-      && Math.max(
-        researchTokenSimilarity(ideaText(other), ideaText(candidate)),
-        semanticIdeaSimilarity(
-          { content: ideaText(other), thesis: ideaPublicMove(other), topic: other.topic },
-          { content: ideaText(candidate), thesis: ideaPublicMove(candidate), topic: candidate.topic },
-        ),
-      ) >= 0.58
-    ));
+    const current = comparison(candidate);
+    const duplicate = accepted.some(other => {
+      if (other.briefId !== candidate.briefId) return false;
+      const prior = comparison(other);
+      return Math.max(researchTokenSimilarity(prior.content, current.content), semanticIdeaSimilarity(prior, current)) >= 0.58;
+    });
     if (duplicate) {
       candidate.status = 'rejected';
       candidate.rejectionCodes.push('duplicate_idea_in_brief');
@@ -7123,7 +7160,15 @@ export async function qualifyContinuousOriginalDrafts({ evaluations, input, call
     }
     entry.draft.rejectionCodes = []; qualified.push(entry);
   }
-  qualified.sort((a, b) => b.draft.editorialDecision!.assessment.editorialScore - a.draft.editorialDecision!.assessment.editorialScore);
+  const preferGroundedTake = input.originalEditorialContext.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
+  qualified.sort((a, b) => {
+    const left = a.draft.editorialDecision!.assessment;
+    const right = b.draft.editorialDecision!.assessment;
+    const byEditorialScore = right.editorialScore - left.editorialScore;
+    if (byEditorialScore || !preferGroundedTake) return byEditorialScore;
+    return groundedTakeTieBreak(right) - groundedTakeTieBreak(left)
+      || right.dimensions.interest.score - left.dimensions.interest.score;
+  });
   qualified.forEach((entry, index) => {
     entry.draft.status = index === 0 ? 'selected' : 'reserve';
     entry.draft.failureCategory = index === 0 ? undefined : 'selection';

@@ -11,6 +11,7 @@ import type {
   VoiceCorpusSnapshot,
 } from './types';
 import { extractCandidateFeatureTags } from './tweet-features';
+import { canonicalizeLearningTopic } from './learning-topic';
 import { scoreSlopRisk } from './virality-signals';
 import { assessGeneratedWritingPatterns } from './writing-patterns';
 import { getAccountTopicPolicyIssue } from './account-topic-policy';
@@ -20,6 +21,8 @@ export const VOICE_CORPUS_SCHEMA_VERSION = 2;
 export const VOICE_CORPUS_TARGET_ANCHORS = 40;
 export const VOICE_CORPUS_MAX_ANCHORS = 50;
 export const VOICE_CORPUS_MIN_ANCHORS = 12;
+
+export const CLASSIFICATION_PENDING = 'classification backlog is incomplete';
 
 const NEGATIVE_SIGNAL_TYPES = new Set([
   'deleted_from_queue',
@@ -164,7 +167,7 @@ function exclusionReasons(
   if (performance.hasMedia && wordCount < 18) reasons.push('media-dependent caption');
   if (performance.isTextComplete === false) reasons.push('incomplete X text payload');
   if (performance.format === 'unknown' || ['general', 'unknown'].includes((performance.topic || '').toLowerCase())) {
-    reasons.push('classification backlog is incomplete');
+    reasons.push(CLASSIFICATION_PENDING);
   }
   if (slopScore >= 0.32) reasons.push(`slop risk ${slopScore.toFixed(2)}`);
   if (patternRisk >= 0.28) reasons.push(`generated-pattern risk ${patternRisk.toFixed(2)}`);
@@ -190,11 +193,12 @@ function hasPinnedHeuristicOverride(entry: VoiceCorpusEntry, pinnedIds: Set<stri
 function selectDictionAnchors(entries: VoiceCorpusEntry[], pinnedIds: Set<string>): VoiceCorpusEntry[] {
   const eligible = entries
     .filter((entry) => (
-      entry.dispositions.includes('topic_signal')
+      (entry.dispositions.includes('topic_signal') || entry.dictionAuthorshipAttestationId)
       && (entry.exclusionReasons.length === 0 || hasPinnedHeuristicOverride(entry, pinnedIds))
     ))
     .sort((left, right) => (
-      Number(pinnedIds.has(right.xTweetId)) - Number(pinnedIds.has(left.xTweetId))
+      Number(Boolean(left.dictionAuthorshipAttestationId)) - Number(Boolean(right.dictionAuthorshipAttestationId))
+      || Number(pinnedIds.has(right.xTweetId)) - Number(pinnedIds.has(left.xTweetId))
       || right.selectionScore - left.selectionScore
       || right.postedAt.localeCompare(left.postedAt)
     ));
@@ -204,7 +208,9 @@ function selectDictionAnchors(entries: VoiceCorpusEntry[], pinnedIds: Set<string
 
   for (const entry of eligible) {
     const pinned = pinnedIds.has(entry.xTweetId);
-    const topic = entry.topic.toLowerCase();
+    if (entry.dictionAuthorshipAttestationId && selected.length >= VOICE_CORPUS_MIN_ANCHORS) break;
+    // Use the content-derived bucket only for diversity. Keep the source label intact.
+    const topic = entry.dictionAuthorshipAttestationId ? canonicalizeLearningTopic(entry) : entry.topic.toLowerCase();
     const signature = entrySignature(entry);
     if (!pinned && (topicCounts.get(topic) || 0) >= 8) {
       entry.selectionReasons.push('not selected: topic diversity cap reached');
@@ -236,6 +242,7 @@ export function buildVoiceCorpusSnapshot({
   postLog,
   signals,
   curation,
+  attestedDiction,
   accountHandle,
   generatedAt = new Date().toISOString(),
 }: {
@@ -246,6 +253,7 @@ export function buildVoiceCorpusSnapshot({
   signals: LearningSignal[];
   curation: ManualExampleCuration;
   accountHandle?: string | null;
+  attestedDiction?: { ids: Set<string>; attestationId: string };
   generatedAt?: string;
 }): VoiceCorpusSnapshot {
   const tweetsByXId = new Map(
@@ -314,6 +322,9 @@ export function buildVoiceCorpusSnapshot({
       generatedPatternRisk,
       accountTopicIssue,
     );
+    const attestedDictionOnly = provenance === 'timeline_unmatched' && attestedDiction?.attestationId
+      && attestedDiction.ids.has(xTweetId) && exclusions.length === 1 && exclusions[0] === CLASSIFICATION_PENDING;
+    if (attestedDictionOnly) exclusions.pop();
     const engagement = performance.likes + (performance.retweets * 2) + performance.replies;
     const engagementScore = clamp(Math.log1p(engagement) / Math.log(500));
     const nativeScore = clamp(
@@ -331,12 +342,13 @@ export function buildVoiceCorpusSnapshot({
       && exclusions.length > 0
       && exclusions.every(isPinnableHeuristicExclusion);
     if (provenance === 'known_clawfable_generated') dispositions.push('mechanics_only');
-    else if (provenance !== 'unknown' && !negative && !blocked && !accountTopicIssue) dispositions.push('topic_signal');
+    else if (!attestedDictionOnly && provenance !== 'unknown' && !negative && !blocked && !accountTopicIssue) dispositions.push('topic_signal');
     if (negative || blocked) dispositions.push('negative');
     if (exclusions.length > 0 && !pinnedHeuristicOverride && !dispositions.includes('mechanics_only')) dispositions.push('excluded');
 
     return {
       xTweetId,
+      ...(attestedDictionOnly ? { dictionAuthorshipAttestationId: attestedDiction!.attestationId } : {}),
       tweetId: internalTweet?.id || performance.tweetId || null,
       content: performance.content,
       contentHash: stableHash(performance.content),
@@ -348,6 +360,7 @@ export function buildVoiceCorpusSnapshot({
       generatedPatternRisk: Number(generatedPatternRisk.toFixed(3)),
       selectionScore: Number(selectionScore.toFixed(3)),
       selectionReasons: [
+        attestedDictionOnly ? 'owner-attested standalone diction; classification pending' : '',
         `authorship ${provenance} (${confidence.toFixed(2)})`,
         `native quality ${nativeScore.toFixed(2)}`,
         pinnedIds.has(xTweetId) ? 'explicitly pinned' : 'automatic corpus candidate',
@@ -384,6 +397,7 @@ export function buildVoiceCorpusSnapshot({
       entry.xTweetId,
       entry.contentHash,
       pinnedIds.has(entry.xTweetId) ? 'pinned' : 'automatic',
+      ...(entry.dictionAuthorshipAttestationId ? [entry.dictionAuthorshipAttestationId] : []),
     ].join(':'))
     .sort()
     .join('|');

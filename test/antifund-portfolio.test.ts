@@ -1,3 +1,4 @@
+import { useCurrentPortfolioFixtureDate } from './fixtures/portfolio-registry-clock';
 import { describe, expect, it } from 'vitest';
 import {
   ANTIFUND_AUTONOMOUS_PROMOTION_COMPANIES,
@@ -136,6 +137,7 @@ describe('Anti Fund portfolio generation policy', () => {
   });
 
   it('allows constructive conviction but rejects criticism, fake access, ads, and dropped subjects', () => {
+    useCurrentPortfolioFixtureDate();
     const etched = ANTIFUND_PORTFOLIO_COMPANIES.find((company) => company.id === 'etched')!;
     const context = buildAntiFundPortfolioContext(etched, 'constructive_conviction');
 
@@ -176,6 +178,7 @@ describe('Anti Fund portfolio generation policy', () => {
   });
 
   it('recognizes the saved positive Cognition ideas without approving the neutral milestone', () => {
+    useCurrentPortfolioFixtureDate();
     const cognition = ANTIFUND_PORTFOLIO_COMPANIES.find(company => company.id === 'cognition')!;
     const positive = [
       'smart move by @cognition to make its milestone post a customer showcase. making your customer look like a genius is a better pitch than making your product look like one.',
@@ -198,6 +201,7 @@ describe('Anti Fund portfolio generation policy', () => {
   });
 
   it('does not turn negated praise, another company, or arbitrary expectations into constructive conviction', () => {
+    useCurrentPortfolioFixtureDate();
     const context = buildAntiFundPortfolioContext(ANTIFUND_PORTFOLIO_COMPANIES.find(company => company.id === 'cognition')!, 'live_development');
     for (const content of [
       'not a smart move by @cognition to announce this.',
@@ -219,6 +223,7 @@ describe('Anti Fund portfolio generation policy', () => {
   });
 
   it('retains company, disparagement, access and advertising guards when the new praise form matches', () => {
+    useCurrentPortfolioFixtureDate();
     const context = buildAntiFundPortfolioContext(ANTIFUND_PORTFOLIO_COMPANIES.find(company => company.id === 'cognition')!, 'live_development');
     const praise = 'smart move by @cognition to put its customers first.';
     expect(getAntiFundPortfolioPolicyIssues(`${praise} @cognition is trash.`, context)).toContain('portfolio_disparagement');
@@ -246,6 +251,7 @@ describe('Anti Fund portfolio generation policy', () => {
   });
 
   it('allows Betr and Kings League company strategy but blocks random sports or player takes', () => {
+    useCurrentPortfolioFixtureDate();
     const betr = ANTIFUND_PORTFOLIO_COMPANIES.find((company) => company.id === 'betr')!;
     const kingsLeague = ANTIFUND_PORTFOLIO_COMPANIES.find((company) => company.id === 'kings-league')!;
     const betrContext = buildAntiFundPortfolioContext(betr, 'constructive_conviction');

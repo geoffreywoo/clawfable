@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { selectOriginalProductionVoiceExamples } from '@/lib/original-voice-selection';
+import { attestedUnclassifiedDictionIds, selectOriginalProductionVoiceExamples } from '@/lib/original-voice-selection';
 import type { DraftCandidate, Tweet, TweetPerformance } from '@/lib/types';
 
 const reference = (id: string, topic: string, content: string, extra: Partial<TweetPerformance> = {}): TweetPerformance => ({
@@ -27,6 +27,27 @@ function fixture() {
 }
 
 describe('production authored voice selection', () => {
+  it('admits complete attested external prose with no generated, copied or evaluation lineage', () => {
+    const f = fixture();
+    const original = { ...f.references[0], isTextComplete: true, voiceCorpusDispositions: [], topic: 'general', format: 'unknown' };
+    const forbidden = [
+      { hasMedia: true }, { isTextComplete: false }, { isTextComplete: undefined }, { referencedTweetId: 'quoted' },
+      { tweetId: 'managed' }, { source: 'autopilot' }, { copied: true }, { experimentHoldout: true },
+      { reservedForEvaluation: true }, { draftExperimentId: 'experiment' }, { agentId: 'foreign' },
+      { content: 'QT @other this is a quote' }, { content: 'Retained generated candidate text.' },
+    ];
+    const references = [original, ...forbidden.map((extra, i) => ({
+      ...original, xTweetId: String(i), content: `Different source text ${i}`, ...extra,
+    } as TweetPerformance))];
+    const input = { ...f, references, drafts: [{ content: 'Retained generated candidate text.' } as DraftCandidate] };
+    const ids = new Set(references.map(row => row.xTweetId));
+    expect([...attestedUnclassifiedDictionIds(input, ids, references)]).toEqual([original.xTweetId]);
+    const historicalHoldout = { ...original, experimentHoldout: true };
+    expect(attestedUnclassifiedDictionIds(input, ids, [...references, historicalHoldout]).size).toBe(0);
+    expect(attestedUnclassifiedDictionIds({ ...input, attestation: null }, ids, references).size).toBe(0);
+    expect(attestedUnclassifiedDictionIds({ ...input, attestation: { ...attestation, agentId: 'foreign' } }, ids, references).size).toBe(0);
+  });
+
   it('replaces the static first three with subject-register examples and varied authored shapes', () => {
     const f = fixture(), before = structuredClone(f), ai = selectOriginalProductionVoiceExamples(f);
     const vc = selectOriginalProductionVoiceExamples({ ...f, subjectTexts: ['startups', 'venture investing and board meetings'] });

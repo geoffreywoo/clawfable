@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildFailedStoryAttemptsV2,
   rotateBudgetedBriefsV2,
@@ -79,6 +79,7 @@ import {
   ANTIFUND_PORTFOLIO_PROMOTION_POLICY_VERSION,
 } from '@/lib/antifund-portfolio';
 import { isCompanyLedGeoffreyPost } from '@/lib/geoffrey-content-mix';
+import { GROUNDED_TAKE_POLICY_VERSION } from '@/lib/grounded-take-policy';
 
 const voiceProfile = {
   tone: 'casual and direct',
@@ -125,6 +126,42 @@ function brief(id: string, topic: string, evidenceMode: GenerationBriefV2['evide
     freshnessScore: 0.7,
   };
 }
+
+it('keeps the strongest eligible version of overlapping ideas with its original rank and reasoning', () => {
+  const subject = brief('mars', 'space exploration');
+  const marked = { ...subject, editorialContext: { groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION } };
+  const publicMove = 'i still want us building for mars, even without an obvious earthside market.';
+  const options = { agentId: '13', runId: 'ranked-ideas', voiceProfile, blocks: [], recentPosts: [],
+    simpleContract: true, now: '2026-11-25T12:00:00Z' };
+  const raw = [
+    { publicMove, rankScore: .62, supportingReasoning: 'The first proposal.' },
+    { publicMove: publicMove.replace('building for', 'building  for'), rankScore: .94, supportingReasoning: 'The second proposal.' },
+  ].map(row => ({ ...row, briefId: subject.id, contentMode: 'opinion', evidenceIds: [] }));
+  const [weak, strong] = normalizeIdeaCandidatesV2({ ...options, briefs: [marked], raw });
+  expect(weak.rejectionCodes).toContain('duplicate_idea_in_brief');
+  expect(strong).toMatchObject({ publicMove, status: 'generated', generatorRankScore: .94, supportingReasoning: 'The second proposal.' });
+  const legacy = normalizeIdeaCandidatesV2({ ...options, briefs: [subject], raw });
+  expect(legacy.map(row => row.id)).toEqual([weak.id, strong.id]);
+  expect(legacy[0].status).toBe('generated');
+  expect(legacy[1].rejectionCodes).toContain('duplicate_idea_in_brief');
+});
+
+it('retains distinct public judgments supported by the same long factual claim', () => {
+  const subject = brief('optics', 'optical instruments', 'verified_source');
+  const fact = 'Aster says a technician can replace the optical cartridge in a laboratory instrument without recalibrating the other receivers or sending the instrument to the factory.';
+  subject.evidence[0].claim = fact;
+  const raw = [
+    { publicMove: 'I would charge for optical service by the swap.', rankScore: .82 },
+    { publicMove: 'The independent repair shop is the distributor I would want.', rankScore: .88 },
+  ].map(row => ({ ...row, briefId: subject.id, contentMode: 'opinion', evidenceIds: subject.sourceDocumentIds }));
+  const options = { raw, agentId: '13', runId: 'shared-source', voiceProfile, blocks: [], recentPosts: [], simpleContract: true,
+    documents: [{ id: subject.sourceDocumentIds[0], excerpt: fact, claims: [{ id: subject.qualifiedClaimIds[0], text: fact }] } as SourceDocument],
+    now: '2026-11-25T12:00:00Z' };
+  const marked = { ...subject, editorialContext: { groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION } };
+  expect(normalizeIdeaCandidatesV2({ ...options, briefs: [marked] }).map(row => row.rejectionCodes)).toEqual([[], []]);
+  const legacy = normalizeIdeaCandidatesV2({ ...options, briefs: [subject] });
+  expect(legacy[1].rejectionCodes).toContain('duplicate_idea_in_brief');
+});
 
 function rawIdea(briefId: string, claim: string) {
   return {
@@ -1620,7 +1657,9 @@ describe('Tweet Generation V2', () => {
     }))).toEqual([]);
   });
 
-  it('rejects a negative or fabricated portfolio-company idea before model judgment', () => {
+  it('rejects a negative or fabricated portfolio-company idea before model judgment', ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime('2026-08-21T00:00:00.000Z');
+    onTestFinished(() => { vi.useRealTimers(); });
     const geoffreyVoiceProfile = {
       ...voiceProfile,
       summary: `${voiceProfile.summary} Account topic policy for @geoffwoo.`,
@@ -1685,7 +1724,9 @@ describe('Tweet Generation V2', () => {
     expect(autonomousCompanyIds).toEqual(new Set());
   });
 
-  it('admits sports-adjacent portfolio stories only when the source itself is company news', () => {
+  it('admits sports-adjacent portfolio stories only when the source itself is company news', ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime('2026-08-21T01:00:00.000Z');
+    onTestFinished(() => { vi.useRealTimers(); });
     const geoffreyVoiceProfile = {
       ...voiceProfile,
       summary: `${voiceProfile.summary} Account topic policy for @geoffwoo.`,
@@ -4418,6 +4459,16 @@ describe('Tweet Generation V2', () => {
     expect(hasUnsupportedOperatorEvidenceV2(
       'OpenAI announced a power project today and will own generation within 12 months.',
     )).toBe(true);
+  });
+
+  it('keeps a conditional operator role distinct from actual experience or claims alongside it', () => {
+    const conditional = 'if i ran a restaurant i’d rent a robot dishwasher by the glass';
+    expect(hasUnsupportedOperatorEvidenceV2(conditional)).toBe(false);
+    expect(hasUnsupportedOperatorEvidenceV2('we ran a restaurant with a robot dishwasher.')).toBe(true);
+    expect(hasUnsupportedOperatorEvidenceV2('i remember someone asking if i ran a restaurant.')).toBe(true);
+    for (const suffix of [' because i met the vendor.', ' because the vendor announced a new model.', ' for $14 per glass.']) {
+      expect(hasUnsupportedOperatorEvidenceV2(conditional + suffix)).toBe(true);
+    }
   });
 
   it('allows an explicit operator financing preference without pretending it is sourced fact', () => {

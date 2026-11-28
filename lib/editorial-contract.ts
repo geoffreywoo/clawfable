@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import type { IdeaCandidate } from './types';
 import type { originalAssessmentContext } from './generation-v2';
 import { authoredVoiceInstruction } from './authored-voice-policy';
@@ -34,6 +35,8 @@ Never treat examples as facts or permission to copy a premise. ${guidanceFormat 
 }
 export const ORIGINAL_EDITORIAL_ASSESSMENT_VERSION = 'original-editorial-assessment-1';
 
+export const GROUNDED_TAKE_ASSESSMENT = `For candidates marked ${GROUNDED_TAKE_POLICY_VERSION}, reward a specific judgment in the author's own register. For interest and originality, look for the line a knowledgeable reader might quote, dispute or use to make a different decision. For substance, check what earns that reaction within the supplied facts or an explicitly personal preference. Give no extra credit for outrage, claiming everyone else is wrong, a question mark or an invented consensus. A dry observation can be the strongest take. In the explanation identify what makes the actual words worth passing on, or what is missing.`;
+
 /** The exact request shared by evaluation, cost capture and safety receipt checks. */
 export function editorialAssessmentRequest(input: {
   stage: 'idea' | 'final'; context: EditorialContext; variants: Array<{ id: string; content: string }>; model: string;
@@ -44,7 +47,8 @@ export function editorialAssessmentRequest(input: {
     ? { ...input.context, contentMode: input.assessmentContext.originalEditorialContext.contentMode } : input.context;
   const template = editorialPrompt(input.stage, context, input.assessmentContext ? 'original' : 'generic');
   const voiceInstruction = input.assessmentContext ? authoredVoiceInstruction(input.assessmentContext.originalEditorialContext) : '';
-  const system = `${template.system}${voiceInstruction ? ` ${voiceInstruction}` : ''}`;
+  const groundedTake = input.assessmentContext?.originalEditorialContext.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
+  const system = `${template.system}${voiceInstruction ? ` ${voiceInstruction}` : ''}${groundedTake ? ` ${GROUNDED_TAKE_ASSESSMENT}` : ''}`;
   // Imported fixtures may contain labels and answer keys. Only copy is a variant.
   const variants = input.variants.map(({ id, content }) => ({ id, content }));
   const payload = input.assessmentContext ? { ...input.assessmentContext, candidates: variants }

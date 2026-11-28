@@ -1,5 +1,8 @@
+import { useCurrentPortfolioFixtureDate } from './fixtures/portfolio-registry-clock';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { addLearningSignal, createAgent, createTweet, getLearningSignals, getTweet, updateTweet } from '@/lib/kv-storage';
+import { addLearningSignal, createAgent, createTweet, getLearningSignals, getTweet, getTweets, mutateAiOperationalState, updateTweet } from '@/lib/kv-storage';
+import * as storage from '@/lib/kv-storage';
+import { getOriginalPostDispatch, type OriginalPostDispatch } from '@/lib/original-post-dispatch';
 
 const mocks = vi.hoisted(() => ({
   requireAgentAccess: vi.fn(),
@@ -36,7 +39,8 @@ vi.mock('@/lib/kv-storage', async () => {
   };
 });
 
-vi.mock('@/lib/twitter-client', () => ({
+vi.mock('@/lib/twitter-client', async importOriginal => ({
+  sanitizeTweetText: (await importOriginal<typeof import('@/lib/twitter-client')>()).sanitizeTweetText,
   postTweet: mocks.postTweet,
   replyToTweet: mocks.replyToTweet,
   decodeKeys: mocks.decodeKeys,
@@ -210,6 +214,7 @@ describe('twitter post route', () => {
   });
 
   it('blocks random sports at the final X write while allowing qualified portfolio business context', async () => {
+    useCurrentPortfolioFixtureDate();
     const agent = await createAgent({
       handle: 'geoffreywoo',
       name: 'Geoff Woo',
@@ -494,6 +499,97 @@ describe('twitter post route', () => {
     expect(unchangedTweet?.status).toBe('queued');
     expect(unchangedTweet?.content).toBe(tweet.content);
     expect(signals).toEqual([]);
+  });
+
+  it.each([
+    ['dispatched', 'same', 409, 'original_dispatch_pending'],
+    ['dispatched', 'ad-hoc', 409, 'original_dispatch_pending'],
+    ['confirmed', 'same', 200, 'already'],
+    ['confirmed', 'numeric-ids', 200, 'already'],
+    ['confirmed', 'ad-hoc', 200, 'already'],
+    ['confirmed', 'different-id', 409, 'original_dispatch_conflict'],
+    ['confirmed', 'changed', 409, 'original_dispatch_conflict'],
+    ['confirmed', 'new-original', 200, 'write'],
+    ['rejected', 'same', 200, 'write'],
+    ['dispatched', 'reply', 200, 'reply'],
+  ] as const)('honors an under-lock %s original dispatch for a %s request', async (state, requestKind, status, outcome) => {
+    const agent = { id: '13', handle: 'geoffwoo', isConnected: 1, apiKey: 'key', apiSecret: 'secret',
+      accessToken: 'token', accessSecret: 'secret', xUserId: 'official-owner' };
+    const original = 'I want the box of spare parts included in the warranty.';
+    const content = requestKind === 'changed' || requestKind === 'new-original' ? 'I would put the repair manual on the outside of the box.' : original;
+    const draft = await createTweet({ agentId: agent.id, content, type: requestKind === 'reply' ? 'reply' : 'original',
+      status: 'draft', topic: 'repair', contentProvenance: 'operator_written', quoteTweetId: null, quoteTweetAuthor: null,
+      followupForTweetId: requestKind === 'reply' ? 'specific-root' : null, scheduledAt: null, xTweetId: null });
+    const priorDraftId = ['different-id', 'new-original'].includes(requestKind) ? 'previous-draft' : draft.id;
+    const receipt = { tweetId: 'x-confirmed', tweetUrl: 'https://x.com/geoffwoo/status/x-confirmed', username: 'geoffwoo' };
+    const journal: OriginalPostDispatch = { id: 'previous-attempt',
+      tweetId: requestKind === 'numeric-ids' ? Number(priorDraftId) as unknown as string : priorDraftId, authorId: agent.xUserId,
+      content: original, contentHash: 'unused', state, nextReconcileAt: Date.now() + 60000,
+      startedAt: new Date().toISOString(), ...(state === 'confirmed' ? { receipt } : {}) };
+    await mutateAiOperationalState(agent.id, 'original-post-dispatch', () => ({ value: null, result: undefined }));
+    // This worker has already cached a miss. A different worker writes its
+    // record just before we receive the lease, without flushing our read cache.
+    expect(await getOriginalPostDispatch(agent.id)).toBeNull();
+    const tweetsBefore = await getTweets(agent.id);
+    const signalsBefore = await getLearningSignals(agent.id);
+    mocks.requireAgentAccess.mockResolvedValue({ agent: requestKind === 'numeric-ids' ? { ...agent, id: 13 } : agent, user: { id: 'owner' } });
+    mocks.acquireAutopilotLock.mockImplementationOnce(async () => {
+      const store = (globalThis as any)[Symbol.for('clawfable.localKvFallback')].memStore as Map<string, unknown>;
+      store.set('agent:13:ai:original-post-dispatch', journal);
+      return { acquired: true, owner: 'manual-post-lock' };
+    });
+    try {
+      const response = await POST(new Request('http://localhost/api/post', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+          content, ...(requestKind === 'ad-hoc' ? {} : { tweetId: draft.id }),
+        }),
+      }) as any, { params: Promise.resolve({ id: agent.id }) });
+      expect(response.status).toBe(status);
+      const payload = await response.json();
+      expect(mocks.postTweet).toHaveBeenCalledTimes(outcome === 'write' ? 1 : 0);
+      expect(mocks.replyToTweet).toHaveBeenCalledTimes(outcome === 'reply' ? 1 : 0);
+      expect(mocks.releaseAutopilotLock).toHaveBeenCalledWith(agent.id, 'manual-post-lock');
+      if (outcome === 'already') expect(payload).toMatchObject({ success: true, alreadyPosted: true,
+        localTweetId: priorDraftId, tweetId: receipt.tweetId, tweetUrl: receipt.tweetUrl });
+      if (status === 409) expect(payload.code).toBe(outcome);
+      if (outcome === 'write' || outcome === 'reply') {
+        expect((await getTweet(draft.id))?.contentProvenance).toBe('operator_written');
+        expect(mocks.addPostLogEntry).toHaveBeenCalledWith(agent.id, expect.objectContaining({ source: 'manual', action: 'posted' }));
+      } else {
+        expect(await getTweets(agent.id)).toEqual(tweetsBefore);
+        expect(await getLearningSignals(agent.id)).toEqual(signalsBefore);
+        expect(mocks.addPostLogEntry).not.toHaveBeenCalled();
+        expect(mocks.resolveQueuedTweetFailure).not.toHaveBeenCalled();
+      }
+      const store = (globalThis as any)[Symbol.for('clawfable.localKvFallback')].memStore as Map<string, unknown>;
+      expect(store.get('agent:13:ai:original-post-dispatch')).toEqual(journal);
+    } finally {
+      await mutateAiOperationalState(agent.id, 'original-post-dispatch', () => ({ value: null, result: undefined }));
+    }
+  });
+
+  it('returns a retryable service error when the under-lock dispatch read fails', async () => {
+    const agent = { id: '13', handle: 'geoffwoo', isConnected: 1, apiKey: 'key', apiSecret: 'secret',
+      accessToken: 'token', accessSecret: 'secret', xUserId: 'official-owner' };
+    const draft = await createTweet({ agentId: agent.id, content: 'I would put the repair manual on the outside of the box.',
+      type: 'original', status: 'queued', topic: 'repair', contentProvenance: 'operator_written', quoteTweetId: null,
+      quoteTweetAuthor: null, scheduledAt: null, xTweetId: null });
+    mocks.requireAgentAccess.mockResolvedValue({ agent, user: { id: 'owner' } });
+    const signalsBefore = await getLearningSignals(agent.id);
+    const read = vi.spyOn(storage, 'mutateAiOperationalState').mockRejectedValueOnce(new Error('unavailable'));
+    try {
+      const response = await POST(new Request('http://localhost/api/post', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: draft.content, tweetId: draft.id }),
+      }) as any, { params: Promise.resolve({ id: agent.id }) });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ code: 'original_dispatch_unavailable' });
+      expect(mocks.postTweet).not.toHaveBeenCalled();
+      expect(mocks.resolveQueuedTweetFailure).not.toHaveBeenCalled();
+      expect(await getLearningSignals(agent.id)).toEqual(signalsBefore);
+      expect(mocks.releaseAutopilotLock).toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it('returns an already-posted result without posting a duplicate', async () => {

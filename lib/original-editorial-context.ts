@@ -7,9 +7,11 @@ import { isGeoffreyVoiceProfile } from './account-taste';
 import { GEOFFREY_SUPPRESSED_AUTONOMOUS_COMPANIES, GEOFFREY_PREFERRED_AUTONOMOUS_COMPANIES } from './geoffrey-company-amplification';
 import type { EditorialSteeringGuidance } from './editorial-steering';
 import type { ApprovedEditExample } from './learning-loop';
+import type { EditorialSpreadComparison } from './editorial-topic-learning';
 import type { OriginalRepetitionContext } from './original-repetition';
 import { originalModelContext } from './original-prompts';
 import { AUTHORED_VOICE_POLICY_VERSION } from './authored-voice-policy';
+import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import { EDITORIAL_STEERING_GUIDANCE_LIMIT } from './editorial-steering-policy';
 
 export const ORIGINAL_EDITORIAL_CONTEXT_VERSION = 'original-editorial-context-3';
@@ -51,9 +53,11 @@ export interface OriginalEditorialContext extends EditorialContext {
   exampleRefs: Array<Pick<OriginalVoiceExample, 'id' | 'provenance' | 'authorshipAttestationId' | 'selectionReason'>>;
   /** Added only at context construction, never when replaying frozen contexts. */
   authoredVoicePolicy?: typeof AUTHORED_VOICE_POLICY_VERSION;
+  groundedTakePolicy?: typeof GROUNDED_TAKE_POLICY_VERSION;
   /** Optional owner preferences and whole accepted edits, frozen with this job. */
   editorialSteering?: EditorialSteeringGuidance[];
   acceptedEdits?: ApprovedEditExample[];
+  spreadEvidence?: EditorialSpreadComparison[];
   /** Prior public takes are comparison data, never voice anchors or factual evidence. */
   repetitionHistory?: OriginalRepetitionContext;
   /** Audit which generated appendices were kept out of the compact owner contract. */
@@ -203,6 +207,7 @@ export function buildOriginalEditorialContext(input: {
   voiceExamples: OriginalVoiceExample[];
   editorialSteering?: EditorialSteeringGuidance[];
   acceptedEdits?: ApprovedEditExample[];
+  spreadEvidence?: EditorialSpreadComparison[];
   previousPremises?: string[];
   repetitionHistory?: OriginalRepetitionContext;
   portfolioCompanyContext?: PortfolioCompanyGenerationContext | null;
@@ -234,6 +239,7 @@ export function buildOriginalEditorialContext(input: {
   const context: OriginalEditorialContext = {
     contextVersion: ORIGINAL_EDITORIAL_CONTEXT_VERSION,
     authoredVoicePolicy: AUTHORED_VOICE_POLICY_VERSION,
+    ...(isGeoffreyVoiceProfile(profile) ? { groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION } : {}),
     author: { accountHandle: profile.accountHandle ? boundedText(profile.accountHandle, 'accountHandle', 160) : null,
       summary: boundedText(profile.summary, 'summary', 900), topics: unique(profile.topics).map(topic => boundedText(topic, 'topic', 120)) },
     subject: { subject: boundedText(input.subject.subject, 'subject', 1600), sourceIds: input.subject.sourceIds.map(id => boundedText(id, 'sourceId', 160)), observedAt: input.subject.observedAt,
@@ -288,6 +294,12 @@ export function buildOriginalEditorialContext(input: {
     if (modelCharacters({ ...context, repetitionHistory: history }) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
       context.repetitionHistory = history;
     else context.excludedApplicationSections.push('REPETITION HISTORY (context budget)');
+  }
+  // Measured shape comparisons are optional and have lower priority than the owner's examples and novelty history.
+  for (const comparison of (input.spreadEvidence || []).slice(0, 2)) {
+    const spreadEvidence = [...context.spreadEvidence || [], structuredClone(comparison)];
+    if (modelCharacters({ ...context, spreadEvidence }) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
+      context.spreadEvidence = spreadEvidence;
   }
   return context;
 }

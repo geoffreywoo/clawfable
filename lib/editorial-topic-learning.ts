@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Tweet, TweetPerformance } from './types';
+import { median } from './performance-signals';
 
 export const EDITORIAL_TOPIC_LEARNING_VERSION = 'editorial-topic-outcomes-1';
 const DAY = 86_400_000;
@@ -9,6 +10,21 @@ const MINIMUM_BASELINE_POSTS = 5;
 const MINIMUM_TOPIC_POSTS = 2;
 const PRIOR_POSTS = 4;
 const MAXIMUM_ADJUSTMENT = .12;
+
+/** Descriptive within-topic comparison of published writing, independent of author identity. */
+export interface EditorialSpreadComparison {
+  id: string;
+  feature: 'hook' | 'structure';
+  shape: string;
+  withShape: { posts: number; medianRepostsPer1000Impressions: number };
+  otherShapes: { posts: number; medianRepostsPer1000Impressions: number };
+}
+
+interface MeasuredShape {
+  hook: string;
+  structure: string;
+  repostsPer1000Impressions: number;
+}
 
 /** A subject-allocation prior, never author identity, factual evidence or approval. */
 export interface EditorialTopicOutcomePrior {
@@ -26,6 +42,7 @@ export interface EditorialTopicOutcomePrior {
   xTweetIds: string[];
   latestMeasuredAt: string;
   positiveBoostSuppressed?: 'recently_committed';
+  spreadEvidence?: EditorialSpreadComparison[];
 }
 
 export interface EditorialTopicOutcomeLearning {
@@ -54,11 +71,41 @@ function isEvaluation(tweet: Tweet): boolean {
   return tweet.experimentHoldout === true || tweet.assessmentReceipt?.evaluationOnly === true;
 }
 
+function compareWritingShapes(samples: Array<{ measuredShape?: MeasuredShape; evidenceId: string }>): EditorialSpreadComparison[] {
+  const observations = samples.flatMap(row => row.measuredShape ? [{ ...row.measuredShape, id: row.evidenceId }] : []);
+  const minimumGroupSize = 3;
+  if (observations.length < 2 * minimumGroupSize) return [];
+  const group = (rows: typeof observations) => ({
+    posts: rows.length,
+    medianRepostsPer1000Impressions: round(median(rows.map(row => row.repostsPer1000Impressions), 0)),
+  });
+  const comparisons: Array<{ comparison: EditorialSpreadComparison; difference: number; members: string }> = [];
+  for (const feature of ['hook', 'structure'] as const) {
+    for (const shape of new Set(observations.map(row => row[feature]))) {
+      const matched = observations.filter(row => row[feature] === shape);
+      const others = observations.filter(row => row[feature] !== shape);
+      if (matched.length < minimumGroupSize || others.length < minimumGroupSize) continue;
+      const withShape = group(matched);
+      const otherShapes = group(others);
+      const difference = withShape.medianRepostsPer1000Impressions - otherShapes.medianRepostsPer1000Impressions;
+      if (difference <= 0 || withShape.medianRepostsPer1000Impressions < otherShapes.medianRepostsPer1000Impressions * 1.25) continue;
+      const members = digest(matched.map(row => row.id));
+      comparisons.push({ difference, members, comparison: {
+        id: `spread-comparison:${digest([feature, shape, members, others.map(row => row.id)])}`,
+        feature, shape, withShape, otherShapes,
+      } });
+    }
+  }
+  comparisons.sort((a, b) => b.difference - a.difference || a.comparison.id.localeCompare(b.comparison.id));
+  return comparisons.filter((row, index) => comparisons.findIndex(other => other.members === row.members) === index)
+    .slice(0, 2).map(row => row.comparison);
+}
+
 /**
  * Derive a bounded prior from actual official performance rows joined to this
  * account's published originals. Choose one latest valid mature snapshot per
  * exact X ID; never merge metric maxima, project early metrics or use wasViral.
- * No provider/model calls, storage writes, text inspection or new topic creation.
+ * No provider/model calls, storage writes or new topic creation. Writing shapes use final text only.
  */
 export function buildEditorialTopicOutcomeLearning({ tweets, performance, now = Date.now() }: {
   tweets: Tweet[];
@@ -85,7 +132,7 @@ export function buildEditorialTopicOutcomeLearning({ tweets, performance, now = 
     ownedOriginals.set(xTweetId, entries[0]);
   }
   type Sample = { xTweetId: string; topic: string; topicKey: string; checkedAt: string; checked: number;
-    postedAt: string; score: number; evidenceId: string };
+    postedAt: string; score: number; evidenceId: string; measuredShape?: MeasuredShape };
   const latest = new Map<string, Sample>();
   for (const row of performance) {
     if (typeof row.xTweetId !== 'string') continue;
@@ -116,15 +163,37 @@ export function buildEditorialTopicOutcomeLearning({ tweets, performance, now = 
       row.likes, row.retweets, row.replies, row.quotes ?? null, row.bookmarks ?? null, row.impressions])}`;
     const sample: Sample = { xTweetId: row.xTweetId, topic: usableTopic ? topic : '', topicKey: usableTopic ? key : '',
       postedAt: row.postedAt, checkedAt: row.checkedAt, checked, score, evidenceId };
+    // Do not attribute a quoted post, media attachment, or edited/missing text's reach
+    // to the phrasing of a text original. Likes, approval and model scores never enter this rate.
+    if (row.impressions >= 100 && row.retweets <= row.impressions && !row.referenceType && !row.hasMedia
+      && !original.followupForTweetId && !original.quoteTweetId && row.isTextComplete !== false
+      && !row.voiceCorpusDispositions?.some(value => value === 'negative' || value === 'excluded')
+      && typeof row.content === 'string' && row.content.trim() && row.content.trim() === original.content?.trim()) {
+      // Literal layout features avoid interpreting a catch-all "bold claim" label as measured conviction.
+      const lines = row.content.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      const opening = lines[0].split(/(?<=[.!?])\s+/, 1)[0];
+      sample.measuredShape = {
+        hook: opening.endsWith('?') ? 'question_opening'
+          : /\d/.test(opening) ? 'opening_with_a_number' : 'statement_opening_without_a_number',
+        structure: lines.length === 1 ? 'single_line' : 'multiple_lines',
+        repostsPer1000Impressions: row.retweets / row.impressions * 1000,
+      };
+    }
     const previous = latest.get(row.xTweetId);
     // Deterministic tie-break; contradictory same-time snapshots cannot choose
     // the largest engagement just because a ledger happened to list it first.
-    if (!previous || checked > previous.checked || checked === previous.checked && evidenceId < previous.evidenceId)
+    if (!previous || checked > previous.checked || checked === previous.checked && evidenceId < previous.evidenceId) {
       latest.set(row.xTweetId, sample);
+    } else if (evidenceId === previous.evidenceId && !sample.measuredShape) {
+      // Identical measurements with contradictory content or attachment metadata
+      // can support a topic outcome but cannot establish a writing shape.
+      delete previous.measuredShape;
+    }
   }
   const samples = [...latest.values()].sort((a, b) => a.xTweetId.localeCompare(b.xTweetId));
   const baselineEvidenceIds = samples.map(row => row.evidenceId);
-  const learningId = `topic-learning:${digest([EDITORIAL_TOPIC_LEARNING_VERSION, baselineEvidenceIds])}`;
+  const learningId = `topic-learning:${digest([EDITORIAL_TOPIC_LEARNING_VERSION,
+    samples.map(row => [row.evidenceId, row.topicKey, row.measuredShape?.hook, row.measuredShape?.structure])])}`;
   const baseline = samples.length ? samples.reduce((sum, row) => sum + row.score, 0) / samples.length : 0;
   const grouped = new Map<string, Sample[]>();
   for (const sample of samples) {
@@ -142,11 +211,13 @@ export function buildEditorialTopicOutcomeLearning({ tweets, performance, now = 
       const adjustment = Math.max(-MAXIMUM_ADJUSTMENT, Math.min(MAXIMUM_ADJUSTMENT,
         Math.log2((smoothed + 1) / (baseline + 1)) * .12));
       const evidenceIds = rows.map(row => row.evidenceId);
+      const spreadEvidence = compareWritingShapes(rows);
       return { id: `topic-prior:${digest([EDITORIAL_TOPIC_LEARNING_VERSION, topicKey, learningId, evidenceIds])}`,
         topic: [...rows].sort((a, b) => b.checked - a.checked || a.evidenceId.localeCompare(b.evidenceId))[0].topic,
         topicKey, sampleCount: rows.length, baselinePostCount: samples.length, baselineEngagement: round(baseline),
         observedEngagement: round(total / rows.length), smoothedEngagement: round(smoothed), confidence: round(confidence),
         adjustment: round(adjustment), evidenceIds, xTweetIds: rows.map(row => row.xTweetId),
+        ...(spreadEvidence.length ? { spreadEvidence } : {}),
         latestMeasuredAt: [...rows].sort((a, b) => b.checked - a.checked)[0].checkedAt };
     }).sort((a, b) => b.adjustment - a.adjustment || a.topicKey.localeCompare(b.topicKey));
   return { version: EDITORIAL_TOPIC_LEARNING_VERSION,
