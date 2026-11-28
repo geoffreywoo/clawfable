@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { getAiOperationalState, mutateAiOperationalState } from './kv-storage';
 import { EFFICIENT_GENERATION_POLICY } from './generation-efficiency';
+import { EXPIRED_ORIGINAL_RECEIPT_MESSAGE } from './source-validity';
 import { captureOriginalPaidRecovery, ORIGINAL_PAID_RECOVERY_KEY } from './original-paid-recovery';
 import { committedAiSpend, nextAiBudgetDayAt, type AiBudgetExhaustionScope, type AiSpendAttempt, type AiSpendLedger } from './ai-budget';
 
@@ -50,7 +51,9 @@ export async function claimGenerationJob(agentId: string, input: unknown, policy
     // A policy change or expired subject cannot reset today's account allowance.
     if (current?.blocker === 'budget_daily_exhausted' && current.nextAttemptAt > now) return {value: current, result: null, skip: true};
     const batchCooldown = current?.status === 'failed' && ['quality_empty','no_qualified_context','budget_job_exhausted','queue_rejected'].includes(current.blocker || '');
-    if (current && current.nextAttemptAt > now && current.policy === policy && (current.expiresAt > now || batchCooldown)) return {value: current, result: null, skip: true};
+    const expiredBatchCooldown = current?.status === 'failed' && (current.checkpoints.expiredIdeaIds as string[] | undefined)?.length
+      && ['subject_expired', 'stale_evidence'].includes(current.blocker || '');
+    if (current && current.nextAttemptAt > now && current.policy === policy && (current.expiresAt > now || batchCooldown || expiredBatchCooldown)) return {value: current, result: null, skip: true};
     const hasReserve = current?.status === 'queued' && (current.checkpoints.reserveIdeas as string[] || []).length > 0;
     const reusable = current && (current.policy === policy || compatiblePolicy?.(current)) && current.expiresAt > now && (hasReserve || !['queued','failed'].includes(current.status));
     if (!reusable && current && (current.id !== previous?.id || (current.revision || 0) !== (previous?.revision || 0))) return {value:current,result:null,skip:true};
@@ -87,6 +90,8 @@ export async function updateGenerationJob(agentId: string, job: Pick<GenerationJ
 }
 export class GenerationJobSession {
   deferred = false;
+  // Only this lease can attribute an expiry to the idea it actually selected.
+  selectedOriginalIdeaId?: string;
   constructor(readonly agentId: string, public job: GenerationJob) {}
   async checkpoint<T>(key: string, compute: () => Promise<T>): Promise<T> {
     if (Object.prototype.hasOwnProperty.call(this.job.checkpoints, key)) return structuredClone(this.job.checkpoints[key]) as T;
@@ -99,8 +104,38 @@ export class GenerationJobSession {
   async write(update: (job: GenerationJob) => GenerationJob) {
     this.job = await updateGenerationJob(this.agentId, this.job, update);
   }
+  /** Retain completed sibling results from older batches while retiring only obsolete selections. */
+  async finishExpiredOriginalIdeas(expiredIds: string[], outcome: string, retained: Array<{ ideaId?: string | null }> = []) {
+    const now = Date.now();
+    await this.write(current => {
+      const prior = current.checkpoints;
+      const survivingIds = [...new Set(retained.flatMap(item => item.ideaId ? [item.ideaId] : []))];
+      const consumed = expiredIds.filter(id => !survivingIds.includes(id));
+      const attemptedIdeas = [...new Set([...(prior.attemptedIdeas as string[] || []), ...consumed])];
+      const expiredIdeaIds = [...new Set([...(prior.expiredIdeaIds as string[] || []), ...consumed])];
+      const recoverable = (prior.paidRecoveryIdeaIds as string[] || []).filter(id => !expiredIdeaIds.includes(id));
+      const queued = new Set(prior.queuedIdeas as string[] || []);
+      const reserveIdeas = (prior.reserveIdeas as string[] || []).filter(id => !expiredIdeaIds.includes(id)
+        && !survivingIds.includes(id) && !queued.has(id) && (!attemptedIdeas.includes(id) || recoverable.includes(id)));
+      const checkpoints = { ...prior, attemptedIdeas, expiredIdeaIds, reserveIdeas,
+        ...(prior.paidRecoveryIdeaIds ? { paidRecoveryIdeaIds: recoverable } : {}) };
+      if (retained.length) return { ...current, status: 'assessed', result: retained, blocker: null, nextAttemptAt: 0,
+        checkpoints: { ...checkpoints, selectedIdeas: survivingIds } };
+      return { ...current, owner: null, leaseUntil: 0, result: undefined, checkpoints,
+        status: reserveIdeas.length ? 'deferred' : 'failed', stage: reserveIdeas.length ? 'ideas_ready' : current.stage,
+        blocker: reserveIdeas.length ? 'reserve_ready' : outcome,
+        nextAttemptAt: now + (reserveIdeas.length ? 1000 : 30 * 60_000) };
+    });
+  }
   async finish(result: unknown[], outcome: string, options: { budgetScope?: AiBudgetExhaustionScope } = {}) {
     const now = Date.now();
+    if (outcome === EXPIRED_ORIGINAL_RECEIPT_MESSAGE) outcome = 'subject_expired';
+    const expiredIdea = this.selectedOriginalIdeaId;
+    if (!result.length && expiredIdea && ['subject_expired', 'stale_evidence'].includes(outcome)
+      && (this.job.checkpoints.selectedIdeas as string[] | undefined)?.[0] === expiredIdea) {
+      await this.finishExpiredOriginalIdeas([expiredIdea], outcome);
+      return;
+    }
     const jobBudgetExhausted = outcome === 'budget_exhausted' && options.budgetScope === 'job';
     const dailyBudgetExhausted = outcome === 'budget_exhausted' && options.budgetScope === 'daily';
     const reserve = outcome === 'quality_empty' && !this.deferred && (this.job.checkpoints.reserveIdeas as string[] || []).length > 0;

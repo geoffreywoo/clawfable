@@ -210,6 +210,38 @@ describe('storage across independent server instances', () => {
     expect(await reader.getQueueVersion('a1')).toBe(before);
   });
 
+  it('finds a durable candidate hash after interrupted index writes and distinguishes pointer-only reservations', async () => {
+    const server = redisServer(), storage = independentStorage(server);
+    const candidate = editorialTweet({ id: '123', generationRunId: 'generation-job-test' });
+    const key = 'agent:13:ai:candidate-tweet:' + candidate.draftCandidateId;
+    expect(await storage.getPersistedGenerationCandidate('13', candidate)).toBeNull();
+    await server.set(key, { id: candidate.id });
+    expect(await storage.getPersistedGenerationCandidate('13', candidate)).toBeNull();
+    await server.hset('tweet:123', candidate as unknown as Record<string, unknown>);
+    const found = await storage.getPersistedGenerationCandidate('13', candidate);
+    expect(found).toMatchObject({ id: '123', content: candidate.content });
+    await storage.repairTweetIndexes(found!);
+    expect((await storage.getTweets('13')).map(t => t.id)).toEqual(['123']);
+    expect((await storage.getQueuedTweets('13')).map(t => t.id)).toEqual(['123']);
+    // Includes data created before the candidate-to-tweet key existed.
+    server.strings.delete(key);
+    expect(await storage.getPersistedGenerationCandidate('13', candidate)).toMatchObject({ id: '123' });
+    await server.set(key, { id: 'other' });
+    await expect(storage.getPersistedGenerationCandidate('13', candidate, found)).rejects.toThrow('candidate_persistence_mismatch');
+  });
+
+  it('fails closed on a foreign durable candidate or unreadable canonical record', async () => {
+    const server = redisServer(), storage = independentStorage(server);
+    const candidate = editorialTweet({ id: '123', generationRunId: 'generation-job-test' });
+    await server.set('agent:13:ai:candidate-tweet:' + candidate.draftCandidateId, { id: candidate.id });
+    await server.hset('tweet:123', { ...candidate, agentId: 'different' });
+    await expect(storage.getPersistedGenerationCandidate('13', candidate)).rejects.toThrow('candidate_persistence_mismatch');
+    await server.hset('tweet:123', { agentId: '13', content: 'different' });
+    await expect(storage.getPersistedGenerationCandidate('13', candidate)).rejects.toThrow('candidate_persistence_mismatch');
+    server.hgetall = async () => { throw new Error('read unavailable'); };
+    await expect(storage.getPersistedGenerationCandidate('13', candidate)).rejects.toThrow('read unavailable');
+  });
+
   it('preserves both outcome events when two servers read the same old array', async () => {
     const server = redisServer();
     const left = independentStorage(server), right = independentStorage(server);

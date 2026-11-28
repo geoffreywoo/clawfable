@@ -194,6 +194,53 @@ describe('single-path original production', () => {
     expect(args.deps.assess).toHaveBeenCalledTimes(1);
   });
 
+  it.each([true, false])('finishes only the newly selected stale idea when a valid reserve exists: %s', async hasReserve => {
+    const args = await setup();
+    const stale = { ...idea('stale'), briefId: 'withdrawn' };
+    const fresh = { ...idea('fresh'), briefId: 'current' };
+    await args.session.write(job => ({ ...job, expiresAt: hasReserve ? job.expiresAt : Date.now() + 5_000, checkpoints: {
+      subjects_ready: [{ id: 'withdrawn', valid: true }, { id: 'current', valid: true }],
+      ideas_ready: [idea('earlier'), stale, ...(hasReserve ? [fresh] : [])],
+      selectedIdeas: ['earlier'], attemptedIdeas: ['earlier'], reserveIdeas: ['stale', ...(hasReserve ? ['fresh'] : [])],
+    } }));
+    args.deps.validateSubjects.mockImplementation(async (_subjects, selected) => {
+      if (selected?.briefId === 'withdrawn') throw new Error('stale_evidence');
+    });
+
+    const startedAt = Date.now();
+    await expect(runOriginalProduction(args).catch(async error => {
+      await args.session.finish([], error.message);
+      throw error;
+    })).rejects.toThrow('stale_evidence');
+    const saved = (await getGenerationJob(args.session.agentId))!;
+    expect(saved).toMatchObject(hasReserve
+      ? { status: 'deferred', blocker: 'reserve_ready' }
+      : { status: 'failed', blocker: 'stale_evidence' });
+    expect(saved.checkpoints.attemptedIdeas).toEqual(['earlier', 'stale']);
+    expect(saved.checkpoints.expiredIdeaIds).toEqual(['stale']);
+    expect(args.deps.write).not.toHaveBeenCalled();
+    expect(args.deps.assess).not.toHaveBeenCalled();
+    if (!hasReserve) {
+      expect(saved.nextAttemptAt).toBeGreaterThanOrEqual(startedAt + 30 * 60_000);
+      expect(saved.nextAttemptAt).toBeLessThanOrEqual(Date.now() + 30 * 60_000);
+      expect(await claimGenerationJob(args.session.agentId, {}, 'policy', saved.expiresAt + 1)).toBeNull();
+    }
+    expect(await claimGenerationJob(args.session.agentId, {}, 'policy', saved.nextAttemptAt - 1)).toBeNull();
+    const next = (await claimGenerationJob(args.session.agentId, {}, 'policy', saved.nextAttemptAt))!;
+    if (hasReserve) {
+      expect(next.id).toBe(saved.id);
+      const [candidate] = (await runOriginalProduction({
+        deps: args.deps, session: new GenerationJobSession(args.session.agentId, next),
+      })).selected;
+      expect(candidate.ideaId).toBe(fresh.id);
+      expect(args.deps.ideate).not.toHaveBeenCalled();
+      expect(args.deps.write.mock.calls.map(([row]) => row.id)).toEqual([fresh.id]);
+    } else {
+      expect(next.id).not.toBe(saved.id);
+      expect(saved.checkpoints.reserveIdeas).toEqual([]);
+    }
+  });
+
   it('finishes a valid paid draft when an unused shortlisted subject becomes stale', async () => {
     const args = await setup();
     args.deps.loadSubjects.mockResolvedValue([{ id: 'subject', valid: true }, { id: 'unused', valid: true }]);

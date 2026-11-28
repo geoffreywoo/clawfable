@@ -17,6 +17,8 @@ const mocks = vi.hoisted(() => ({
   getTweets: vi.fn(),
   resetReadCache: vi.fn(),
   repairTweetIndexes: vi.fn(),
+  getPersistedGenerationCandidate: vi.fn(),
+  checkManualOriginalDispatch: vi.fn(),
   getAnalysis: vi.fn(),
   createTweet: vi.fn(),
   updateTweet: vi.fn(),
@@ -104,6 +106,7 @@ vi.mock('@/lib/original-repetition', async importOriginal => ({
 }));
 vi.mock('@/lib/original-post-dispatch', async importOriginal => ({
   ...await importOriginal<typeof import('@/lib/original-post-dispatch')>(),
+  checkManualOriginalDispatch: mocks.checkManualOriginalDispatch,
   reconcileOriginalPostDispatch: mocks.reconcileOriginalPostDispatch,
   dispatchOriginalPost: mocks.dispatchOriginalPost,
 }));
@@ -120,6 +123,7 @@ vi.mock('@/lib/kv-storage', () => ({
   getTweets: mocks.getTweets,
   resetReadCache: mocks.resetReadCache,
   repairTweetIndexes: mocks.repairTweetIndexes,
+  getPersistedGenerationCandidate: mocks.getPersistedGenerationCandidate,
   getAnalysis: mocks.getAnalysis,
   createTweet: mocks.createTweet,
   updateTweet: mocks.updateTweet,
@@ -502,6 +506,8 @@ beforeEach(() => {
   mocks.getGenerationCanary.mockResolvedValue(null);
   mocks.getGenerationJob.mockResolvedValue(null);
   mocks.repairTweetIndexes.mockResolvedValue(undefined);
+  mocks.getPersistedGenerationCandidate.mockImplementation(async (_agent, _candidate, indexed) => indexed || null);
+  mocks.checkManualOriginalDispatch.mockResolvedValue(null);
   mocks.acknowledgeGenerationQueue.mockResolvedValue(undefined);
   mocks.getOriginalRepetitionPublishIssue.mockReturnValue(null);
   mocks.getDraftCandidates.mockResolvedValue([]);
@@ -1342,6 +1348,39 @@ describe('autopilot remote debug logging', () => {
     expect(mocks.addLearningSignal).not.toHaveBeenCalled();
     expect(mocks.generateTweetBatchV2).toHaveBeenCalledTimes(1);
     expect(mocks.generateText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['queued', null, false],
+    ['draft', null, false],
+    ['posted', null, true],
+    ['deleted_from_x', null, true],
+    ['queued', 'pending', null],
+    ['queued', 'confirmed', true],
+  ] as const)('recovers an expired %s candidate with %s dispatch and acknowledgement %s', async (status, dispatch, expectedAck) => {
+    const agent = { ...baseAgent, id: '13', handle: 'geoffwoo' };
+    process.env.AUTOMATION_EXEMPT_AGENT_IDS = agent.id;
+    const candidate = editorialTweet({ generationRunId: 'generation-job-replay' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.parse(candidate.assessmentReceipt!.validUntil!) + 1);
+    const committed = { ...candidate, status };
+    const settings = { ...baseSettings, durableGenerationEnabled: true };
+    mocks.getProtocolSettings.mockResolvedValue(settings);
+    mocks.getAnalysis.mockResolvedValue({ agentId: agent.id });
+    mocks.getQueuedTweets.mockResolvedValue([]);
+    mocks.getTweets.mockResolvedValue([]);
+    mocks.buildGenerationContext.mockResolvedValue({ ...refillReadyContext, settings, allTweets: [] });
+    mocks.generateTweetBatchV2.mockResolvedValue([{ ...candidate, targetTopic: 'health', rationale: 'Stored result.' }]);
+    mocks.getPersistedGenerationCandidate.mockResolvedValue(committed);
+    mocks.checkManualOriginalDispatch.mockResolvedValue(dispatch ? { kind: dispatch } : null);
+
+    expect(await refillQueue(agent, 1, {}, { generationWorker: true })).toBe(0);
+    expect(mocks.repairTweetIndexes).toHaveBeenCalledExactlyOnceWith(committed);
+    if (expectedAck === null) expect(mocks.acknowledgeGenerationQueue).not.toHaveBeenCalled();
+    else expect(mocks.acknowledgeGenerationQueue).toHaveBeenCalledExactlyOnceWith(agent.id, candidate.generationRunId, expectedAck);
+    expect(mocks.updateTweet).not.toHaveBeenCalled();
+    expect(mocks.createTweetFromGeneratedCandidate).not.toHaveBeenCalled();
+    expect(mocks.postTweet).not.toHaveBeenCalled();
   });
 
   it.each(['posted', 'deleted_from_x', 'queued'] as const)('reconciles a %s replay with a known X receipt without negative acknowledgement', async status => {

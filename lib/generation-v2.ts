@@ -2,7 +2,7 @@ import { contextForOriginalMode, originalAuthorIdentity, ORIGINAL_EDITORIAL_CONT
 import { ORIGINAL_PROMPT_VERSION, originalModelContext } from './original-prompts';
 import { authoredVoiceInstruction } from './authored-voice-policy';
 import { assessSourceCopy, bindSourceCopyAssessment, SOURCE_COPY_ASSESSMENT_VERSION, SOURCE_COPY_JUDGMENT_SCHEMA, SOURCE_COPY_JUDGE_GUIDANCE, type SourceCopyAssessment } from './source-copy-assessment';
-import { createOriginalAssessmentReceipt } from './original-assessment-receipt';
+import { createOriginalAssessmentReceipt, getOriginalAssessmentReceiptIssue } from './original-assessment-receipt';
 import { assessOriginalRepetition, compactOriginalRepetitionContext, parseOriginalRepetitionAssessment, type OriginalRepetitionContext } from './original-repetition';
 import { finalCopyRejectionCodes } from './final-copy-policy';
 import { originalModelRequestKey, runOriginalModelStage } from './original-model-stage';
@@ -10,7 +10,7 @@ import { EDITORIAL_PRINCIPLES as DURABLE_EDITORIAL_CONTRACT, editorialAssessment
 import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, originalEditorialPreflightBlockers, groundedTakeTieBreak, type OriginalEditorialDecision } from './original-editorial-policy';
 import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import { buildSubjectPacket, type SubjectPacket } from './subject-packet';
-import { attributedSourceClaim, isCurrentSourceEvidence } from './source-validity';
+import { attributedSourceClaim, EXPIRED_ORIGINAL_RECEIPT_MESSAGE, isCurrentSourceEvidence } from './source-validity';
 import { GenerationJobSession, claimGenerationJob, jobFingerprint, GENERATION_JOB_VERSION, retireGenerationCanary } from './generation-job';
 import { editorialRejectionCodes, normalizeCandidateDisposition } from './candidate-disposition';
 import { PUBLISHING_V2_GEOFFREY_AI_AMBITION } from './publishing-quality-policy';
@@ -74,6 +74,8 @@ import {
   getDynamicIdeaSeeds,
   getAiOperationalState,
   getIdeaCandidates,
+  getPersistedGenerationCandidate,
+  repairTweetIndexes,
   getSemanticBlocks,
   getGenerationRuns,
   getSourceDocuments,
@@ -8079,6 +8081,31 @@ export async function assessExistingDraftUnderProductionPolicy(input: GenerateTw
   };
 }
 
+async function replayAssessedOriginals(agentId: string, session: GenerationJobSession, saved: RankedProtocolTweet[]) {
+  const retained: RankedProtocolTweet[] = [];
+  const expiredIds: string[] = [];
+  for (const item of saved) {
+    const issue = getOriginalAssessmentReceiptIssue({ ...item, agentId });
+    if (issue === EXPIRED_ORIGINAL_RECEIPT_MESSAGE) {
+      if (!item.ideaId || item.generationRunId !== session.job.id) throw new Error('invalid_original_result_lineage');
+      // A crash may have persisted the tweet before its queue acknowledgement.
+      // Recover that actual row through normal idempotent admission.
+      const persisted = await getPersistedGenerationCandidate(agentId, item);
+      if (!persisted) {
+        expiredIds.push(item.ideaId);
+        continue;
+      }
+      await repairTweetIndexes(persisted);
+    } else if (issue) {
+      throw new Error(issue);
+    }
+    retained.push(item);
+  }
+  if (expiredIds.length) await session.finishExpiredOriginalIdeas(expiredIds, 'subject_expired', retained);
+  else await session.finish(retained, 'completed');
+  return retained;
+}
+
 export async function generateTweetBatchV2(input: GenerateTweetBatchV2Input): Promise<RankedProtocolTweet[]> {
   if (!input.durableGeneration || input.agentId !== '13' || input.mode === 'preview' || input.persistArtifacts === false) return generateTweetBatchV2Internal(input);
   const retiredCanary = await retireGenerationCanary(input.agentId);
@@ -8108,9 +8135,11 @@ export async function generateTweetBatchV2(input: GenerateTweetBatchV2Input): Pr
   },saved=>({...saved as GenerateTweetBatchV2Input,allTweets:[]}));
   if (!job) return [];
   const session = new GenerationJobSession(input.agentId,job);
-  if (job.status === 'assessed' && job.result?.length) { await session.finish(job.result,'completed'); return job.result as RankedProtocolTweet[]; }
   let outcome = 'provider_failure';
   try {
+    if (job.status === 'assessed' && job.result?.length) {
+      return await replayAssessedOriginals(input.agentId, session, job.result as RankedProtocolTweet[]);
+    }
     // The claim migration preserves raw paid stages and recoverable copy. All
     // durable originals now resume through the same small production engine.
     const frozenInput = job.input as GenerateTweetBatchV2Input;
@@ -8121,6 +8150,12 @@ export async function generateTweetBatchV2(input: GenerateTweetBatchV2Input): Pr
     const savedBriefs = session.job.checkpoints.briefs as GenerationBriefV2[] || [];
     const savedDocuments = (session.job.checkpoints.context as [SourceDocument[]] | undefined)?.[0] || [];
     result = result.map(item=>{
+      // A paid assessment remains bound to the exact copy and expiry it approved.
+      if (item.assessmentReceipt) {
+        const issue = getOriginalAssessmentReceiptIssue({ ...item, agentId: input.agentId });
+        if (issue) throw new Error(issue);
+        return item;
+      }
       const idea = savedIdeas.find(i=>i.id===item.ideaId);
       const brief = savedBriefs.find(b=>b.id===idea?.briefId);
       return {...item,assessmentReceipt:createOriginalAssessmentReceipt({...item,agentId:input.agentId},{contentHash:jobFingerprint(item.content),policyVersion:item.qualityPolicyVersion || '',criticVersion:item.finalCriticVersion || '',assessedAt:new Date().toISOString(),
@@ -8131,7 +8166,15 @@ export async function generateTweetBatchV2(input: GenerateTweetBatchV2Input): Pr
     await session.finish(result,outcome);
     return result;
   } catch (error) {
-    await session.finish([],error instanceof Error ? error.message : 'provider_failure', error instanceof AiBudgetError ? { budgetScope: error.scope } : {}).catch(()=>null);
+    const reason = error instanceof Error ? error.message : 'provider_failure';
+    if (job.status === 'assessed' && job.result?.length) {
+      // A storage or integrity error during reconciliation cannot authorize
+      // publication or discard the saved assessment. Release the lease for retry.
+      await session.write(current => ({ ...current, owner: null, leaseUntil: 0, blocker: reason,
+        failures: current.failures + 1, nextAttemptAt: Date.now() + Math.min(120, 10 * 2 ** current.failures) * 60_000 })).catch(() => null);
+    } else {
+      await session.finish([], reason, error instanceof AiBudgetError ? { budgetScope: error.scope } : {}).catch(() => null);
+    }
     throw error;
   }
 }

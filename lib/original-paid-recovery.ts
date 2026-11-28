@@ -50,6 +50,7 @@ export function captureOriginalPaidRecovery(job: RecoveryJob): OriginalPaidRecov
   const entries = saved?.version === 1 ? structuredClone(saved.entries) : [];
   const excluded = new Set(saved?.version === 1 ? saved.excludedIdeaIds : []);
   for (const id of job.checkpoints.queuedIdeas as string[] || []) excluded.add(id);
+  for (const id of job.checkpoints.expiredIdeaIds as string[] || []) excluded.add(id);
   const attempted = new Set(job.checkpoints.attemptedIdeas as string[] || []);
   const currentIdeas = (Array.isArray(job.checkpoints.ideas_ready) ? job.checkpoints.ideas_ready : [])
     .filter((idea): idea is IdeaCandidate => typeof idea?.id === 'string' && typeof idea?.briefId === 'string');

@@ -1,5 +1,6 @@
 import { GenerationJobSession } from './generation-job';
 import { normalizeCandidateDisposition } from './candidate-disposition';
+import { EXPIRED_ORIGINAL_RECEIPT_MESSAGE } from './source-validity';
 import type { IdeaCandidate, DraftCandidate } from './types';
 import type { RankedPublishingCandidate } from './publishing-candidate';
 
@@ -40,6 +41,7 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
   session: GenerationJobSession;
   deps: OriginalProductionDependencies<Subject, Draft>;
 }): Promise<OriginalProductionResult<Subject, Draft>> {
+  session.selectedOriginalIdeaId = undefined;
   const subjects = await session.checkpoint('subjects_ready', deps.loadSubjects);
   const result = (outcome: OriginalProductionResult<Subject, Draft>['outcome'],
     ideas: IdeaCandidate[] = [], drafts: Draft[] = [], selected: RankedPublishingCandidate[] = []) => (
@@ -81,13 +83,21 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
     rejectionCodes: [], failureCategory: idea.id === chosen.id ? undefined : 'selection',
   }));
   const selectedIdea = ideas.find(idea => idea.id === chosen.id)!;
-  // A stale unused runner-up cannot invalidate paid work on this idea. Check
-  // the selected dependency even when its assessment is already checkpointed.
-  await deps.validateSubjects(subjects, selectedIdea);
+  // An older release deferred this deterministic failure without consuming the
+  // idea. Its frozen evidence cannot become current by replaying paid stages.
+  const savedReceiptExpired = previousSelection === selectedIdea.id
+    && session.job.stage === `assessed:${selectedIdea.id}` && session.job.blocker === EXPIRED_ORIGINAL_RECEIPT_MESSAGE;
+  if (savedReceiptExpired) {
+    session.selectedOriginalIdeaId = selectedIdea.id;
+    throw new Error(EXPIRED_ORIGINAL_RECEIPT_MESSAGE);
+  }
   await session.write(job => ({ ...job, stage: 'idea_selected', checkpoints: {
     ...job.checkpoints, ideas_ready: ideas, selectedIdeas: [selectedIdea.id],
     reserveIdeas: available.filter(idea => idea.id !== selectedIdea.id).map(idea => idea.id),
   } }));
+  session.selectedOriginalIdeaId = selectedIdea.id;
+  // Only the selected subject is required after ideation, including on replay.
+  await deps.validateSubjects(subjects, selectedIdea);
   await deps.persistIdeas?.(ideas);
 
   const assessed = await session.checkpoint(`assessed:${selectedIdea.id}`, async () => {

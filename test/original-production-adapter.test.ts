@@ -6,6 +6,7 @@ import { ORIGINAL_PAID_RECOVERY_KEY, type OriginalPaidRecovery } from '@/lib/ori
 import { ORIGINAL_EDITORIAL_CONTEXT_VERSION } from '@/lib/original-editorial-context';
 import { editorialRejectionCodes } from '@/lib/candidate-disposition';
 import { getGeneratedPublishIssue } from '@/lib/generation-origin';
+import { createOriginalAssessmentReceipt } from '@/lib/original-assessment-receipt';
 import { getPublishingV2AutopostQualityMargin, getPublishingV2FinalCriticVersion, getPublishingV2QualityPolicyVersion } from '@/lib/publishing-quality-policy';
 import type { GenerateTextOptions } from '@/lib/ai';
 import { generateTweetBatchV2, type GenerateTweetBatchV2Input, type GenerationBriefV2 } from '@/lib/generation-v2';
@@ -15,6 +16,7 @@ import { EDITORIAL_DIMENSIONS } from '@/lib/editorial-contract';
 import { saveEditorialSteering, getEditorialSteering } from '@/lib/editorial-steering';
 import * as steeringStore from '@/lib/editorial-steering';
 import * as storageStore from '@/lib/kv-storage';
+import * as generation from '@/lib/generation-v2';
 import { compactOriginalRepetitionContext } from '@/lib/original-repetition';
 import * as editorialContextStore from '@/lib/original-editorial-context';
 import { AUTHORED_VOICE_POLICY_VERSION } from '@/lib/authored-voice-policy';
@@ -443,6 +445,214 @@ describe('production original adapter', () => {
     expect(stored.every(draft => draft.rejectionCodes.includes('final_quality_margin'))).toBe(true);
     expect((await getGenerationRuns(input.agentId, 1))[0].outcomeCode).toBe('quality_empty');
   });
+});
+
+describe('scheduled recovery from expired original evidence', () => {
+  async function scheduledInput() {
+    const { jobSession, ...input } = await setup('13');
+    // The top-level worker obtains its own lease.
+    await mutateAiOperationalState('13', 'generation-job', () => ({ value: null, result: undefined }));
+    return input;
+  }
+
+  // Different source observation times give the two ideas independent expiry clocks.
+  // The reserve keeps its original clock through every retry.
+  function staggeredSubjectClocks() {
+    const build = generation.buildGenerationBriefsV2;
+    const observedAt = new Date(Date.now() - 24 * 3600_000 + 30_000).toISOString();
+    return vi.spyOn(generation, 'buildGenerationBriefsV2').mockImplementation(options => {
+      const [first] = build(options);
+      return [{ ...first, observedAt }, { ...first, id: 'fresh-reserve-subject', title: 'A different quiet evening' }];
+    });
+  }
+
+  it.each(['assessed result', 'legacy deferred assessment'] as const)(
+    'advances from an expired %s to an eligible reserve without repurchasing its paid stages',
+    async state => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const briefs = staggeredSubjectClocks();
+      try {
+        const input = await scheduledInput();
+        const [candidate] = await generateTweetBatchV2(input);
+        const initial = (await getGenerationJob('13'))!;
+        const expiredId = candidate.ideaId!;
+        const frozen = initial.checkpoints.subjects_ready as GenerationBriefV2[];
+        const reserve = (initial.checkpoints.ideas_ready as { id: string; briefId: string }[])
+          .find(idea => idea.briefId === 'fresh-reserve-subject')!;
+        const freshUntil = frozen.find(subject => subject.id === reserve.briefId)!.subjectPacket!.expiresAt;
+        expect(initial.status).toBe('assessed');
+        expect(getGeneratedPublishIssue(candidate, { accountHandle: 'geoffwoo' })).toBeNull();
+        expect(initial.checkpoints.selectedIdeas).toEqual([expiredId]);
+        if (state === 'legacy deferred assessment') {
+          await mutateAiOperationalState('13', 'generation-job', () => ({ value: {
+            ...initial, result: undefined, owner: null, leaseUntil: 0, nextAttemptAt: 0, status: 'deferred',
+            stage: `assessed:${expiredId}`, blocker: 'Subject evidence expired; reassessment with current evidence is required.',
+          }, result: undefined }));
+        }
+        vi.setSystemTime(initial.leaseUntil + 1);
+        expect(getGeneratedPublishIssue(candidate, { accountHandle: 'geoffwoo' })).toMatch(/expired/);
+        harness.generate.mockClear();
+
+        const wake = await generateTweetBatchV2(input).catch(error => {
+          expect(String(error.message)).toMatch(/expired/);
+          return [];
+        });
+        expect(wake).toEqual([]);
+        const deferred = (await getGenerationJob('13'))!;
+        expect(deferred).toMatchObject({ id: initial.id, status: 'deferred', blocker: 'reserve_ready' });
+        expect(deferred.checkpoints.attemptedIdeas).toContain(expiredId);
+        expect(deferred.checkpoints.queuedIdeas || []).not.toContain(expiredId);
+        expect(harness.generate).not.toHaveBeenCalled();
+
+        vi.setSystemTime(deferred.nextAttemptAt + 1);
+        const [fresh] = await generateTweetBatchV2(input);
+        expect(fresh.ideaId).toBe(reserve.id);
+        expect(fresh.assessmentReceipt?.validUntil).toBe(freshUntil);
+        expect(getGeneratedPublishIssue(fresh, { accountHandle: 'geoffwoo' })).toBeNull();
+        expect(getGeneratedPublishIssue({ ...fresh, content: 'Edited after assessment.' },
+          { accountHandle: 'geoffwoo' })).toMatch(/changed after assessment/);
+        expect(harness.generate.mock.calls.map(([options]) => options.task)).toEqual(['tweet_writing', 'copy_judgment']);
+        const recovered = (await getGenerationJob('13'))!;
+        expect(recovered.id).toBe(initial.id);
+        expect(recovered.checkpoints.subjects_ready).toEqual(frozen);
+        for (const [key, value] of Object.entries(initial.checkpoints)) {
+          if (key.startsWith('call:') || key === `assessed:${expiredId}` || key === `drafts_ready:${expiredId}`) {
+            expect(recovered.checkpoints[key]).toEqual(value);
+          }
+        }
+      } finally {
+        briefs.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(['same idea', 'different idea'])('keeps a still-approved sibling from a mixed legacy result (%s)', async lineage => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const input = await scheduledInput();
+      const [fresh] = await generateTweetBatchV2(input);
+      const initial = (await getGenerationJob('13'))!;
+      // Older assessed batches could store multiple variants under one job. Create
+      // the older variant while its time-limited approval is still current.
+      const older = { ...fresh, ideaId: lineage === 'same idea' ? fresh.ideaId : 'earlier-idea',
+        draftCandidateId: `${fresh.draftCandidateId}-earlier` };
+      older.assessmentReceipt = createOriginalAssessmentReceipt({ ...older, agentId: '13' }, {
+        ...fresh.assessmentReceipt!, validUntil: new Date(Date.now() + 1000).toISOString(),
+      });
+      await mutateAiOperationalState('13', 'generation-job', () => ({ value: {
+        ...initial, result: [older, fresh], checkpoints: { ...initial.checkpoints,
+          selectedIdeas: [...new Set([older.ideaId, fresh.ideaId])] },
+      }, result: undefined }));
+      vi.setSystemTime(initial.leaseUntil + 1);
+      expect(getGeneratedPublishIssue(older, { accountHandle: 'geoffwoo' })).toMatch(/expired/);
+      expect(getGeneratedPublishIssue(fresh, { accountHandle: 'geoffwoo' })).toBeNull();
+      harness.generate.mockClear();
+      expect(await generateTweetBatchV2(input)).toEqual([fresh]);
+      const saved = (await getGenerationJob('13'))!;
+      expect(saved).toMatchObject({ id: initial.id, status: 'assessed', result: [fresh] });
+      expect(saved.checkpoints.selectedIdeas).toEqual([fresh.ideaId]);
+      expect(saved.checkpoints.expiredIdeaIds || []).toEqual(lineage === 'same idea' ? [] : [older.ideaId]);
+      expect(saved.checkpoints.queuedIdeas || []).toEqual([]);
+      expect(harness.generate).not.toHaveBeenCalled();
+      await acknowledgeGenerationQueue('13', saved.id, true);
+      expect((await getGenerationJob('13'))!.checkpoints.queuedIdeas).toEqual([fresh.ideaId]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('does not bind the saved judgment to changed copy when finishing an assessment checkpoint', async () => {
+    const input = await scheduledInput();
+    const [approved] = await generateTweetBatchV2(input);
+    const initial = (await getGenerationJob('13'))!;
+    const key = `assessed:${approved.ideaId}`;
+    const assessed = initial.checkpoints[key] as { selected: typeof approved[] };
+    // Older judgments did not also bind the copy in a separate repetition proof.
+    const original = assessed.selected[0];
+    const { repetition, ...legacyDecision } = original.assessmentReceipt!.editorialDecision!;
+    const legacyReceipt = createOriginalAssessmentReceipt({ ...original, agentId: '13' }, {
+      ...original.assessmentReceipt!, editorialDecision: legacyDecision,
+    });
+    const changed = { ...original, assessmentReceipt: legacyReceipt, content: 'Different words after the judgment.' };
+    expect(getGeneratedPublishIssue(changed, { accountHandle: 'geoffwoo' })).toMatch(/changed after assessment/);
+    await mutateAiOperationalState('13', 'generation-job', () => ({ value: {
+      ...initial, status: 'deferred', result: undefined, owner: null, leaseUntil: 0, nextAttemptAt: 0,
+      checkpoints: { ...initial.checkpoints, [key]: { ...assessed, selected: [changed] } },
+    }, result: undefined }));
+    harness.generate.mockClear();
+    await expect(generateTweetBatchV2(input)).rejects.toThrow(/changed after assessment/);
+    const saved = (await getGenerationJob('13'))!;
+    expect(saved.result || []).toEqual([]);
+    expect(saved.checkpoints.queuedIdeas || []).toEqual([]);
+    expect((saved.checkpoints[key] as typeof assessed).selected[0].assessmentReceipt).toEqual(legacyReceipt);
+    expect(harness.generate).not.toHaveBeenCalled();
+  });
+
+  it('retires only the current idea when its evidence expires during an already paid judgment', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const briefs = staggeredSubjectClocks();
+    try {
+      const input = await scheduledInput();
+      const respond = harness.generate.getMockImplementation()!;
+      let firstJudgment = true;
+      harness.generate.mockImplementation(async options => {
+        const result = await respond(options);
+        if (options.task === 'copy_judgment' && firstJudgment) {
+          firstJudgment = false;
+          vi.setSystemTime(Date.now() + 30_001);
+        }
+        return result;
+      });
+      await expect(generateTweetBatchV2(input)).rejects.toThrow('Subject evidence expired');
+      const deferred = (await getGenerationJob('13'))!;
+      expect(deferred).toMatchObject({ status: 'deferred', blocker: 'reserve_ready' });
+      expect(deferred.checkpoints.attemptedIdeas).toEqual(['idea-0']);
+      expect(deferred.checkpoints.queuedIdeas || []).toEqual([]);
+      vi.setSystemTime(deferred.nextAttemptAt + 1);
+      const [fresh] = await generateTweetBatchV2(input);
+      expect(fresh.ideaId).toBe('idea-3');
+      expect(fresh.generationRunId).toBe(deferred.id);
+      expect(getGeneratedPublishIssue(fresh, { accountHandle: 'geoffwoo' })).toBeNull();
+      expect(harness.generate.mock.calls.map(([options]) => options.task)).toEqual([
+        'idea_generation', 'tweet_writing', 'copy_judgment', 'tweet_writing', 'copy_judgment',
+      ]);
+    } finally {
+      briefs.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('retains the same selected idea on a transient provider error, then retries only its missing judgment', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const input = await scheduledInput();
+      const respond = harness.generate.getMockImplementation()!;
+      let firstJudgment = true;
+      harness.generate.mockImplementation(async options => {
+        if (options.task === 'copy_judgment' && firstJudgment) {
+          firstJudgment = false;
+          throw new Error('provider session expired while reading response');
+        }
+        return respond(options);
+      });
+      await expect(generateTweetBatchV2(input)).rejects.toThrow('provider session expired while reading response');
+      const deferred = (await getGenerationJob('13'))!;
+      expect(deferred.status).toBe('deferred');
+      expect(deferred.blocker).toBe('provider session expired while reading response');
+      expect(deferred.checkpoints.attemptedIdeas || []).toEqual([]);
+      const [ideaId] = deferred.checkpoints.selectedIdeas as string[];
+      expect(deferred.checkpoints[`drafts_ready:${ideaId}`]).toBeDefined();
+      vi.setSystemTime(deferred.nextAttemptAt + 1);
+      const [fresh] = await generateTweetBatchV2(input);
+      expect(fresh.ideaId).toBe(ideaId);
+      expect(getGeneratedPublishIssue(fresh, { accountHandle: 'geoffwoo' })).toBeNull();
+      expect(harness.generate.mock.calls.map(([options]) => options.task)).toEqual([
+        'idea_generation', 'tweet_writing', 'copy_judgment', 'copy_judgment',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
 });
 
 describe('durable repetition comparison context', () => {
