@@ -172,12 +172,13 @@ export async function replyToTweet(
 
 export async function fetchTweetById(
   keys: TwitterKeys,
-  tweetId: string
-): Promise<{ id: string; text: string; authorId: string; authorUsername: string; likes: number; createdAt: string; inReplyToId: string | null } | null> {
+  tweetId: string,
+  options?: { includePortableTextMetadata?: boolean },
+): Promise<{ id: string; text: string; authorId: string; authorUsername: string; likes: number; createdAt: string; inReplyToId: string | null; isPortableOriginal?: boolean } | null> {
   const client = createClient(keys);
   try {
     const result = await client.v2.singleTweet(tweetId, {
-      'tweet.fields': ['created_at', 'author_id', 'public_metrics', 'referenced_tweets', 'conversation_id'],
+      'tweet.fields': ['created_at', 'author_id', 'public_metrics', 'referenced_tweets', 'conversation_id', ...(options?.includePortableTextMetadata ? ['attachments' as const] : [])],
       expansions: ['author_id'],
       'user.fields': ['username'],
     });
@@ -195,6 +196,7 @@ export async function fetchTweetById(
       likes: tweet.public_metrics?.like_count ?? 0,
       createdAt: tweet.created_at || new Date().toISOString(),
       inReplyToId: repliedTo?.id || null,
+      ...(options?.includePortableTextMetadata ? { isPortableOriginal: !refs?.length && !(tweet as any).attachments } : {}),
     };
   } catch {
     return null;
