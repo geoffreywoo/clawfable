@@ -10,7 +10,7 @@ import { EDITORIAL_PRINCIPLES as DURABLE_EDITORIAL_CONTRACT, editorialAssessment
 import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, originalEditorialPreflightBlockers, groundedTakeTieBreak, type OriginalEditorialDecision } from './original-editorial-policy';
 import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import { buildSubjectPacket, type SubjectPacket } from './subject-packet';
-import { attributedSourceClaim, EXPIRED_ORIGINAL_RECEIPT_MESSAGE, isCurrentSourceEvidence } from './source-validity';
+import { attributedSourceClaim, EXPIRED_ORIGINAL_RECEIPT_MESSAGE, isCurrentSourceEvidence, sourceEvidenceWindow } from './source-validity';
 import { GenerationJobSession, claimGenerationJob, jobFingerprint, GENERATION_JOB_VERSION, retireGenerationCanary } from './generation-job';
 import { editorialRejectionCodes, normalizeCandidateDisposition } from './candidate-disposition';
 import { PUBLISHING_V2_GEOFFREY_AI_AMBITION } from './publishing-quality-policy';
@@ -160,7 +160,6 @@ import {
   ANTIFUND_PORTFOLIO_CONVICTION_DETECTOR_VERSION,
   ANTIFUND_PORTFOLIO_POLICY_VERSION,
   ANTIFUND_PORTFOLIO_PROMOTION_POLICY_VERSION,
-  ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT,
   ANTIFUND_PORTFOLIO_SNAPSHOT_VERSION,
   ANTIFUND_PORTFOLIO_SOURCE_URL,
   buildAntiFundPortfolioContext,
@@ -859,6 +858,11 @@ function evidenceReferences(documents: SourceDocument[]): TweetEvidenceReference
   }));
 }
 
+// A null expiry means unbounded validity to the receipt checker. Invalid dates must expire.
+function evidenceExpiryIso(timestamp: number): string {
+  return new Date(timestamp).toJSON() ?? new Date(0).toISOString();
+}
+
 function publishingEvidenceReferences(documents: SourceDocument[]): GenerationEvidenceReference[] {
   return documents.slice(0, 6).map((document) => ({
     id: `research-source:${document.id}`,
@@ -870,7 +874,7 @@ function publishingEvidenceReferences(documents: SourceDocument[]): GenerationEv
     content: document.claims.map((claim) => claim.text).join(' ').slice(0, 1600) || document.excerpt,
     publishedAt: document.publishedAt,
     verifiedAt: document.fetchedAt,
-    expiresAt: ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT,
+    expiresAt: evidenceExpiryIso(sourceEvidenceWindow(document).expiresAt),
     trustTier: document.trustTier,
   }));
 }
@@ -934,7 +938,7 @@ function portfolioCompanyEvidenceReference(
     content: `${context.companyName} is listed as a selected Anti Fund investment. This supports subject selection and the relationship label only; it does not support a current event, private interaction, performance claim, or product claim.`,
     publishedAt: null,
     verifiedAt: '2026-08-21T00:00:00.000Z',
-    expiresAt: null,
+    expiresAt: evidenceExpiryIso(Date.parse(context.snapshotExpiresAt)),
     trustTier: 'primary',
   };
 }
