@@ -1147,6 +1147,64 @@ describe('Astra creative pilot', () => {
   });
 });
 
+describe('GPT-6 candidate compatibility', () => {
+  it.each(['gpt-6.1-sol', 'gpt-6-luna'])('captures %s response IDs before completion and preserves structured output', async (model) => {
+    delete process.env.AI_MODEL_POLICY;
+    const onResponseId = vi.fn();
+    const schema = { type: 'object', additionalProperties: false, required: ['content'], properties: { content: { type: 'string' } } };
+    const response = { id: 'resp-candidate', model, status: 'completed', output_text: '{"content":"Complete"}',
+      usage: { input_tokens: 100, output_tokens: 80, output_tokens_details: { reasoning_tokens: 60 } } };
+    const create = vi.fn().mockImplementation(async () => (async function* () {
+      yield { type: 'response.created', response: { ...response, status: 'in_progress', output_text: '', usage: null } };
+      expect(onResponseId).toHaveBeenCalledExactlyOnceWith('resp-candidate');
+      yield { type: 'response.output_text.delta', delta: 'Partial copy must not be returned' };
+      yield { type: 'response.completed', response };
+    })());
+    const { generateText } = await loadGeneratorWithOpenAiMock(create);
+    const result = await generateText({ modelChain: [{ provider: 'openai', model }], system: 'Write JSON.', prompt: 'Test.',
+      maxTokens: 600, openAiReasoningEffort: 'medium', temperature: .8, jsonSchema: schema, onResponseId });
+    expect(create.mock.calls[0][0]).toMatchObject({ model, stream: true, reasoning: { effort: 'medium' }, max_output_tokens: 8192,
+      text: { format: { type: 'json_schema', strict: true, schema } } });
+    expect(create.mock.calls[0][0]).not.toHaveProperty('temperature');
+    expect(result).toMatchObject({ text: response.output_text, model, providerModel: model, reasoningEffort: 'medium',
+      reasoningTokens: 60, responseProgress: { responseId: response.id, status: 'completed', outputTokenLimit: 8192 } });
+  });
+
+  it.each([
+    ['gpt-6.1-sol', 'none', 'low'], ['gpt-6.1-sol', 'minimal', 'low'],
+    ['gpt-6-luna', 'minimal', 'low'], ['gpt-6-luna', 'none', 'none'],
+  ] as const)('normalizes %s reasoning %s to %s', async (model, requested, effective) => {
+    delete process.env.AI_MODEL_POLICY;
+    const create = vi.fn().mockResolvedValue({ status: 'completed', model, output_text: 'Done' });
+    const { generateText } = await loadGeneratorWithOpenAiMock(create);
+    await generateText({ modelChain: [{ provider: 'openai', model }], system: 'Classify.', prompt: 'Test.',
+      maxTokens: 600, openAiReasoningEffort: requested, temperature: .2 });
+    expect(create.mock.calls[0][0]).toMatchObject({ reasoning: { effort: effective }, max_output_tokens: effective === 'none' ? 600 : 8192 });
+    if (effective === 'none') expect(create.mock.calls[0][0]).toHaveProperty('temperature', .2);
+    else expect(create.mock.calls[0][0]).not.toHaveProperty('temperature');
+  });
+
+  it.each(['gpt-6.1-sol', 'gpt-6-luna'])('rejects an interrupted %s stream while retaining its recovery ID', async (model) => {
+    delete process.env.AI_MODEL_POLICY;
+    const create = vi.fn().mockImplementation(async () => (async function* () {
+      yield { type: 'response.created', response: { id: 'resp-interrupted', model, status: 'in_progress' } };
+      yield { type: 'response.output_text.delta', delta: 'Do not publish' };
+    })());
+    const { generateText } = await loadGeneratorWithOpenAiMock(create);
+    await expect(generateText({ modelChain: [{ provider: 'openai', model }], system: 'Write.', prompt: 'Test.', maxTokens: 600 }))
+      .rejects.toMatchObject({ code: 'OPENAI_STREAM_INCOMPLETE', responseProgress: { responseId: 'resp-interrupted', providerModel: model } });
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps all-Astra policy authoritative over explicit GPT-6 candidates', async () => {
+    const create = vi.fn().mockResolvedValue({ status: 'completed', model: 'gpt-6-astra', output_text: 'Done' });
+    const { generateText } = await loadGeneratorWithOpenAiMock(create);
+    process.env.AI_MODEL_POLICY = 'astra_all';
+    await generateText({ modelChain: [{ provider: 'openai', model: 'gpt-6.1-sol' }], system: 'Write.', prompt: 'Test.', maxTokens: 600 });
+    expect(create.mock.calls[0][0].model).toBe('gpt-6-astra');
+  });
+});
+
 describe('operator-directed all-Astra production policy', () => {
   it('routes every task and stack to Astra with no older fallback', async () => {
     const router=await loadDefaultRouter();process.env.AI_MODEL_POLICY='astra_all';

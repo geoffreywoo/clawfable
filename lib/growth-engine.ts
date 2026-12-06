@@ -1,110 +1,25 @@
 import type {
   AgentLearnings,
-  AudienceSegment,
   ContentSourceLane,
   MediaExperimentType,
   Mention,
-  PersonalizationMemory,
-  PostLogEntry,
   PostPortfolioRole,
-  ProtocolSettings,
-  RelationshipOpportunity,
   ReplyMiningInsight,
-  TrendOpportunity,
   TweetPerformance,
   ViralityPostmortem,
 } from './types';
 import { classifyAudienceVoiceComplaint } from './audience-feedback';
-import type { EnrichedTrendingTopic } from './source-planner';
-import { computeActionRewards, inferAudienceSegment } from './virality-signals';
+import { computeActionRewards } from './virality-signals';
 import { inferContentSpreadMechanics } from './winner-learning';
 import { describeFrontierForecastPattern } from './frontier-forecast-learning';
 import { weightedSpreadEngagement } from './performance-signals';
-
-export const PORTFOLIO_SEQUENCE: PostPortfolioRole[] = [
-  'proof',
-  'contrarian',
-  'story',
-  'reply_bait',
-  'trend',
-  'media',
-  'relationship',
-];
-
-export const MEDIA_SEQUENCE: MediaExperimentType[] = ['text_only', 'image', 'screenshot', 'meme', 'video'];
 
 function clamp(value: number, min = 0, max = 1): number {
   return Math.max(min, Math.min(max, value));
 }
 
-function normalizeHandle(value: string | null | undefined): string {
-  return (value || '').replace(/^@/, '').trim().toLowerCase();
-}
-
 function weightedEngagement(entry: TweetPerformance): number {
   return weightedSpreadEngagement(entry);
-}
-
-function parseDate(value: string | null | undefined): number {
-  const parsed = value ? Date.parse(value) : NaN;
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function topicLabel(value: string | null | undefined): string {
-  return (value || 'general').trim().replace(/[_-]+/g, ' ');
-}
-
-function rankLearnedRoles(learnings: AgentLearnings | null): PostPortfolioRole[] {
-  return (learnings?.portfolioRolePerformance || [])
-    .filter((entry) => entry.posts >= 2)
-    .sort((a, b) => b.avgEngagement - a.avgEngagement || b.wins - a.wins)
-    .map((entry) => entry.role);
-}
-
-export function normalizePortfolioRole(value: unknown): PostPortfolioRole {
-  return PORTFOLIO_SEQUENCE.includes(value as PostPortfolioRole)
-    ? value as PostPortfolioRole
-    : 'proof';
-}
-
-export function normalizeMediaExperimentType(value: unknown): MediaExperimentType {
-  return MEDIA_SEQUENCE.includes(value as MediaExperimentType)
-    ? value as MediaExperimentType
-    : 'text_only';
-}
-
-export function buildPostPortfolioPlan({
-  count,
-  settings,
-  learnings,
-}: {
-  count: number;
-  settings?: Partial<ProtocolSettings> | null;
-  learnings?: AgentLearnings | null;
-}): PostPortfolioRole[] {
-  if (count <= 0) return [];
-
-  if (settings?.portfolioOptimizerEnabled === false) {
-    return Array.from({ length: count }, (_, index) => PORTFOLIO_SEQUENCE[index % 4]);
-  }
-
-  const learned = rankLearnedRoles(learnings);
-  const base = [...new Set([...learned.slice(0, 3), ...PORTFOLIO_SEQUENCE])];
-  const roles: PostPortfolioRole[] = [];
-  for (let index = 0; index < count; index++) {
-    roles.push(base[index % base.length]);
-  }
-
-  const hasMedia = roles.includes('media');
-  const mediaRate = Math.max(0, Math.min(100, settings?.mediaExperimentRate ?? 15));
-  if (!hasMedia && count >= 5 && mediaRate > 0) {
-    roles[count - 1] = 'media';
-  }
-  if (!roles.includes('relationship') && count >= 7) {
-    roles[Math.max(0, count - 2)] = 'relationship';
-  }
-
-  return roles;
 }
 
 export function inferPortfolioRole({
@@ -130,77 +45,6 @@ export function inferPortfolioRole({
   if (creativeLane === 'contrarian_angle' || /\b(most people|everyone|nobody)\b.+\b(wrong|miss|underestimate|overrate)\b/i.test(content)) return 'contrarian';
   if (/\b\d+[%x]?\b|\$\d|\bdata\b|\bproof\b|\bcase study\b|\bbenchmark\b/i.test(text)) return 'proof';
   return 'proof';
-}
-
-export function inferMediaExperimentType({
-  content,
-  portfolioRole,
-  slot,
-  mediaExperimentRate = 15,
-}: {
-  content: string;
-  portfolioRole?: PostPortfolioRole | null;
-  slot?: number | null;
-  mediaExperimentRate?: number;
-}): MediaExperimentType {
-  const text = content.toLowerCase();
-  if (portfolioRole !== 'media') {
-    const rate = Math.max(0, Math.min(100, mediaExperimentRate));
-    if (!slot || rate <= 0 || (slot % Math.max(2, Math.round(100 / Math.max(rate, 1))) !== 0)) {
-      return 'text_only';
-    }
-  }
-  if (/\b(screenshot|interface|dashboard|terminal|chart|graph|table)\b/.test(text)) return 'screenshot';
-  if (/\b(meme|absurd|joke|funny|weird)\b/.test(text)) return 'meme';
-  if (/\b(video|walkthrough|demo|clip)\b/.test(text)) return 'video';
-  return portfolioRole === 'media' ? 'image' : 'text_only';
-}
-
-export function buildMediaBrief({
-  content,
-  topic,
-  mediaExperimentType,
-}: {
-  content: string;
-  topic?: string | null;
-  mediaExperimentType?: MediaExperimentType | null;
-}): string | null {
-  const type = normalizeMediaExperimentType(mediaExperimentType);
-  if (type === 'text_only') return null;
-  const cleanTopic = topicLabel(topic);
-  const thesis = content.replace(/\s+/g, ' ').slice(0, 140);
-  if (type === 'screenshot') return `Pair with a crisp screenshot or simple table that proves the ${cleanTopic} claim: ${thesis}`;
-  if (type === 'meme') return `Pair with a simple native meme that makes the ${cleanTopic} insight instantly legible without weakening the claim.`;
-  if (type === 'video') return `Pair with a short demo or talking-head clip showing the ${cleanTopic} point in motion: ${thesis}`;
-  return `Pair with one clean visual that makes the ${cleanTopic} idea concrete: ${thesis}`;
-}
-
-export function buildTrendOpportunities(
-  agentId: string,
-  enriched: EnrichedTrendingTopic[],
-): TrendOpportunity[] {
-  const now = new Date().toISOString();
-  return enriched
-    .filter((topic) => topic.sourceLane !== 'reject')
-    .sort((a, b) => b.fitScores.total - a.fitScores.total || b.relevanceScore - a.relevanceScore)
-    .slice(0, 12)
-    .map((topic) => ({
-      id: `${agentId}:trend:${topic.id}:${parseDate(topic.timestamp) || Date.now()}`,
-      agentId,
-      topicId: String(topic.id),
-      headline: topic.headline,
-      category: topic.category,
-      source: topic.source,
-      topTweetId: topic.topTweet?.id || null,
-      topTweetAuthor: topic.topTweet?.author || null,
-      topTweetText: topic.topTweet?.text || null,
-      topTweetLikes: topic.topTweet?.likes || 0,
-      fitScore: topic.fitScores.total,
-      sourceLane: topic.sourceLane,
-      suggestedAngle: topic.plannerReason,
-      status: 'new',
-      createdAt: now,
-    }));
 }
 
 export function mineReplyInsights(mentions: Mention[], limit = 8): ReplyMiningInsight[] {
@@ -243,101 +87,6 @@ export function mineReplyInsights(mentions: Mention[], limit = 8): ReplyMiningIn
   return insights
     .sort((a, b) => b.opportunityScore - a.opportunityScore || a.prompt.localeCompare(b.prompt))
     .slice(0, limit);
-}
-
-export function buildRelationshipOpportunities({
-  agentId,
-  mentions,
-  postLog,
-  performanceHistory,
-  limit = 12,
-}: {
-  agentId: string;
-  mentions: Mention[];
-  postLog: PostLogEntry[];
-  performanceHistory: TweetPerformance[];
-  limit?: number;
-}): RelationshipOpportunity[] {
-  const now = new Date().toISOString();
-  const interactionCounts = new Map<string, { handle: string; likes: number; retweets: number; mentions: Mention[] }>();
-
-  for (const mention of mentions) {
-    const handle = normalizeHandle(mention.authorHandle);
-    if (!handle) continue;
-    const current = interactionCounts.get(handle) || { handle, likes: 0, retweets: 0, mentions: [] };
-    current.likes += mention.engagementLikes || 0;
-    current.retweets += mention.engagementRetweets || 0;
-    current.mentions.push(mention);
-    interactionCounts.set(handle, current);
-  }
-
-  for (const entry of postLog) {
-    const match = entry.reason?.match(/@([a-zA-Z0-9_]{2,20})/) || entry.content.match(/^@([a-zA-Z0-9_]{2,20})/);
-    const handle = normalizeHandle(match?.[1]);
-    if (!handle) continue;
-    const current = interactionCounts.get(handle) || { handle, likes: 0, retweets: 0, mentions: [] };
-    interactionCounts.set(handle, current);
-  }
-
-  const recentWinningTopics = performanceHistory
-    .filter((entry) => weightedEngagement(entry) >= 10)
-    .slice(0, 25)
-    .map((entry) => entry.topic)
-    .filter(Boolean) as string[];
-
-  return [...interactionCounts.values()]
-    .map((entry) => {
-      const latest = [...entry.mentions].sort((a, b) => parseDate(b.createdAt) - parseDate(a.createdAt))[0] || null;
-      const cluster = latest ? inferAudienceSegment(latest.content, recentWinningTopics[0] || latest.content) : 'reply_regulars';
-      const questionBoost = latest?.content.includes('?') ? 0.14 : 0;
-      // Same reach weighting as reply scoring: a recurring interactor with a
-      // large audience is the highest-leverage relationship target. Small and
-      // unknown audiences are never penalized.
-      const authorFollowers = entry.mentions
-        .map((mention) => mention.authorFollowers)
-        .find((value): value is number => typeof value === 'number' && value > 0) ?? null;
-      const reachBoost = typeof authorFollowers === 'number' && authorFollowers >= 10_000
-        ? Math.min(0.16, Math.log10(authorFollowers / 1_000) * 0.053)
-        : 0;
-      const score = clamp(
-        0.28
-        + Math.min(0.24, entry.mentions.length * 0.06)
-        + Math.min(0.22, (entry.likes + entry.retweets * 2) / 80)
-        + questionBoost
-        + reachBoost
-      );
-      const suggestedAction: RelationshipOpportunity['suggestedAction'] =
-        latest?.tweetId ? 'reply' : entry.mentions.length >= 2 ? 'study' : 'follow';
-
-      return {
-        id: `${agentId}:relationship:${entry.handle}`,
-        agentId,
-        handle: entry.handle,
-        name: latest?.author || null,
-        tweetId: latest?.tweetId || null,
-        tweetUrl: latest?.tweetId ? `https://x.com/${entry.handle}/status/${latest.tweetId}` : null,
-        contentSample: latest?.content || null,
-        networkCluster: cluster,
-        score: Math.round(score * 100),
-        reason: latest
-          ? `Recurring or high-signal reply from @${entry.handle}; answer with substance or study their language.`
-          : `@${entry.handle} appears in recent interaction logs and may be worth relationship-building.`,
-        suggestedAction,
-        status: 'new',
-        lastSeenAt: latest?.createdAt || now,
-        createdAt: now,
-      } satisfies RelationshipOpportunity;
-    })
-    .sort((a, b) => b.score - a.score || parseDate(b.lastSeenAt) - parseDate(a.lastSeenAt))
-    .slice(0, limit);
-}
-
-export function shouldCreateVelocityFollowup(entry: TweetPerformance): boolean {
-  if (!entry.xTweetId || !entry.content.trim()) return false;
-  if (entry.source !== 'autopilot' && entry.source !== 'manual') return false;
-  if (entry.performanceCheckpoint !== 'early_30m' && entry.performanceCheckpoint !== 'momentum_2h') return false;
-  const score = entry.earlyVelocityScore ?? 0;
-  return score >= 0.58 || entry.replies >= 2 || weightedEngagement(entry) >= 24;
 }
 
 export function buildViralityPostmortem(
@@ -457,29 +206,4 @@ export function summarizeReplyMiningInsights(insights: ReplyMiningInsight[]): st
   return insights
     .slice(0, 5)
     .map((insight) => `${insight.theme}: ${insight.prompt}`);
-}
-
-export function defaultPersonalizationMemory(): PersonalizationMemory {
-  return {
-    alwaysDoMoreOfThis: [],
-    neverDoThisAgain: [],
-    topicsWithMomentum: [],
-    formatsUnderTested: [],
-    operatorHiddenPreferences: [],
-    editTransformations: [],
-    referenceBank: [],
-    conversationInsights: [],
-    audienceSegmentLessons: [],
-    promptStrategyLessons: [],
-    networkClusterLessons: [],
-    mediaExperimentLessons: [],
-    portfolioLessons: [],
-    relationshipLessons: [],
-    viralityPostmortems: [],
-    replyMiningInsights: [],
-    outcomeFatigueLessons: [],
-    identityConstraints: [],
-    weeklyChanges: [],
-    updatedAt: new Date().toISOString(),
-  };
 }

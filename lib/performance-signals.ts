@@ -17,6 +17,24 @@ export interface RelativeSpreadSignal {
   projectedTo24Hours: boolean;
 }
 
+export interface EngagementQualitySignals {
+  likes: number;
+  retweets: number;
+  replies: number;
+  quotes: number;
+  bookmarks: number;
+  impressions: number;
+  engagementRate: number;
+  totalInteractions: number;
+  endorsementInteractions: number;
+  rtPer1kImpressions: number;
+  likesPer1kImpressions: number;
+  replyToLikeRatio: number;
+  endorsementGate: number;
+  ratioRisk: number;
+  likeRetweetQualityBonus: number;
+}
+
 function clamp(value: number, min = 0, max = 1): number {
   return Math.max(min, Math.min(max, value));
 }
@@ -113,28 +131,121 @@ function relativeLiftScore(value: number, baseline: number): number {
   return clamp(0.5 + (Math.log2(ratio) * 0.17));
 }
 
+export function endorsementGatedSpreadEngagement(
+  entry: Pick<TweetPerformance, 'likes' | 'retweets' | 'replies' | 'quotes' | 'bookmarks' | 'impressions' | 'engagementRate'>,
+  baseline?: { avgLikes?: number | null; avgRetweets?: number | null } | null,
+): number {
+  const quality = computeEngagementQualitySignals(entry, baseline);
+  const endorsementSupport = quality.likes + (quality.retweets * 3) + quality.bookmarks;
+  // Cap reply contribution by observed endorsements so unendorsed reply pile-ons earn 0 reply credit.
+  const cappedReplies = endorsementSupport <= 0
+    ? 0
+    : Math.min(quality.replies, Math.max(2, endorsementSupport * 1.5));
+  return Number((
+    quality.likes
+    + (quality.retweets * 3)
+    + (cappedReplies * 2 * quality.endorsementGate)
+    + (quality.quotes * 5 * (1 - quality.ratioRisk))
+    + (quality.bookmarks * 4)
+  ).toFixed(3));
+}
+
+/**
+ * Compute endorsement-gated engagement quality metrics emphasizing likes and
+ * retweets while down-weighting rage-bait/ratioed replies.
+ */
+export function computeEngagementQualitySignals(
+  entry: Pick<TweetPerformance, 'likes' | 'retweets' | 'replies' | 'quotes' | 'bookmarks' | 'impressions' | 'engagementRate'>,
+  baseline?: { avgLikes?: number | null; avgRetweets?: number | null } | null,
+): EngagementQualitySignals {
+  const likes = finite(entry.likes);
+  const retweets = finite(entry.retweets);
+  const replies = finite(entry.replies);
+  const quotes = finite(entry.quotes);
+  const bookmarks = finite(entry.bookmarks);
+  const impressions = finite(entry.impressions);
+  const engagementRate = finite(entry.engagementRate);
+
+  const totalInteractions = likes + retweets + replies + quotes + bookmarks;
+  const endorsementInteractions = likes + retweets + quotes + bookmarks;
+  const rtPer1kImpressions = impressions >= 200 ? (retweets / impressions) * 1000 : 0;
+  const likesPer1kImpressions = impressions >= 200 ? (likes / impressions) * 1000 : 0;
+  const endorsementSupport = likes + (retweets * 3) + bookmarks;
+  const replyToLikeRatio = replies / Math.max(1, likes + (retweets * 2));
+  const replyToEndorsement = replies / Math.max(1, endorsementSupport);
+
+  // Smooth continuous endorsement gate: avoids a discontinuous cliff at retweets === 2.
+  const endorsementGate = replies <= 0
+    ? 1
+    : Number(clamp(endorsementSupport / Math.max(1, replies), 0.1, 1).toFixed(3));
+
+  const avgLikes = typeof baseline?.avgLikes === 'number' && baseline.avgLikes > 0 ? baseline.avgLikes : null;
+  const avgRetweets = typeof baseline?.avgRetweets === 'number' && baseline.avgRetweets > 0 ? baseline.avgRetweets : null;
+  // Debate bangers with strong absolute likes/retweets shouldn't be branded as ratioed.
+  const hasStrongEndorsement = (avgLikes !== null && likes >= Math.max(20, avgLikes * 1.4))
+    || (likes >= 20 && retweets >= 4);
+  const ratioRisk = replies >= 5
+    && replyToEndorsement > 1.5
+    && (!hasStrongEndorsement || replyToEndorsement > 3.5)
+    ? Number(clamp((replyToEndorsement - 1.5) * 0.14, 0, 0.55).toFixed(3))
+    : 0;
+
+  const rtLift = avgRetweets !== null ? Math.max(0, (retweets - avgRetweets) / Math.max(1, avgRetweets)) : 0;
+  const likeLift = avgLikes !== null ? Math.max(0, (likes - avgLikes) / Math.max(1, avgLikes)) : 0;
+  const baselineResonance = Math.min(0.12, (rtLift * 0.06) + (likeLift * 0.03));
+  const densityBonus = impressions >= 200
+    ? clamp((rtPer1kImpressions - 1.5) / 10, 0, 0.1) + clamp((likesPer1kImpressions - 10) / 50, 0, 0.08)
+    : 0;
+  const likeRetweetQualityBonus = Number(
+    clamp((baselineResonance + Math.min(0.14, densityBonus)) * (1 - ratioRisk), 0, 0.22).toFixed(3),
+  );
+
+  return {
+    likes,
+    retweets,
+    replies,
+    quotes,
+    bookmarks,
+    impressions,
+    engagementRate,
+    totalInteractions,
+    endorsementInteractions,
+    rtPer1kImpressions: Number(rtPer1kImpressions.toFixed(3)),
+    likesPer1kImpressions: Number(likesPer1kImpressions.toFixed(3)),
+    replyToLikeRatio: Number(replyToLikeRatio.toFixed(3)),
+    endorsementGate,
+    ratioRisk,
+    likeRetweetQualityBonus,
+  };
+}
+
 export function computeRelativeSpreadSignal(
   entry: TweetPerformance,
   baseline: PerformanceSignalBaseline,
 ): RelativeSpreadSignal {
+  const quality = computeEngagementQualitySignals(entry, {
+    avgLikes: baseline.likes,
+    avgRetweets: baseline.retweets,
+  });
+  const hasMeasuredImpressions = finite(entry.impressions) > 0;
   const metrics: Array<{ value: number; baseline: number; weight: number; direct: boolean; projectable?: boolean }> = [
-    { value: finite(entry.likes), baseline: baseline.likes, weight: 0.1, direct: true },
-    { value: finite(entry.retweets), baseline: baseline.retweets, weight: 0.22, direct: true },
-    { value: finite(entry.replies), baseline: baseline.replies, weight: 0.1, direct: true },
-    { value: finite(entry.impressions), baseline: baseline.impressions, weight: 0.05, direct: true },
+    { value: finite(entry.likes), baseline: baseline.likes, weight: 0.18, direct: true },
+    { value: finite(entry.retweets), baseline: baseline.retweets, weight: 0.26, direct: true },
+    { value: finite(entry.replies) * quality.endorsementGate, baseline: baseline.replies, weight: 0.06, direct: true },
+    { value: finite(entry.impressions), baseline: baseline.impressions, weight: 0.04, direct: hasMeasuredImpressions },
     // Engagement rate is already normalized by impressions; it does not grow
     // with age, so projecting it to 24h only inflates young posts.
-    { value: finite(entry.engagementRate), baseline: baseline.engagementRate, weight: 0.05, direct: true, projectable: false },
+    { value: finite(entry.engagementRate), baseline: baseline.engagementRate, weight: 0.05, direct: hasMeasuredImpressions, projectable: false },
     {
       value: finite(entry.quotes),
       baseline: baseline.quotes ?? 0,
-      weight: 0.25,
+      weight: 0.22,
       direct: typeof entry.quotes === 'number' && baseline.quotes !== null,
     },
     {
       value: finite(entry.bookmarks),
       baseline: baseline.bookmarks ?? 0,
-      weight: 0.23,
+      weight: 0.19,
       direct: typeof entry.bookmarks === 'number' && baseline.bookmarks !== null,
     },
   ];
@@ -152,7 +263,7 @@ export function computeRelativeSpreadSignal(
   }, 0);
 
   return {
-    score: Number(clamp(total / availableWeight).toFixed(3)),
+    score: Number(clamp((total / availableWeight) - (quality.ratioRisk * 0.22)).toFixed(3)),
     metricCoverage: Number(availableWeight.toFixed(3)),
     projectedTo24Hours,
   };

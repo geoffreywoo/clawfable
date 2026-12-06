@@ -7,7 +7,6 @@ const mocks = vi.hoisted(() => ({
   updateAgent: vi.fn(),
   decodeKeys: vi.fn(),
   getMe: vi.fn(),
-  findExistingConnectedAgentByXUserId: vi.fn(),
 }));
 
 vi.mock('@/lib/kv-storage', () => ({
@@ -19,10 +18,6 @@ vi.mock('@/lib/kv-storage', () => ({
 vi.mock('@/lib/twitter-client', () => ({
   decodeKeys: mocks.decodeKeys,
   getMe: mocks.getMe,
-}));
-
-vi.mock('@/lib/x-account-conflicts', () => ({
-  findExistingConnectedAgentByXUserId: mocks.findExistingConnectedAgentByXUserId,
 }));
 
 import {
@@ -43,8 +38,6 @@ function connectedAgent(overrides: Partial<Agent> = {}): Agent {
     accessSecret: 'encoded-access-secret',
     isConnected: 1,
     xUserId: 'x-user-13',
-    soulPublic: 1,
-    setupStep: 'ready',
     createdAt: '2026-01-01T00:00:00.000Z',
     ...overrides,
   };
@@ -60,7 +53,6 @@ describe('agent X identity reconciliation', () => {
       accessSecret: 'access-secret',
     });
     mocks.getMe.mockResolvedValue({ id: 'x-user-13', name: 'Geoffrey Woo', username: 'geoffwoo' });
-    mocks.findExistingConnectedAgentByXUserId.mockResolvedValue(null);
     mocks.addPostLogEntry.mockResolvedValue({ id: 'log-1' });
   });
 

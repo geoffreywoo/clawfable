@@ -15,9 +15,6 @@ export async function POST(request: NextRequest) {
   let callbackUrl: string | null = null;
   const jsonResponse = expectsJson(request);
   try {
-    const body = await request.json().catch(() => ({}));
-    const forkHandle = typeof body.forkHandle === 'string' ? body.forkHandle.trim() : undefined;
-
     const origin = resolveOAuthCallbackOrigin(request);
     callbackUrl = `${origin}/api/auth/login/callback`;
 
@@ -27,7 +24,6 @@ export async function POST(request: NextRequest) {
       oauthTokenSecret,
       agentId: null,
       purpose: 'login',
-      forkHandle,
       createdAt: new Date().toISOString(),
     });
 
@@ -41,7 +37,7 @@ export async function POST(request: NextRequest) {
     const message = formatOAuthStartError(err, { callbackUrl });
     if (!jsonResponse) {
       const origin = resolveRequestOrigin(request);
-      const redirected = new URL('/', origin);
+      const redirected = new URL('/control-room', origin);
       redirected.searchParams.set('auth', 'error');
       return NextResponse.redirect(redirected, { status: 303 });
     }

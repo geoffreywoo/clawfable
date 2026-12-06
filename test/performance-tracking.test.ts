@@ -21,7 +21,6 @@ const mocks = vi.hoisted(() => ({
   getManualExampleCuration: vi.fn(),
   getLearningSignals: vi.fn(),
   invalidateAgentConnection: vi.fn(),
-  saveRelationshipOpportunities: vi.fn(),
   saveViralityPostmortems: vi.fn(),
   backfillAudienceVoiceComplaints: vi.fn(),
   getFollowerSnapshots: vi.fn(),
@@ -66,7 +65,6 @@ vi.mock('@/lib/kv-storage', () => ({
   getManualExampleCuration: mocks.getManualExampleCuration,
   getLearningSignals: mocks.getLearningSignals,
   invalidateAgentConnection: mocks.invalidateAgentConnection,
-  saveRelationshipOpportunities: mocks.saveRelationshipOpportunities,
   saveViralityPostmortems: mocks.saveViralityPostmortems,
   backfillAudienceVoiceComplaints: mocks.backfillAudienceVoiceComplaints,
   getFollowerSnapshots: mocks.getFollowerSnapshots,
@@ -87,7 +85,12 @@ vi.mock('@/lib/analysis', () => ({
 }));
 
 import * as ai from '@/lib/ai';
-import { captureFollowerSnapshotIfDue, checkPerformance, maybeReanalyze } from '@/lib/performance';
+import {
+  captureFollowerSnapshotIfDue,
+  checkPerformance,
+  maybeReanalyze,
+  shouldTrackPerformanceCheckpoint,
+} from '@/lib/performance';
 import { TwitterActionError } from '@/lib/twitter-debug';
 
 describe('performance tracking X API failures', () => {
@@ -103,14 +106,12 @@ describe('performance tracking X API failures', () => {
     accessSecret: 'encoded-access-secret',
     isConnected: 1,
     xUserId: 'x-user-1',
-    soulPublic: 1,
-    setupStep: 'complete',
     createdAt: '2026-04-07T12:00:00.000Z',
   };
 
   beforeEach(() => {
     vi.clearAllMocks();
-    process.env.AUTOMATION_EXEMPT_AGENT_IDS = agent.id;
+    process.env.CLAWFABLE_PRIMARY_AGENT_ID = agent.id;
     mocks.getAgentOwnerId.mockResolvedValue('owner-performance');
     mocks.decodeKeys.mockReturnValue({
       appKey: 'key',
@@ -130,7 +131,7 @@ describe('performance tracking X API failures', () => {
   });
 
   afterEach(() => {
-    delete process.env.AUTOMATION_EXEMPT_AGENT_IDS;
+    delete process.env.CLAWFABLE_PRIMARY_AGENT_ID;
   });
 
   it('disconnects invalid credentials when timeline performance tracking is rejected', async () => {
@@ -373,5 +374,54 @@ describe('follower snapshot capture', () => {
     await expect(captureFollowerSnapshotIfDue('agent-followers', keys, now)).resolves.toBe(false);
 
     expect(mocks.getAccountPublicMetrics).not.toHaveBeenCalled();
+  });
+});
+
+describe('performance ledger window and checkpoint rank', () => {
+  it('loads the full 5000-entry performance ledger when checking for new checkpoints', async () => {
+    mocks.getUserTimeline.mockResolvedValue([]);
+    mocks.getPerformanceHistory.mockResolvedValue([]);
+    mocks.getTweets.mockResolvedValue([]);
+    mocks.getPostLog.mockResolvedValue([]);
+    mocks.getLearningSignals.mockResolvedValue([]);
+    mocks.getProtocolSettings.mockResolvedValue({});
+    mocks.getAnalysis.mockResolvedValue(null);
+    mocks.getFollowerSnapshots.mockResolvedValue([{
+      capturedAt: new Date().toISOString(),
+      followersCount: 100,
+      followingCount: 10,
+      tweetCount: 20,
+    }]);
+
+    await checkPerformance({
+      id: 'agent-performance',
+      handle: 'geoffwoo',
+      apiKey: 'k',
+      apiSecret: 's',
+      accessToken: 't',
+      accessSecret: 'as',
+      xUserId: 'x-1',
+    } as any);
+
+    expect(mocks.getPerformanceHistory).toHaveBeenCalledWith('agent-performance', 5000);
+  });
+
+  it('infers existing checkpoint age for legacy rows missing performanceCheckpoint', () => {
+    const postedAt = '2026-08-01T00:00:00.000Z';
+    const legacyLateCheckedAt = '2026-08-05T00:00:00.000Z';
+    const nextCheckAt = '2026-08-06T00:00:00.000Z';
+
+    expect(
+      shouldTrackPerformanceCheckpoint(
+        {
+          tweetId: '',
+          xTweetId: 'legacy-1',
+          postedAt,
+          checkedAt: legacyLateCheckedAt,
+        } as any,
+        postedAt,
+        nextCheckAt,
+      ),
+    ).toBe(false);
   });
 });

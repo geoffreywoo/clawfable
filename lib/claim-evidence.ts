@@ -40,6 +40,28 @@ const SUPPORT_STOPWORDS = new Set([
 ]);
 
 const NON_QUANTITATIVE_NUMBER_PREFIX_RE = /\b(?:hut|gpt|claude|llama|gemini|qwen|mistral|iphone|pixel|windows)\s*$/i;
+const COUNTERFACTUAL_REPEAT_FRAME_RE = /\b(?:if\s+(?:you|we|they|someone|a\s+\w+)|should|would|could|imagine|hypothetical(?:ly)?|building\s+the\s+same|build\s+the\s+same|repeat(?:ing)?\s+the\s+same|rather\s+than)\b/i;
+const PROPOSAL_INTENT_RE = /\b(?:should|ought\s+to|propos(?:e|ed|ing|al)|recommend|suggest|my\s+ideal|i\s+want|i(?:'d|\s+would)\s+(?:rather|like|prefer|offer|give|let|set|price)|if\s+(?:i|we|you)\s+(?:ran|built|designed|structured|priced|offered|let)|let['’]?s\s+(?:offer|give|price|set))\b/i;
+const FACTUAL_MARKET_CLAIM_RE = /\b(?:charged|raised|traded|sold\s+for|priced\s+at\s+\$|valued\s+at|reported|closed\s+at)\b/i;
+const PROPOSAL_ONLY_PRICING_RE = /\bpric(?:e|ed|es|ing)\b/i;
+const FACTUAL_PRICING_TERMS_RE = /\b(?:valu(?:e|ed|ation)|margin(?:s)?|revenue)\b/i;
+const PROPOSAL_ONLY_CAPITAL_RE = /\bliquidity\b/i;
+const FACTUAL_CAPITAL_TERMS_RE = /\b(?:redemption(?:s|\s+window)?|illiquidity|mark[- ]to[- ]market|daily\s+mark|covenants?|duration|multiples?|dilution|cash\s*flow|capex|project\s+finance|return\s+profile|regulated\s+bonds?|securities)\b/i;
+
+function sentenceForOffset(content: string, index: number): string {
+  const before = content.slice(0, index);
+  const after = content.slice(index);
+  const startMatch = Math.max(before.lastIndexOf('.'), before.lastIndexOf('!'), before.lastIndexOf('?'), before.lastIndexOf('\n'));
+  const relEnd = after.search(/[.!?\n]/);
+  const end = relEnd === -1 ? content.length : index + relEnd;
+  return content.slice(startMatch + 1, end).trim();
+}
+
+function isNormativeProposalSentence(sentence: string): boolean {
+  if (/\$\s*\d|\d\s*%/i.test(sentence)) return false;
+  if (FACTUAL_MARKET_CLAIM_RE.test(sentence)) return false;
+  return PROPOSAL_INTENT_RE.test(sentence);
+}
 
 const EVIDENCE_LOCKED_CONCEPTS = [
   { name: 'processing or refining', pattern: /\b(?:process(?:ing|ed)?|refin(?:e|ed|ing|ery|eries)|smelt(?:ed|ing|er|ers))\b/i },
@@ -114,6 +136,10 @@ function numericClaims(content: string): string[] {
     const lineStart = match.index === 0 || normalizedContent.slice(0, match.index).endsWith('\n');
     const after = normalizedContent.slice((match.index || 0) + raw.length);
     if (lineStart && /^\d{1,2}$/.test(raw) && /^\.?\s+/.test(after) && numeric >= 1 && numeric <= 20) continue;
+    if (!/[$£€%]/.test(raw) && /^\d+$/.test(raw) && /^\s+times\b/i.test(after)) {
+      const sentence = sentenceForOffset(normalizedContent, matchIndex);
+      if (COUNTERFACTUAL_REPEAT_FRAME_RE.test(sentence)) continue;
+    }
     // The numeric match starts at the digits; retain an attached minus for a
     // multiplier so -35-fold cannot become evidence for positive 35x.
     const negativeMultiplier = /(?:fold|x)$/i.test(raw) && /[-−]$/.test(before);
@@ -182,10 +208,32 @@ function crossClaimNumbers(content: string, supportTexts: string[]): string[] {
   return completeSupport ? [] : claims;
 }
 
+function isProposalConceptExempt(content: string, concept: (typeof EVIDENCE_LOCKED_CONCEPTS)[number]): boolean {
+  if (concept.name !== 'pricing or valuation' && concept.name !== 'capital-market mechanism') {
+    return false;
+  }
+  const matchingSentences = content
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => sentence.length > 0 && concept.pattern.test(sentence));
+  if (matchingSentences.length === 0) return false;
+  return matchingSentences.every((sentence) => {
+    if (!isNormativeProposalSentence(sentence)) return false;
+    if (concept.name === 'pricing or valuation') {
+      return PROPOSAL_ONLY_PRICING_RE.test(sentence) && !FACTUAL_PRICING_TERMS_RE.test(sentence);
+    }
+    return PROPOSAL_ONLY_CAPITAL_RE.test(sentence) && !FACTUAL_CAPITAL_TERMS_RE.test(sentence);
+  });
+}
+
 function unsupportedEvidenceConcepts(content: string, supportTexts: string[]): string[] {
   const combinedSupport = supportTexts.join(' ');
   return EVIDENCE_LOCKED_CONCEPTS
-    .filter((concept) => concept.pattern.test(content) && !concept.pattern.test(combinedSupport))
+    .filter((concept) => (
+      concept.pattern.test(content)
+      && !concept.pattern.test(combinedSupport)
+      && !isProposalConceptExempt(content, concept)
+    ))
     .map((concept) => concept.name);
 }
 

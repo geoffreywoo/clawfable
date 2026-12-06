@@ -9,10 +9,6 @@
       "schedule": "17 * * * *"
     },
     {
-      "path": "/api/cron/billing",
-      "schedule": "42 * * * *"
-    },
-    {
       "path": "/api/cron/generate",
       "schedule": "3-59/10 * * * *"
     }

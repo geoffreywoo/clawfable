@@ -14,7 +14,8 @@
     "audit:geoffrey": "tsx scripts/audit-generation.ts --handle geoffwoo",
     "eval:generation:v2": "tsx scripts/eval-generation-v2.ts",
     "eval:astra": "tsx scripts/eval-astra.ts",
-    "seeds:geoffrey": "tsx scripts/list-frontier-seeds.ts"
+    "seeds:geoffrey": "tsx scripts/list-frontier-seeds.ts",
+    "clawfable": "tsx scripts/clawfable.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.98.0",
@@ -25,7 +26,6 @@
     "openai": "^6.39.0",
     "react": "19.0.0",
     "react-dom": "19.0.0",
-    "stripe": "^18.5.0",
     "twitter-api-v2": "^1.17.0"
   },
   "devDependencies": {

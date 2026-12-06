@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { checkRateLimit, getAnalysis, getTrendingCache } from '@/lib/kv-storage';
+import { getAnalysis, getTrendingCache } from '@/lib/kv-storage';
 import { generatePublishingBatchV2 } from '@/lib/publishing-v2';
 import { resolvePublishingV2ModelStacks } from '@/lib/ai';
 import type { TrendingTopic } from '@/lib/trending';
@@ -8,9 +8,9 @@ import { buildGenerationContext } from '@/lib/generation-context';
 import { getGeneratedTweetIssue } from '@/lib/survivability';
 import { validateGenerationRequest } from '@/lib/request-validation';
 import { createTweetFromGeneratedCandidate } from '@/lib/tweet-persistence';
-import { getAgentAutomationEntitlement } from '@/lib/automation-entitlement';
+import { AutomationEntitlementError, assertAgentAutomationEntitlement, entitlementErrorResponse } from '@/lib/automation-entitlement';
 
-// POST /api/agents/[id]/protocol/generate - generate V2 preview or paid draft content.
+// POST /api/agents/[id]/protocol/generate - generate V2 draft content.
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -29,12 +29,8 @@ export async function POST(
     if (!parsed.ok || !parsed.value) {
       return NextResponse.json({ error: parsed.error || 'Invalid generation request' }, { status: 400 });
     }
-    const entitlement = await getAgentAutomationEntitlement(id, { agent });
-    const requestedCount = parsed.value.count ?? 5;
-    const count = entitlement.eligible ? requestedCount : Math.min(2, requestedCount);
-    if (!entitlement.eligible && !(await checkRateLimit(id, 'unpaid_preview_generation', 5))) {
-      return NextResponse.json({ error: 'Free preview limit reached. Try again later.' }, { status: 429 });
-    }
+    const entitlement = await assertAgentAutomationEntitlement(id, { agent });
+    const count = parsed.value.count ?? 5;
 
     const { voiceProfile, learnings, style, recentPosts, allTweets, memory, signals = [] } = await buildGenerationContext(agent, {
       negativeLimit: 10,
@@ -61,7 +57,7 @@ export async function POST(
       signals,
       trending,
       modelStack: resolvePublishingV2ModelStacks(agent.handle).activeStack,
-      mode: entitlement.eligible ? 'manual' : 'preview',
+      mode: 'manual',
       entitlement,
     });
     const completeBatch = batch.filter((item) => !getGeneratedTweetIssue(item.content));
@@ -75,7 +71,7 @@ export async function POST(
     // Store as draft tweets
     const tweets = await Promise.all(
       completeBatch.map((item) =>
-        createTweetFromGeneratedCandidate(id, item, { status: entitlement.eligible ? 'draft' : 'preview', topic: item.targetTopic }).then((tweet) => ({
+        createTweetFromGeneratedCandidate(id, item, { status: 'draft', topic: item.targetTopic }).then((tweet) => ({
           ...tweet,
           format: tweet.format || item.format,
           rationale: item.rationale,
@@ -85,10 +81,12 @@ export async function POST(
 
     return NextResponse.json({
       tweets,
-      previewLimited: !entitlement.eligible,
       analysis: { contentFingerprint: analysis.contentFingerprint },
     });
   } catch (err) {
+    if (err instanceof AutomationEntitlementError) {
+      return NextResponse.json(entitlementErrorResponse(err), { status: err.status });
+    }
     try { return handleAuthError(err); } catch {}
     const message = err instanceof Error ? err.message : 'Generation failed';
     return NextResponse.json({ error: message }, { status: 500 });

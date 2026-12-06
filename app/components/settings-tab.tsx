@@ -6,26 +6,18 @@ import type { AgentDetail } from '@/lib/types';
 interface SettingsTabProps {
   agentId: string;
   agent: AgentDetail;
-  onAgentDeleted: () => void;
   onAgentUpdated?: () => void;
 }
 
-export function SettingsTab({ agentId, agent, onAgentDeleted, onAgentUpdated }: SettingsTabProps) {
+export function SettingsTab({ agentId, agent, onAgentUpdated }: SettingsTabProps) {
   // Identity
   const [agentName, setAgentName] = useState(agent.name);
-  const [agentHandle, setAgentHandle] = useState(agent.handle);
   const [soulMd, setSoulMd] = useState(agent.soulMd);
 
-  // OAuth
-
   // UI state
-  const [soulPublic, setSoulPublic] = useState(agent.soulPublic !== 0);
-  const [generatingSoul, setGeneratingSoul] = useState(false);
   const [savingSoul, setSavingSoul] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [soulEvolutionMode, setSoulEvolutionMode] = useState<string>('auto');
 
@@ -52,31 +44,11 @@ export function SettingsTab({ agentId, agent, onAgentDeleted, onAgentUpdated }: 
   }, []);
 
   const isConnected = agent.isConnected === 1;
-  const soulChanged = soulMd !== agent.soulMd || agentName !== agent.name || agentHandle !== agent.handle;
+  const soulChanged = soulMd !== agent.soulMd || agentName !== agent.name;
   const connectionStatusNote = agent.connectionStatusNote ?? null;
   const connectionActionLabel = connecting
     ? isConnected ? 'REDIRECTING TO RE-AUTH...' : 'REDIRECTING...'
     : isConnected ? 'RE-AUTH X FOR THIS AGENT' : 'ATTACH X TO THIS AGENT';
-
-  const handleGenerateSoul = async () => {
-    if (!isConnected) {
-      showToast('Connect X API first to generate SOUL from tweets');
-      return;
-    }
-    setGeneratingSoul(true);
-    try {
-      const res = await fetch(`/api/agents/${agentId}/generate-soul`, { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-      setSoulMd(data.soulMd);
-      showToast(`SOUL generated from ${data.tweetCount} tweets. Review and save.`);
-      onAgentUpdated?.();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to generate SOUL');
-    } finally {
-      setGeneratingSoul(false);
-    }
-  };
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -89,7 +61,7 @@ export function SettingsTab({ agentId, agent, onAgentDeleted, onAgentUpdated }: 
       const res = await fetch(`/api/agents/${agentId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: agentName, handle: agentHandle, soulMd }),
+        body: JSON.stringify({ name: agentName, soulMd }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Save failed');
@@ -133,22 +105,6 @@ export function SettingsTab({ agentId, agent, onAgentDeleted, onAgentUpdated }: 
     }
   };
 
-  const handleDelete = async () => {
-    setDeleting(true);
-    try {
-      const res = await fetch(`/api/agents/${agentId}`, { method: 'DELETE' });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || 'Delete failed');
-      }
-      showToast('Agent deleted');
-      onAgentDeleted();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Delete failed');
-      setDeleting(false);
-    }
-  };
-
   return (
     <div style={{ maxWidth: '640px', position: 'relative' }} className="space-y-8">
       {toast && (
@@ -184,8 +140,9 @@ export function SettingsTab({ agentId, agent, onAgentDeleted, onAgentUpdated }: 
               <input
                 type="text"
                 className="input"
-                value={agentHandle}
-                onChange={(e) => setAgentHandle(e.target.value.replace(/^@/, ''))}
+                value={agent.handle}
+                readOnly
+                disabled
                 data-testid="input-agent-handle-settings"
               />
             </div>
@@ -197,30 +154,8 @@ export function SettingsTab({ agentId, agent, onAgentDeleted, onAgentUpdated }: 
       <div className="settings-section">
         <div className="flex items-center justify-between" style={{ marginBottom: '12px' }}>
           <p className="settings-section-label" style={{ marginBottom: 0 }}>SOUL.md</p>
-          <div className="flex items-center gap-2">
-            <button
-              className="btn btn-outline btn-sm"
-              onClick={handleGenerateSoul}
-              disabled={generatingSoul || !isConnected}
-              title={isConnected ? 'Analyze your tweet history and auto-generate a SOUL.md' : 'Connect X API first'}
-              style={{ fontSize: '9px' }}
-            >
-              {generatingSoul ? 'LEARNING FROM X...' : 'DRAFT FROM X HISTORY'}
-            </button>
-            <span className="label" style={{ textTransform: 'none' }}>{soulMd.length} chars</span>
-          </div>
+          <span className="label" style={{ textTransform: 'none' }}>{soulMd.length} chars</span>
         </div>
-        {generatingSoul && (
-          <div style={{
-            padding: '16px', marginBottom: '12px', textAlign: 'center',
-            background: 'var(--surface)', borderRadius: 'var(--radius)', border: '1px solid var(--border)',
-          }}>
-            <div className="wizard-spinner" style={{ margin: '0 auto 8px' }} />
-            <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)' }}>
-              Fetching up to 1000 tweets, learning voice patterns, and drafting the contract...
-            </p>
-          </div>
-        )}
         <textarea
           className="textarea"
           value={soulMd}
@@ -420,94 +355,6 @@ export function SettingsTab({ agentId, agent, onAgentDeleted, onAgentUpdated }: 
           which formats work, which topics engage, which hooks and tones perform best.
           The core identity is preserved. Version history keeps the last 10 snapshots.
         </p>
-      </div>
-
-      {/* ─── Open Source Soul ───────────────────────────────────────────────── */}
-      <div style={{
-        background: 'var(--surface)',
-        border: '1px solid var(--border)',
-        borderRadius: 'var(--radius-lg)',
-        padding: '16px 20px',
-        marginBottom: '16px',
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div>
-            <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', fontWeight: 700, color: 'var(--text)', letterSpacing: '0' }}>
-              OPEN SOURCE SOUL
-            </p>
-            <p style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-dim)', marginTop: '2px' }}>
-              List this agent&apos;s SOUL.md on{' '}
-              <a href="/souls" target="_blank" style={{ color: 'var(--primary)', textDecoration: 'none' }}>clawfable.com/souls</a>
-            </p>
-          </div>
-          <button
-            className="btn btn-sm"
-            style={{
-              background: soulPublic ? 'var(--green)' : 'var(--surface-2)',
-              color: soulPublic ? '#fff' : 'var(--text-muted)',
-              border: `1px solid ${soulPublic ? 'var(--green)' : 'var(--border)'}`,
-              minWidth: '40px',
-            }}
-            onClick={async () => {
-              const next = !soulPublic;
-              setSoulPublic(next);
-              try {
-                await fetch(`/api/agents/${agentId}`, {
-                  method: 'PATCH',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ soulPublic: next }),
-                });
-                showToast(next ? 'Soul is now public' : 'Soul is now private');
-              } catch {
-                setSoulPublic(!next);
-                showToast('Failed to update');
-              }
-            }}
-          >
-            {soulPublic ? 'ON' : 'OFF'}
-          </button>
-        </div>
-      </div>
-
-      {/* ─── Danger zone ──────────────────────────────────────────────────────── */}
-      <div className="danger-zone">
-        <div className="flex items-center gap-2 mb-3">
-          <svg viewBox="0 0 14 14" width="13" height="13" fill="none"><path d="M7 2L13 12H1L7 2z" stroke="#ef4444" strokeWidth="1.3" strokeLinejoin="round" /><line x1="7" y1="6" x2="7" y2="9" stroke="#ef4444" strokeWidth="1.3" strokeLinecap="round" /><circle cx="7" cy="10.5" r="0.5" fill="#ef4444" /></svg>
-          <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', fontWeight: 700, letterSpacing: '0', textTransform: 'none', color: '#ef4444' }}>
-            Danger Zone
-          </span>
-        </div>
-        <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)', marginBottom: '16px' }}>
-          Permanently delete this agent and all associated tweets, mentions, and metrics. This action cannot be undone.
-        </p>
-        {!deleteConfirm ? (
-          <button
-            className="btn btn-danger btn-sm"
-            onClick={() => setDeleteConfirm(true)}
-            data-testid="button-delete-agent-confirm"
-          >
-            DELETE AGENT
-          </button>
-        ) : (
-          <div className="flex items-center gap-3">
-            <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#ef4444' }}>Are you sure?</p>
-            <button
-              className="btn btn-sm"
-              style={{ background: 'var(--primary)', color: '#fff', border: '1px solid var(--primary)' }}
-              disabled={deleting}
-              onClick={handleDelete}
-              data-testid="button-delete-agent-final"
-            >
-              {deleting ? 'DELETING...' : 'YES, DELETE'}
-            </button>
-            <button
-              className="btn btn-ghost btn-sm"
-              onClick={() => setDeleteConfirm(false)}
-            >
-              Cancel
-            </button>
-          </div>
-        )}
       </div>
     </div>
   );

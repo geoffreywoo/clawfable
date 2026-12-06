@@ -2,9 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   assessAccountTaste,
   assessTechnicalCredibility,
-  buildGeoffreyNativeGenerationBrief,
   buildGeoffreyNativeV2WriterContract,
-  buildGeoffreyNativeWritingBrief,
   classifyTasteFeedbackReason,
   getAutonomousQueueTasteIssue,
   isGeoffreyVoiceProfile,
@@ -630,32 +628,22 @@ describe('account taste scoring', () => {
     expect(ruleSection.length).toBeLessThan(contract.length / 2);
   });
 
-  it('keeps the narrow portfolio sports exception in every Geoffrey writing contract', () => {
-    for (const contract of [
-      buildGeoffreyNativeGenerationBrief(),
-      buildGeoffreyNativeV2WriterContract(),
-      buildGeoffreyNativeWritingBrief(),
-    ]) {
-      expect(contract).toContain('Betr and Kings League');
-      expect(contract).toMatch(/Never write about games, athletes, players, scores, matchups, or picks/i);
-    }
+  it('keeps the narrow portfolio sports exception in the Geoffrey V2 writer contract', () => {
+    const contract = buildGeoffreyNativeV2WriterContract();
+    expect(contract).toContain('Betr and Kings League');
+    expect(contract).toMatch(/Never write about games, athletes, players, scores, matchups, or picks/i);
   });
 
-  it('keeps the current AI baseline and a non-formulaic 6-12 month lead in every Geoffrey writing contract', () => {
-    for (const contract of [
-      buildGeoffreyNativeGenerationBrief(),
-      buildGeoffreyNativeV2WriterContract(),
-      buildGeoffreyNativeWritingBrief(),
-    ]) {
-      expect(contract).toContain('6-12');
-      expect(contract).toMatch(/OpenAI.*trillion(?:-dollar)? scale/i);
-      expect(contract).toMatch(/(?:frontier.*coding agents|agents.*frontier)/i);
-      expect(contract).toMatch(/robots.*factor(?:y|ies)/i);
-      expect(contract).toMatch(/(?:a |literal )?timeline is optional|not a requirement to print|without a printed timeline/i);
-      expect(contract).toMatch(/agent-built.*unicorn/i);
-      expect(contract).toMatch(/AI model.*startup team/i);
-      expect(contract).toMatch(/(?:larger valuation number|bigger valuation(?: number)?|inflate numbers|arbitrary number)/i);
-    }
+  it('keeps the current AI baseline and a non-formulaic 6-12 month lead in the Geoffrey V2 writer contract', () => {
+    const contract = buildGeoffreyNativeV2WriterContract();
+    expect(contract).toContain('6-12');
+    expect(contract).toMatch(/OpenAI.*trillion(?:-dollar)? scale/i);
+    expect(contract).toMatch(/(?:frontier.*coding agents|agents.*frontier)/i);
+    expect(contract).toMatch(/robots.*factor(?:y|ies)/i);
+    expect(contract).toMatch(/(?:a |literal )?timeline is optional|not a requirement to print|without a printed timeline/i);
+    expect(contract).toMatch(/agent-built.*unicorn/i);
+    expect(contract).toMatch(/AI model.*startup team/i);
+    expect(contract).toMatch(/(?:larger valuation number|bigger valuation(?: number)?|inflate numbers|arbitrary number)/i);
   });
 
   it('keeps review-grade generated patterns out of Geoffrey autopost queue', () => {

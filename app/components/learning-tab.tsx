@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   LearningBucket,
   LearningEventEntry,
@@ -912,6 +912,7 @@ export function LearningTab({ agentId }: LearningTabProps) {
   const [pendingSoulDecision, setPendingSoulDecision] = useState<'approve' | 'dismiss' | null>(null);
   const [soulDismissReason, setSoulDismissReason] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const lastRefreshAtRef = useRef(0);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -919,6 +920,7 @@ export function LearningTab({ agentId }: LearningTabProps) {
   }, []);
 
   const loadSnapshot = useCallback(async () => {
+    lastRefreshAtRef.current = Date.now();
     const res = await fetch(`/api/agents/${agentId}/dashboard?sections=learning`, { cache: 'no-store' });
     const data = await res.json();
     if (!res.ok) throw new Error('Failed to load learning snapshot');
@@ -928,11 +930,15 @@ export function LearningTab({ agentId }: LearningTabProps) {
   useEffect(() => {
     let cancelled = false;
 
-    const refreshIfVisible = () => {
+    const refreshFromInterval = () => {
       if (document.visibilityState !== 'visible') return;
-      void loadSnapshot().catch(() => {
-        if (!cancelled) setSnapshot(null);
-      });
+      void loadSnapshot().catch(() => undefined);
+    };
+
+    const refreshFromEvent = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastRefreshAtRef.current < 1000) return;
+      void loadSnapshot().catch(() => undefined);
     };
 
     void loadSnapshot()
@@ -942,15 +948,15 @@ export function LearningTab({ agentId }: LearningTabProps) {
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
-    const interval = window.setInterval(refreshIfVisible, 30000);
-    window.addEventListener('focus', refreshIfVisible);
-    document.addEventListener('visibilitychange', refreshIfVisible);
+    const interval = window.setInterval(refreshFromInterval, 30000);
+    window.addEventListener('focus', refreshFromEvent);
+    document.addEventListener('visibilitychange', refreshFromEvent);
 
     return () => {
       cancelled = true;
       window.clearInterval(interval);
-      window.removeEventListener('focus', refreshIfVisible);
-      document.removeEventListener('visibilitychange', refreshIfVisible);
+      window.removeEventListener('focus', refreshFromEvent);
+      document.removeEventListener('visibilitychange', refreshFromEvent);
     };
   }, [loadSnapshot]);
 

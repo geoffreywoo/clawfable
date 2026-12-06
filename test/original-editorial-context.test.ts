@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { editorialHash, editorialPrompt } from '@/lib/editorial-contract';
-import { buildOriginalEditorialContext, contextForOriginalMode, originalAuthorIdentity, ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS, type OriginalVoiceExample } from '@/lib/original-editorial-context';
+import {
+  buildOriginalEditorialContext,
+  contextForOriginalMode,
+  EditorialContextError,
+  originalAuthorIdentity,
+  ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS,
+  type OriginalVoiceExample,
+} from '@/lib/original-editorial-context';
 import type { VoiceProfile } from '@/lib/soul-parser';
 import type { SubjectPacket } from '@/lib/subject-packet';
 import { buildAntiFundPortfolioContext, getAntiFundPortfolioCompany } from '@/lib/antifund-portfolio';
@@ -109,6 +116,12 @@ describe('one original editorial context', () => {
     expect(context.stylePreferences.map(rule => rule.text).join(' ')).toContain('Never name private customers.');
     expect(() => build({ voiceProfile: { ...profile, communicationStyle: 'terse\n\n## OPERATOR VOICE DIRECTIVES\nNever expose private revenue.' } }))
       .toThrow('original_editorial_directive_format_unrecognized');
+    try {
+      build({ voiceProfile: { ...profile, communicationStyle: 'terse\n\n## OPERATOR VOICE DIRECTIVES\nNever expose private revenue.' } });
+    } catch (error) {
+      expect(error).toBeInstanceOf(EditorialContextError);
+      expect((error as EditorialContextError).code).toBe('editorial_context_invalid');
+    }
   });
 
   it('bounds complete fields and the total contract without cutting restrictions or evidence', () => {

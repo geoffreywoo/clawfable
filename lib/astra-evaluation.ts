@@ -298,7 +298,18 @@ export interface EvaluationComparison {
   };
   packets: Array<{ id: string; kind: FrozenEvaluationPacket['kind']; baseline: EvaluationArmResult; astra: EvaluationArmResult }>;
 }
-export type EvaluationArmRunner = (packet: FrozenEvaluationPacket, stack: EvaluationArmResult['stack']) => Promise<EvaluationArmResult>;
+export type EvaluationArmRunner = (packet: FrozenEvaluationPacket, stack: EvaluationArmResult['stack'],
+  context?: { pairedComparison: true }) => Promise<EvaluationArmResult>;
+
+/** Compare effective writer routes, including global policy overrides, before buying either arm. */
+export function assertDistinctFrozenEvaluationWriters(): void {
+  const sameWriters = (['idea_generation', 'tweet_writing'] as const).every((task) => {
+    const baseline = getModelChainForTask(task, 'publishing_v2_gpt_control')[0];
+    const candidate = getModelChainForTask(task, 'publishing_v2_astra')[0];
+    return baseline?.provider === candidate?.provider && baseline?.model === candidate?.model;
+  });
+  if (sameWriters) throw new Error('Frozen comparison requires distinct GPT-control and Astra writer routes; the active model policy collapses both arms.');
+}
 
 export function validateFrozenEvaluationAge(capturedAt: string, now = new Date()): void {
   const age = now.getTime() - Date.parse(capturedAt);
@@ -440,6 +451,9 @@ export async function runFrozenEvaluation(snapshot: FrozenEvaluationSnapshot, op
 } = {}): Promise<EvaluationComparison> {
   validateFrozenEvaluation(snapshot);
   validateFrozenEvaluationAge(snapshot.capturedAt, options.now);
+  // A custom runner may execute remotely under a different policy. It receives
+  // the paired marker below and must validate routing at its execution boundary.
+  if (!options.runArm) assertDistinctFrozenEvaluationWriters();
   const runArm: EvaluationArmRunner = options.runArm || (async (packet, stack) => runFrozenEvaluationArm(packet, stack, { generate: options.generate,
     ...(!options.generate && process.env.NODE_ENV !== 'test' ? { spendContext: await evaluationSpendContext(snapshot.hash, snapshot.purpose === 'efficiency_screen' ? 12 : 100) } : {}),
   }));
@@ -488,7 +502,7 @@ export async function runFrozenEvaluation(snapshot: FrozenEvaluationSnapshot, op
   });
   const invokeArm = async (packet: FrozenEvaluationPacket, stack: EvaluationArmResult['stack']): Promise<EvaluationArmResult> => {
     let result: EvaluationArmResult;
-    try { result = { ...await runArm(packet, stack), attempted: true }; }
+    try { result = { ...await runArm(packet, stack, { pairedComparison: true }), attempted: true }; }
     catch (error) { result = { ...absent(stack, frozenArmFailure(error)), attempted: true }; }
     const providerAuthFailure = result.trace?.modelCalls?.some((call) => call.fallbackAttempts?.some((attempt) => [401, 403].includes(attempt.statusCode!)));
     if (result.invalidReason === 'evaluation_authentication_failed' || providerAuthFailure) stop('authentication_failure');

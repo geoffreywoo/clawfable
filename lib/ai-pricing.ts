@@ -1,10 +1,18 @@
-export const AI_PRICING_VERSION = 'standard-2026-09-04-v1';
+// Frozen experiments compare their pinned version at runtime and must fail closed
+// after a pricing revision, without preventing the application from compiling.
+export const AI_PRICING_VERSION: string = 'standard-2026-10-03-v1';
 export interface AiModelTokenRates {
   input: number;
   output: number;
 }
 
 const DEFAULT_AI_MODEL_COSTS_USD_PER_MILLION: Record<string, AiModelTokenRates> = {
+  // Standard API rates verified 2026-10-03. Estimates deliberately use uncached
+  // input rates for budget admission; they are not provider invoice totals.
+  // https://developers.openai.com/api/docs/models/gpt-6.1-sol
+  // https://developers.openai.com/api/docs/models/gpt-6-luna
+  'gpt-6.1-sol': { input: 2, output: 10 },
+  'gpt-6-luna': { input: 0.1, output: 0.5 },
   // Standard API rates, verified 2026-09-04. Estimates use uncached input;
   // provider invoices may include cache-read/write adjustments.
   'gpt-6-astra': { input: 10, output: 50 },
@@ -53,8 +61,10 @@ export function estimateAiUsageCostUsd(
   const rates = configuredRates()[model];
   if (!rates) return null;
   // These models apply the multipliers to the entire request above 272K input.
+  // https://developers.openai.com/api/docs/models/gpt-6.1-sol
+  // https://developers.openai.com/api/docs/models/gpt-6-luna
   // https://developers.openai.com/api/docs/models/gpt-5.6-sol
   // https://developers.openai.com/api/docs/models/gpt-5.5
-  const longContext = ['gpt-6-astra', 'gpt-5.6', 'gpt-5.6-sol', 'gpt-5.5'].includes(model) && inputTokens > 272_000;
+  const longContext = ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-luna', 'gpt-5.6', 'gpt-5.6-sol', 'gpt-5.5'].includes(model) && inputTokens > 272_000;
   return Number((((inputTokens * rates.input * (longContext ? 2 : 1)) + (outputTokens * rates.output * (longContext ? 1.5 : 1))) / 1_000_000).toFixed(6));
 }

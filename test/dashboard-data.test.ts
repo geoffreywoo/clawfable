@@ -12,25 +12,14 @@ const mocks = vi.hoisted(() => ({
   discoverCurrentTrends: vi.fn(),
   decodeKeys: vi.fn(),
   addPostLogEntry: vi.fn(),
+  getTweets: vi.fn(),
 }));
 
 vi.mock('next/cache', () => ({
   unstable_cache: (fn: unknown) => fn,
 }));
 
-vi.mock('@/lib/account-access', () => ({
-  getAccessibleAgentCount: vi.fn(),
-  getAccessibleAgents: vi.fn(),
-}));
-
-vi.mock('@/lib/billing', () => ({
-  getBillingSummary: vi.fn(() => ({ tier: 'free' })),
-}));
-
-vi.mock('@/lib/engagement', () => ({
-  BROWSER_COMPANION_LOCAL_URL: 'http://localhost:4317',
-  buildEngagementFeed: vi.fn(),
-}));
+vi.mock('@/lib/account-access', () => ({}));
 
 vi.mock('@/lib/generation-context', () => ({
   buildGenerationContext: vi.fn(),
@@ -44,16 +33,6 @@ vi.mock('@/lib/autopilot-health', () => ({
   evaluateAutopilotHealth: vi.fn(),
 }));
 
-vi.mock('@/lib/open-source-souls', () => ({
-  getPresetSoulProfile: vi.fn(() => null),
-  getPresetSoulSummaries: vi.fn(() => []),
-  toPublicSoulListItem: vi.fn((item: unknown) => item),
-}));
-
-vi.mock('@/lib/setup-state', () => ({
-  normalizeSetupStep: vi.fn((step: string | null | undefined) => step || 'ready'),
-}));
-
 vi.mock('@/lib/source-planner', () => ({
   buildSourcePlannerPlan: vi.fn(),
   enrichTrendingTopics: vi.fn((topics: unknown[]) => topics),
@@ -61,18 +40,14 @@ vi.mock('@/lib/source-planner', () => ({
 
 vi.mock('@/lib/kv-storage', () => ({
   getAgentByHandle: vi.fn(),
-  getActiveEngagementSession: vi.fn(),
   getAutopilotHealth: vi.fn(),
   getAgents: vi.fn(),
   getAnalysis: vi.fn(),
   getBaseline: vi.fn(),
   getFeedback: vi.fn(),
   getLearnings: vi.fn(),
-  getLatestBrowserCompanionPairingForUser: vi.fn(),
   getLearningSignals: vi.fn(),
   getManualExampleCuration: vi.fn(),
-  getMentions: vi.fn(),
-  getMentionCount: vi.fn(),
   getPerformanceHistory: vi.fn(),
   getPostLog: vi.fn(),
   getProtocolSettings: vi.fn(),
@@ -81,9 +56,8 @@ vi.mock('@/lib/kv-storage', () => ({
   getTrendingCacheSnapshot: mocks.getTrendingCacheSnapshot,
   getTopicIntelligenceState: mocks.getTopicIntelligenceState,
   acquireTopicIntelligenceLock: mocks.acquireTopicIntelligenceLock,
-  getTweets: vi.fn(),
+  getTweets: mocks.getTweets,
   getTweetCount: vi.fn(),
-  listEngagementSessions: vi.fn(),
   setTrendingCache: mocks.setTrendingCache,
   saveTopicIntelligenceState: mocks.saveTopicIntelligenceState,
   releaseTopicIntelligenceLock: mocks.releaseTopicIntelligenceLock,
@@ -98,8 +72,7 @@ vi.mock('@/lib/twitter-client', () => ({
   decodeKeys: mocks.decodeKeys,
 }));
 
-import { getAgentTopics, refreshAgentTopics } from '@/lib/dashboard-data';
-import { TwitterActionError } from '@/lib/twitter-debug';
+import { getAgentQueueFeed, getAgentTopics } from '@/lib/dashboard-data';
 
 const agent = {
   id: 'agent-1',
@@ -113,8 +86,6 @@ const agent = {
   accessToken: 'access-token',
   accessSecret: 'access-secret',
   xUserId: 'x-user-1',
-  soulPublic: 1,
-  setupStep: 'ready',
   createdAt: '2026-05-24T00:00:00.000Z',
 } satisfies Agent;
 
@@ -169,53 +140,40 @@ describe('dashboard data topic loading', () => {
     expect(mocks.setTrendingCache).not.toHaveBeenCalled();
   });
 
-  it('runs the X crawl only through explicit topic refresh', async () => {
-    const topics = await refreshAgentTopics(agent);
-
-    expect(topics).toEqual([{ ...cachedTopic, id: 2 }]);
-    expect(mocks.decodeKeys).toHaveBeenCalledWith({
-      apiKey: agent.apiKey,
-      apiSecret: agent.apiSecret,
-      accessToken: agent.accessToken,
-      accessSecret: agent.accessSecret,
-    });
-    expect(mocks.discoverCurrentTrends).toHaveBeenCalledWith(
+  it('builds the queue feed from a single getTweets KV read', async () => {
+    mocks.getTweets.mockResolvedValue([
       {
-        appKey: 'api-key',
-        appSecret: 'api-secret',
-        accessToken: 'access-token',
-        accessSecret: 'access-secret',
+        id: 'q1',
+        agentId: agent.id,
+        content: 'Queued take',
+        type: 'original',
+        status: 'queued',
+        topic: 'ai',
+        xTweetId: null,
+        quoteTweetId: null,
+        quoteTweetAuthor: null,
+        scheduledAt: null,
+        createdAt: new Date().toISOString(),
       },
-      agent.xUserId,
-      { previousNetworkState: null, network: { agentId: agent.id } },
-    );
-    expect(mocks.setTrendingCache).toHaveBeenCalledWith(agent.id, [{ ...cachedTopic, id: 2 }]);
-  });
+      {
+        id: 'p1',
+        agentId: agent.id,
+        content: 'Posted take',
+        type: 'original',
+        status: 'posted',
+        topic: 'ai',
+        xTweetId: '999',
+        quoteTweetId: null,
+        quoteTweetAuthor: null,
+        scheduledAt: null,
+        createdAt: new Date().toISOString(),
+      },
+    ]);
 
-  it('keeps cached topics and logs reset-aware X failures when refresh is rate limited', async () => {
-    mocks.discoverCurrentTrends.mockRejectedValue(new TwitterActionError({
-      action: 'refresh_topics',
-      statusCode: 429,
-      title: 'Too Many Requests',
-      detail: 'Rate limit exceeded',
-      rateLimit: { resetAt: '2026-04-07T12:20:00.000Z' },
-    }));
+    const feed = await getAgentQueueFeed(agent.id);
 
-    const topics = await refreshAgentTopics(agent);
-
-    expect(topics).toEqual([cachedTopic]);
-    expect(mocks.setTrendingCache).not.toHaveBeenCalled();
-    expect(mocks.getTrendingCacheSnapshot).toHaveBeenCalledWith(agent.id);
-    expect(mocks.addPostLogEntry).toHaveBeenCalledWith(
-      agent.id,
-      expect.objectContaining({
-        format: 'trend_refresh_error',
-        topic: 'network_growth',
-        source: 'manual',
-        action: 'error',
-        errorCode: 'x_rate_limit',
-        reason: expect.stringContaining('X topic refresh rate limited until 2026-04-07T12:20:00.000Z'),
-      }),
-    );
+    expect(mocks.getTweets).toHaveBeenCalledTimes(1);
+    expect(mocks.getTweets).toHaveBeenCalledWith(agent.id);
+    expect(feed.map((tweet) => tweet.id)).toEqual(['q1']);
   });
 });

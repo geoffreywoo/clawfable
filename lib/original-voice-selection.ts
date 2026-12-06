@@ -18,6 +18,7 @@ function safeComposedMatch(tweet: Tweet, reference: TweetPerformance, agentId: s
     && !tweet.generationRunId && !tweet.generationTriggerId && !tweet.generationIdempotencyKey && !tweet.draftCandidateId
     && !tweet.ideaId && !tweet.parentDraftCandidateId && !tweet.parentTweetId && !tweet.parentIdeaId
     && !tweet.draftExperimentId && !tweet.experimentBatchId && !tweet.experimentHoldout
+    && tweet.authorshipOrigin !== 'codex_assisted'
     && (tweet.contentProvenance == null || tweet.contentProvenance === 'operator_written');
 }
 
@@ -27,7 +28,7 @@ interface OriginalVoiceInputs {
 }
 
 function disqualifiedReference(row: VoiceReference) {
-  return row.authorshipProvenance === 'known_clawfable_generated' || row.source === 'autopilot' || heldOutOrCopied(row)
+  return row.authorshipProvenance === 'known_clawfable_generated' || row.authorshipProvenance === 'codex_assisted' || row.source === 'autopilot' || heldOutOrCopied(row)
     || row.voiceCorpusDispositions?.some(disposition => ['mechanics_only', 'negative', 'excluded'].includes(disposition));
 }
 

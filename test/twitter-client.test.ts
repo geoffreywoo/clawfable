@@ -29,7 +29,7 @@ vi.mock('twitter-api-v2', () => ({
   },
 }));
 
-import { decodeKeys, getDeepTimeline, getLatestTwitterTweetIdCursor, getLikedTweets, getMentionsFromTwitter, getSanitizedTweetTextIssue, getUserTimeline, postTweet, replyToTweet, sanitizeTweetText } from '@/lib/twitter-client';
+import { decodeKeys, getDeepTimeline, getLikedTweets, getSanitizedTweetTextIssue, getUserTimeline, postTweet, replyToTweet, sanitizeTweetText } from '@/lib/twitter-client';
 
 const keys = {
   appKey: 'consumer-key',
@@ -175,24 +175,6 @@ describe('sanitizeTweetText', () => {
   });
 });
 
-describe('getLatestTwitterTweetIdCursor', () => {
-  it('uses the highest numeric tweet id instead of relying on storage order', () => {
-    expect(getLatestTwitterTweetIdCursor([
-      { tweetId: '1999999999999999999' },
-      { tweetId: '2000000000000000001' },
-      { tweetId: '2000000000000000000' },
-    ])).toBe('2000000000000000001');
-  });
-
-  it('ignores missing and non-numeric ids', () => {
-    expect(getLatestTwitterTweetIdCursor([
-      { tweetId: null },
-      { tweetId: 'not-a-tweet-id' },
-      {},
-    ])).toBeUndefined();
-  });
-});
-
 describe('timeline source metadata', () => {
   it('paginates the operator timeline up to the requested 300-post bound', async () => {
     const tweets = [{
@@ -323,75 +305,6 @@ describe('timeline source metadata', () => {
     expect(mocks.userLikedTweets).toHaveBeenCalledWith('user-1', expect.objectContaining({
       max_results: 100,
     }));
-  });
-});
-
-describe('getMentionsFromTwitter', () => {
-  it('paginates mentions so viral bursts do not skip older new replies', async () => {
-    const timeline = {
-      data: {
-        data: [
-          {
-            id: '200',
-            text: 'newest question',
-            author_id: 'author-2',
-            created_at: '2026-04-07T12:02:00.000Z',
-            conversation_id: 'conv-2',
-          },
-        ],
-        includes: {
-          users: [
-            { id: 'author-2', name: 'Newest', username: 'newest' },
-          ],
-        },
-        meta: {
-          next_token: 'page-2',
-        },
-      },
-      done: false,
-      fetchLast: vi.fn(async (count: number) => {
-        expect(count).toBe(1);
-        timeline.data.data.push({
-          id: '199',
-          text: 'older question that would be skipped without pagination',
-          author_id: 'author-1',
-          created_at: '2026-04-07T12:01:00.000Z',
-          conversation_id: 'conv-1',
-        });
-        timeline.data.includes.users.push({ id: 'author-1', name: 'Older', username: 'older' });
-        timeline.data.meta.next_token = undefined as unknown as string;
-        timeline.done = true;
-        return timeline;
-      }),
-    };
-    mocks.userMentionTimeline.mockResolvedValue(timeline);
-
-    const mentions = await getMentionsFromTwitter(
-      {
-        appKey: 'app-key',
-        appSecret: 'app-secret',
-        accessToken: 'access-token',
-        accessSecret: 'access-secret',
-      },
-      'managed-user',
-      '198',
-      2,
-    );
-
-    expect(mocks.userMentionTimeline).toHaveBeenCalledWith(
-      'managed-user',
-      expect.objectContaining({
-        since_id: '198',
-        max_results: 2,
-      }),
-    );
-    expect(timeline.fetchLast).toHaveBeenCalledWith(1);
-    expect(mentions.map((mention) => mention.id)).toEqual(['200', '199']);
-    expect(mentions[1]).toMatchObject({
-      authorName: 'Older',
-      authorUsername: 'older',
-      conversationId: 'conv-1',
-    });
   });
 });
 

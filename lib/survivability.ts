@@ -234,29 +234,6 @@ export function getRecentPostDuplicateIssue(
   return `Recent duplicate gate: queued draft is ${score} similar to a recent live post${preview ? ` (“${preview}”)` : ''}.`;
 }
 
-export const REPLY_REPETITION_THRESHOLD = 0.68;
-
-export function getReplyRepetitionIssue(
-  reply: string,
-  previousReplies: string[],
-  threshold = REPLY_REPETITION_THRESHOLD,
-): string | null {
-  const previous = previousReplies
-    .map((item) => item.trim())
-    .filter(Boolean);
-  if (previous.length === 0) return null;
-
-  const duplicate = isNearDuplicate(reply, previous, threshold);
-  if (!duplicate.isDuplicate) return null;
-
-  const score = typeof duplicate.similarity === 'number'
-    ? `${Math.round(duplicate.similarity * 100)}%`
-    : 'high';
-  const preview = (duplicate.matchedContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-
-  return `Reply repetition gate: generated reply is ${score} similar to something this account already said in the thread${preview ? ` (“${preview}”)` : ''}.`;
-}
-
 // ─── Internal prompt leak detection ─────────────────────────────────────────
 
 const INTERNAL_PROMPT_LEAK_PATTERNS: Array<{ pattern: RegExp; label: string }> = [

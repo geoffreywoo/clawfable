@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assessFormulaicCadence, inferPerformanceCheckpoint, assessTasteRisk, assessTechnicalElevation, blendedCringeRisk, computeActionRewards, getAuthorityProofIssue, getReplyOptOutReason, hasConcreteNumericAnchor, hasSpecificQuantity, scoreConversationValue, scoreHighValueReply, scoreSlopRisk, scoreViralityUpside } from '@/lib/virality-signals';
+import { assessFormulaicCadence, inferPerformanceCheckpoint, assessTasteRisk, assessTechnicalElevation, blendedCringeRisk, computeActionRewards, getAuthorityProofIssue, hasConcreteNumericAnchor, hasSpecificQuantity, scoreConversationValue, scoreSlopRisk, scoreViralityUpside } from '@/lib/virality-signals';
 import type { CandidateFeatureTags, TweetPerformance } from '@/lib/types';
 
 function performance(overrides: Partial<TweetPerformance> = {}): TweetPerformance {
@@ -23,20 +23,6 @@ function performance(overrides: Partial<TweetPerformance> = {}): TweetPerformanc
 }
 
 describe('virality signals', () => {
-  it('scores substantive replies above generic praise and spam', () => {
-    const highValue = scoreHighValueReply({
-      text: 'What eval would you run before letting an AI agent touch production workflows?',
-      authorUsername: 'builder',
-    }, { topics: ['AI', 'agents'] });
-    const praise = scoreHighValueReply({ text: 'nice', authorUsername: 'fan' }, { topics: ['AI'] });
-    const spam = scoreHighValueReply({ text: 'check this giveaway https://example.com', authorUsername: 'promo' }, { topics: ['AI'] });
-
-    expect(highValue.score).toBeGreaterThanOrEqual(0.58);
-    expect(highValue.responseStrategy).toBe('answer_question');
-    expect(praise.score).toBeLessThan(0.5);
-    expect(spam.score).toBeLessThan(0.5);
-  });
-
   it('scores contextual conversation prompts above generic engagement bait', () => {
     const generic = scoreConversationValue('Thoughts on AI agents?', {
       hook: 'question',
@@ -153,30 +139,6 @@ describe('virality signals', () => {
     expect(substantive).toBeGreaterThan(0.6);
     expect(hotTakeReference).toBeGreaterThan(0.6);
     expect(bait).toBeLessThan(0.35);
-  });
-
-  it('boosts known relationship targets in reply scoring', () => {
-    const unknown = scoreHighValueReply({
-      text: 'Can you give a concrete example of this?',
-      authorUsername: 'newperson',
-    }, { topics: ['AI'] });
-    const known = scoreHighValueReply({
-      text: 'Can you give a concrete example of this?',
-      authorUsername: 'knownbuilder',
-    }, {
-      topics: ['AI'],
-      relationshipHandles: [{ handle: 'knownbuilder', interactions: 5, avgEngagement: 20 }],
-    });
-
-    expect(known.score).toBeGreaterThan(unknown.score);
-    expect(known.reason).toContain('known relationship target');
-  });
-
-  it('detects explicit reply opt-out language without treating generic stop words as opt-outs', () => {
-    expect(getReplyOptOutReason('please stop replying to me')).toContain('stop contacting');
-    expect(getReplyOptOutReason('do not tag us again')).toContain('asked not to receive');
-    expect(getReplyOptOutReason('unsubscribe')).toContain('opt-out');
-    expect(getReplyOptOutReason('stop optimizing for demos and start shipping')).toBeNull();
   });
 
   it('requires proof or mechanism for broad authority claims', () => {
@@ -370,23 +332,6 @@ describe('virality signals', () => {
     );
     expect(measured.hasConcreteAnchor).toBe(true);
     expect(measured.hits).not.toContain('neat-numbered-scaffold');
-  });
-
-  it('boosts reply value for large-audience authors without penalizing small ones', () => {
-    const base = {
-      text: 'this take undersells how brutal the unit economics get at scale for these labs',
-      authorUsername: 'somebody',
-      createdAt: '2026-08-30T00:00:00.000Z',
-    };
-    const context = { topics: ['inference pricing'] };
-    const small = scoreHighValueReply({ ...base, authorFollowers: 300 }, context);
-    const unknown = scoreHighValueReply({ ...base, authorFollowers: null }, context);
-    const big = scoreHighValueReply({ ...base, authorFollowers: 250_000 }, context);
-
-    expect(big.score).toBeGreaterThan(small.score);
-    // No penalty for small or unknown audiences: same score as no data.
-    expect(small.score).toBe(unknown.score);
-    expect(big.reason).toContain('large audience');
   });
 
   it('rewards profile-click rate above baseline and ignores it when unavailable', () => {

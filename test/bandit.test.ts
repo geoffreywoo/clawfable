@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildBanditGlobalPrior, buildBanditPolicy, buildBanditSlotPlan, scoreLearnedArmPrior, summarizeBanditExploitLessons } from '@/lib/bandit';
+import { buildBanditPolicy, scoreLearnedArmPrior, summarizeBanditExploitLessons } from '@/lib/bandit';
 import type { FeedbackEntry, LearningSignal, LearningSignalType, Tweet, TweetPerformance } from '@/lib/types';
 
 function arm(overrides: Partial<import('@/lib/bandit').BanditArmScore> & { arm: string; family: import('@/lib/bandit').BanditArmScore['family'] }): import('@/lib/bandit').BanditArmScore {
@@ -113,14 +113,11 @@ function approvedPostedTweet(id: string, overrides: { format: string; topic: str
 }
 
 describe('bandit policy', () => {
-  it('does not count a young post as outcome evidence locally or in a global prior', () => {
+  it('does not count a young post as outcome evidence', () => {
     const young = performanceEntry({ postedAt: new Date(Date.now() - 15 * 60 * 1000).toISOString(), likes: 0 });
     const policy = buildBanditPolicy({ performanceHistory: [young], feedback: [], signals: [], allTweets: [],
       allowedFormats: ['hot_take'], candidateTopics: ['AI'] });
     expect(policy.formatArms.find((arm) => arm.arm === 'hot_take')?.outcomePulls).toBe(0);
-    const prior = buildBanditGlobalPrior({ performanceHistory: [young] });
-    expect(prior.totalSamples).toBe(0);
-    expect(prior.families.format).toEqual([]);
   });
   it('separates exploit leaders from cold-start exploration arms', () => {
     const performanceHistory = Array.from({ length: 12 }, (_, index) =>
@@ -208,7 +205,7 @@ describe('bandit policy', () => {
 
     expect(policy.trainingSource).toBe('mixed');
     expect(policy.formatArms[0]?.arm).toBe('hot_take');
-    expect(policy.topicArms[0]?.arm).toBe('Biohacking');
+    expect(policy.topicArms[0]?.arm).toBe('health');
     expect(policy.toneArms.find((arm) => arm.arm === 'provocative')?.localPulls).toBeGreaterThan(0);
   });
 
@@ -678,99 +675,6 @@ describe('bandit policy', () => {
     // Plenty of approvals/thumbs but nothing measured on X: not outcome evidence.
     expect(lessons.some((line) => line.includes('"earnest"'))).toBe(false);
     expect(summarizeBanditExploitLessons(null)).toEqual([]);
-  });
-
-  it('normalizes global-prior rewards against each accounts own baseline', () => {
-    const row = (id: string, format: string, likes: number) => performanceEntry({
-      tweetId: id,
-      xTweetId: `x-${id}`,
-      content: `post ${id} with some real content about startups and capital.`,
-      format,
-      likes,
-      retweets: Math.round(likes / 10),
-      replies: 2,
-    });
-    // Big account: ~100-like baseline; its 30-like hot_take posts are BELOW its normal.
-    const bigAccount = [
-      ...Array.from({ length: 6 }, (_, i) => row(`big-base-${i}`, 'analysis', 100)),
-      ...Array.from({ length: 3 }, (_, i) => row(`big-flop-${i}`, 'hot_take', 30)),
-    ];
-    // Small account: ~5-like baseline; its 30-like question posts are breakouts.
-    const smallAccount = [
-      ...Array.from({ length: 6 }, (_, i) => row(`small-base-${i}`, 'analysis', 5)),
-      ...Array.from({ length: 3 }, (_, i) => row(`small-hit-${i}`, 'question', 30)),
-    ];
-
-    const prior = buildBanditGlobalPrior({
-      accountHistories: [bigAccount, smallAccount],
-      sourceAccounts: 2,
-    });
-    const arm = (name: string) => prior.families.format.find((entry) => entry.arm === name);
-
-    // Same raw 30 likes: a breakout on the small account must outscore a
-    // below-baseline post on the big account.
-    expect(arm('question')!.meanReward).toBeGreaterThan(arm('hot_take')!.meanReward);
-    expect(prior.totalSamples).toBe(bigAccount.length + smallAccount.length);
-
-    // Legacy flat input keeps the old constant-baseline behavior.
-    const flat = buildBanditGlobalPrior({
-      performanceHistory: [...bigAccount, ...smallAccount],
-      sourceAccounts: 2,
-    });
-    const flatQuestion = flat.families.format.find((entry) => entry.arm === 'question');
-    const flatHotTake = flat.families.format.find((entry) => entry.arm === 'hot_take');
-    expect(Math.abs(flatQuestion!.meanReward - flatHotTake!.meanReward)).toBeLessThan(0.05);
-  });
-
-  it('allocates explicit explore slots without repeating the same bet', () => {
-    const plans = buildBanditSlotPlan({
-      trainingSource: 'autopilot',
-      totalPulls: 20,
-      successThreshold: 15,
-      globalPriorWeight: 0.35,
-      localEvidenceWeight: 0.65,
-      formatArms: [
-        arm({ arm: 'hot_take', family: 'format', pulls: 12, successes: 10, failures: 2, meanReward: 0.83, explorationBonus: 0.4, ucbScore: 1.23, coldStart: false }),
-        arm({ arm: 'question', family: 'format', pulls: 0, localPulls: 0, successes: 0, failures: 0, meanReward: 0.5, explorationBonus: 1.2, ucbScore: 1.7, coldStart: true, localShare: 0 }),
-        arm({ arm: 'analysis', family: 'format', pulls: 4, successes: 2, failures: 2, meanReward: 0.5, explorationBonus: 0.8, ucbScore: 1.3, coldStart: false }),
-      ],
-      topicArms: [
-        arm({ arm: 'AI', family: 'topic', pulls: 10, successes: 8, failures: 2, meanReward: 0.8, explorationBonus: 0.4, ucbScore: 1.2, coldStart: false }),
-        arm({ arm: 'Markets', family: 'topic', pulls: 0, localPulls: 0, successes: 0, failures: 0, meanReward: 0.5, explorationBonus: 1.2, ucbScore: 1.7, coldStart: true, localShare: 0 }),
-        arm({ arm: 'Startups', family: 'topic', pulls: 5, successes: 3, failures: 2, meanReward: 0.6, explorationBonus: 0.7, ucbScore: 1.3, coldStart: false }),
-      ],
-      lengthArms: [
-        arm({ arm: 'medium', family: 'length', pulls: 10, successes: 8, failures: 2, meanReward: 0.8, explorationBonus: 0.4, ucbScore: 1.2, coldStart: false }),
-        arm({ arm: 'long', family: 'length', pulls: 0, localPulls: 0, successes: 0, failures: 0, meanReward: 0.5, explorationBonus: 1.2, ucbScore: 1.7, coldStart: true, localShare: 0 }),
-        arm({ arm: 'short', family: 'length', pulls: 4, successes: 2, failures: 2, meanReward: 0.5, explorationBonus: 0.7, ucbScore: 1.2, coldStart: false }),
-      ],
-      hookArms: [
-        arm({ arm: 'bold_claim', family: 'hook', pulls: 8, successes: 6, meanReward: 0.76 }),
-        arm({ arm: 'question', family: 'hook', pulls: 0, localPulls: 0, successes: 0, failures: 0, meanReward: 0.5, coldStart: true, localShare: 0 }),
-      ],
-      toneArms: [
-        arm({ arm: 'analytical', family: 'tone', pulls: 8, successes: 6, meanReward: 0.74 }),
-        arm({ arm: 'provocative', family: 'tone', pulls: 0, localPulls: 0, successes: 0, failures: 0, meanReward: 0.5, coldStart: true, localShare: 0 }),
-      ],
-      specificityArms: [
-        arm({ arm: 'concrete', family: 'specificity', pulls: 8, successes: 6, meanReward: 0.71 }),
-        arm({ arm: 'data_driven', family: 'specificity', pulls: 0, localPulls: 0, successes: 0, failures: 0, meanReward: 0.5, coldStart: true, localShare: 0 }),
-      ],
-      structureArms: [
-        arm({ arm: 'argument', family: 'structure', pulls: 8, successes: 6, meanReward: 0.73 }),
-        arm({ arm: 'stacked_lines', family: 'structure', pulls: 0, localPulls: 0, successes: 0, failures: 0, meanReward: 0.5, coldStart: true, localShare: 0 }),
-      ],
-      summary: [],
-    }, {
-      count: 6,
-      explorationRate: 34,
-      biasTopics: ['Markets'],
-    });
-
-    expect(plans).toHaveLength(6);
-    expect(plans.some((plan) => plan.mode === 'explore')).toBe(true);
-    expect(plans.some((plan) => plan.topic === 'Markets')).toBe(true);
-    expect(new Set(plans.map((plan) => `${plan.format}::${plan.topic}::${plan.length}`)).size).toBe(plans.length);
   });
 });
 

@@ -6,7 +6,6 @@ import {
   isRepetitiveContent,
   isNearDuplicate,
   getRecentPostDuplicateIssue,
-  getReplyRepetitionIssue,
   getInternalPromptLeakIssue,
   getTweetCompletenessIssue,
   getTweetLengthIssue,
@@ -235,27 +234,6 @@ describe('getRecentPostDuplicateIssue', () => {
     const issue = getRecentPostDuplicateIssue(
       'The useful AI agent benchmark is recovery: can it notice a broken tool call and route around it?',
       ['Your moat is not distribution when the model can rebuild your feature overnight.']
-    );
-
-    expect(issue).toBeNull();
-  });
-});
-
-describe('getReplyRepetitionIssue', () => {
-  it('flags replies that repeat what the account already said in the thread', () => {
-    const issue = getReplyRepetitionIssue(
-      'The real eval is recovery: can the agent notice a broken tool call and route around it?',
-      ['The real eval is recovery. Can the agent notice a broken tool call and route around it?']
-    );
-
-    expect(issue).toContain('Reply repetition gate');
-    expect(issue).toContain('already said');
-  });
-
-  it('allows replies that add a fresh next step', () => {
-    const issue = getReplyRepetitionIssue(
-      'Next step: log the failed tool call, retry once with a narrower input, then hand off to a human.',
-      ['The real eval is recovery. Can the agent notice a broken tool call and route around it?']
     );
 
     expect(issue).toBeNull();

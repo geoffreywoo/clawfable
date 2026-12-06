@@ -1,7 +1,7 @@
 import { evaluationSpendContext } from './ai-budget';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { ASTRA_EVALUATION_VERSION } from './astra-evaluation-fixtures';
-import { evaluationHash, validateFrozenEvaluationAge, runFrozenEvaluationArm,
+import { evaluationHash, validateFrozenEvaluationAge, runFrozenEvaluationArm, assertDistinctFrozenEvaluationWriters,
   type EvaluationArmResult, type EvaluationArmRunner, type FrozenEvaluationPacket, type FrozenEvaluationSnapshot,
 } from './astra-evaluation';
 import { isV2VoiceReady } from './generation-v2';
@@ -18,6 +18,7 @@ export class EvaluationRequestError extends Error {
 
 export interface FrozenArmEnvelope {
   purpose?: 'efficiency_screen';
+  pairedComparison?: true;
   protocol: typeof PROTOCOL_VERSION;
   version: string;
   capturedAt: string;
@@ -50,8 +51,9 @@ function onlyKeys(value: Record<string, unknown>, keys: string[]): boolean {
 
 export function validateFrozenArmEnvelope(value: unknown, now = new Date()): FrozenArmEnvelope {
   inspectJsonTree(value);
-  if (!object(value) || !onlyKeys(value, ['protocol', 'version', 'capturedAt', 'snapshotHash', 'packetHash', 'packet', 'stack', 'purpose'])
+  if (!object(value) || !onlyKeys(value, ['protocol', 'version', 'capturedAt', 'snapshotHash', 'packetHash', 'packet', 'stack', 'purpose', 'pairedComparison'])
     || (value.purpose !== undefined && value.purpose !== 'efficiency_screen')
+    || (value.pairedComparison !== undefined && value.pairedComparison !== true)
     || value.protocol !== PROTOCOL_VERSION || value.version !== ASTRA_EVALUATION_VERSION
     || typeof value.snapshotHash !== 'string' || !HASH.test(value.snapshotHash)
     || typeof value.packetHash !== 'string' || !HASH.test(value.packetHash)
@@ -138,6 +140,10 @@ export function createFrozenArmEnvelope(snapshot: Pick<FrozenEvaluationSnapshot,
 }
 
 export async function executeFrozenArmEnvelope(envelope: FrozenArmEnvelope) {
+  if (envelope.pairedComparison) {
+    try { assertDistinctFrozenEvaluationWriters(); }
+    catch (error) { throw new EvaluationRequestError((error as Error).message, 409); }
+  }
   let spendContext;
   if (process.env.NODE_ENV !== 'test') {
     try { spendContext = await evaluationSpendContext(envelope.snapshotHash, envelope.purpose === 'efficiency_screen' ? 12 : 100); }
@@ -150,7 +156,7 @@ export async function executeFrozenArmEnvelope(envelope: FrozenArmEnvelope) {
     (key === 'error' || key === 'message') && typeof value === 'string' && value ? 'provider_error_redacted' : value
   ))) as EvaluationArmResult;
   if (sanitized.invalidReason && !['missing_trace', 'generation_failed', 'provider_or_model_substitution', 'no_successful_model_calls', 'unknown_evaluation_cost'].includes(sanitized.invalidReason)) sanitized.invalidReason = 'generation_failed';
-  return { protocol: PROTOCOL_VERSION, snapshotHash: envelope.snapshotHash, packetHash: envelope.packetHash,
+  return { ...(envelope.pairedComparison ? { pairedComparison: true } : {}), protocol: PROTOCOL_VERSION, snapshotHash: envelope.snapshotHash, packetHash: envelope.packetHash,
     packetId: envelope.packet.id, gitCommit: process.env.VERCEL_GIT_COMMIT_SHA || null, arm: sanitized };
 }
 
@@ -163,8 +169,8 @@ export function createRemoteEvaluationRunner(snapshot: Pick<FrozenEvaluationSnap
   if (!options.secret.trim()) throw new Error('CRON_SECRET is required for remote evaluation.');
   const send = options.fetch || fetch;
   let pinnedCommit: string | null = null;
-  return async (packet, stack) => {
-    const envelope = createFrozenArmEnvelope(snapshot, packet, stack);
+  return async (packet, stack, context) => {
+    const envelope = { ...createFrozenArmEnvelope(snapshot, packet, stack), ...context };
     validateFrozenArmEnvelope(envelope);
     const json = Buffer.from(JSON.stringify(envelope));
     if (json.byteLength > MAX_EVALUATION_JSON_BYTES) throw new Error('Frozen packet exceeds remote JSON limit.');
@@ -182,6 +188,7 @@ export function createRemoteEvaluationRunner(snapshot: Pick<FrozenEvaluationSnap
     try { result = JSON.parse((await readBoundedBody(response.body, MAX_EVALUATION_JSON_BYTES)).toString('utf8')); }
     catch { throw new Error('Invalid or oversized remote evaluation response; no automatic retry.'); }
     if (!object(result) || result.protocol !== PROTOCOL_VERSION || result.snapshotHash !== envelope.snapshotHash
+      || result.pairedComparison !== envelope.pairedComparison
       || result.packetHash !== envelope.packetHash || result.packetId !== packet.id || !object(result.arm)
       || result.arm.stack !== stack || result.arm.previewJudgeModelStack !== packet.input.previewJudgeModelStack
       || !Array.isArray(result.arm.selected) || !Array.isArray(result.arm.drafts) || !Array.isArray(result.arm.ideas)

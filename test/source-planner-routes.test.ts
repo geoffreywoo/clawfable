@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   requireAgentAccess: vi.fn(),
   handleAuthError: vi.fn((err: unknown) => { throw err; }),
-  getAccessibleAgentCount: vi.fn(),
   getProtocolSettings: vi.fn(),
   updateProtocolSettings: vi.fn(),
   getPostLog: vi.fn(),
@@ -13,17 +12,11 @@ const mocks = vi.hoisted(() => ({
   updateManualExampleCuration: vi.fn(),
   buildLearnings: vi.fn(),
   clampPostsPerDay: vi.fn((value: number) => value),
-  assertCanUseAutopilot: vi.fn(),
-  getBillingSummary: vi.fn(() => ({ canUseAutopilot: true })),
 }));
 
 vi.mock('@/lib/auth', () => ({
   requireAgentAccess: mocks.requireAgentAccess,
   handleAuthError: mocks.handleAuthError,
-}));
-
-vi.mock('@/lib/account-access', () => ({
-  getAccessibleAgentCount: mocks.getAccessibleAgentCount,
 }));
 
 vi.mock('@/lib/kv-storage', () => ({
@@ -43,21 +36,6 @@ vi.mock('@/lib/performance', () => ({
 vi.mock('@/lib/survivability', () => ({
   clampPostsPerDay: mocks.clampPostsPerDay,
   getTweetCompletenessIssue: vi.fn(() => null),
-}));
-
-vi.mock('@/lib/billing', () => ({
-  BillingError: class BillingError extends Error {
-    status: number;
-    code: string;
-
-    constructor(message: string, status = 403, code = 'billing_error') {
-      super(message);
-      this.status = status;
-      this.code = code;
-    }
-  },
-  assertCanUseAutopilot: mocks.assertCanUseAutopilot,
-  getBillingSummary: mocks.getBillingSummary,
 }));
 
 import { PATCH as protocolSettingsPATCH } from '@/app/api/agents/[id]/protocol/settings/route';
@@ -80,7 +58,6 @@ describe('source planner routes', () => {
         soulMd: '# soul',
       },
     });
-    mocks.getAccessibleAgentCount.mockResolvedValue(1);
     mocks.getAnalysis.mockResolvedValue(null);
     mocks.updateProtocolSettings.mockImplementation(async (_id: string, updates: Record<string, unknown>) => updates);
     mocks.getManualExampleCuration.mockResolvedValue({
@@ -169,36 +146,21 @@ describe('source planner routes', () => {
     expect(mocks.updateProtocolSettings.mock.calls[0]?.[1]).not.toHaveProperty('trendTolerance');
   });
 
-  it('forces legacy proactive likes off even if a client tries to enable them', async () => {
+  it('strips retired legacy engagement flags when updating settings', async () => {
     const response = await protocolSettingsPATCH(new Request('http://localhost/api/protocol/settings', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         proactiveLikes: true,
-      }),
-    }) as any, { params: Promise.resolve({ id: 'agent-1' }) });
-
-    expect(response.status).toBe(200);
-    expect(mocks.assertCanUseAutopilot).not.toHaveBeenCalled();
-    expect(mocks.updateProtocolSettings).toHaveBeenCalledWith('agent-1', expect.objectContaining({
-      proactiveLikes: false,
-    }));
-  });
-
-  it('forces API proactive replies off even if a client tries to enable them', async () => {
-    const response = await protocolSettingsPATCH(new Request('http://localhost/api/protocol/settings', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
         proactiveReplies: true,
+        postsPerDay: 2,
       }),
     }) as any, { params: Promise.resolve({ id: 'agent-1' }) });
 
     expect(response.status).toBe(200);
-    expect(mocks.assertCanUseAutopilot).not.toHaveBeenCalled();
-    expect(mocks.updateProtocolSettings).toHaveBeenCalledWith('agent-1', expect.objectContaining({
-      proactiveReplies: false,
-    }));
+    expect(mocks.updateProtocolSettings).toHaveBeenCalledWith('agent-1', {
+      postsPerDay: 2,
+    });
   });
 
   it('returns manual example curation for the authenticated agent', async () => {

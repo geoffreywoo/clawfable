@@ -1,34 +1,37 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-
-interface HealthAlert {
-  level: 'error' | 'warning';
-  message: string;
-  cta?: { label: string; tab: string };
-}
+import type { AgentHealthAlert } from '@/lib/autopilot-health';
 
 interface HealthAlertsProps {
   agentId: string;
+  initialAlerts?: AgentHealthAlert[];
   onNavigateTab?: (tab: string) => void;
 }
 
-export function HealthAlerts({ agentId, onNavigateTab }: HealthAlertsProps) {
-  const [alerts, setAlerts] = useState<HealthAlert[]>([]);
+export function HealthAlerts({ agentId, initialAlerts, onNavigateTab }: HealthAlertsProps) {
+  const [alerts, setAlerts] = useState<AgentHealthAlert[]>(initialAlerts ?? []);
   const [dismissed, setDismissed] = useState<string | null>(null);
 
   useEffect(() => {
     const dismissKey = `health-dismiss:${agentId}`;
-    const stored = localStorage.getItem(dismissKey);
-    if (stored) {
-      const { message, ts } = JSON.parse(stored);
-      // Expire after 24h
-      if (Date.now() - ts < 24 * 60 * 60 * 1000) {
-        setDismissed(message);
-      } else {
-        localStorage.removeItem(dismissKey);
+    try {
+      const stored = localStorage.getItem(dismissKey);
+      if (stored) {
+        const parsed = JSON.parse(stored) as { message?: string; ts?: number };
+        if (typeof parsed?.message === 'string' && typeof parsed?.ts === 'number' && Date.now() - parsed.ts < 24 * 60 * 60 * 1000) {
+          setDismissed(parsed.message);
+        } else {
+          localStorage.removeItem(dismissKey);
+        }
       }
+    } catch {
+      try {
+        localStorage.removeItem(dismissKey);
+      } catch {}
     }
+
+    if (initialAlerts !== undefined) return;
 
     fetch(`/api/agents/${agentId}/metrics`)
       .then((r) => r.ok ? r.json() : null)
@@ -38,9 +41,8 @@ export function HealthAlerts({ agentId, onNavigateTab }: HealthAlertsProps) {
         }
       })
       .catch(() => {});
-  }, [agentId]);
+  }, [agentId, initialAlerts]);
 
-  // Show highest-severity alert that isn't dismissed
   const active = alerts
     .filter((a) => a.message !== dismissed)
     .sort((a, b) => (a.level === 'error' ? -1 : 1) - (b.level === 'error' ? -1 : 1))[0];
@@ -51,7 +53,9 @@ export function HealthAlerts({ agentId, onNavigateTab }: HealthAlertsProps) {
 
   const handleDismiss = () => {
     const dismissKey = `health-dismiss:${agentId}`;
-    localStorage.setItem(dismissKey, JSON.stringify({ message: active.message, ts: Date.now() }));
+    try {
+      localStorage.setItem(dismissKey, JSON.stringify({ message: active.message, ts: Date.now() }));
+    } catch {}
     setDismissed(active.message);
   };
 

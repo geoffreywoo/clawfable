@@ -1,13 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
-  getAccessibleAgentCount: vi.fn(),
-  getAgents: vi.fn(),
+  getPrimaryAgent: vi.fn(),
   getProtocolSettings: vi.fn(),
-  getAgent: vi.fn(),
-  createMention: vi.fn(),
-  getMentions: vi.fn(),
-  getRecentMentions: vi.fn(),
   addPostLogEntry: vi.fn(),
   addCronLogEntry: vi.fn(),
   getLearnings: vi.fn(),
@@ -21,14 +16,9 @@ const mocks = vi.hoisted(() => ({
   acquireAutopilotLock: vi.fn(),
   releaseAutopilotLock: vi.fn(),
   addOutcomeEvent: vi.fn(),
-  invalidateAgentConnection: vi.fn(),
   setAutopilotHealth: vi.fn(),
   runAutopilot: vi.fn(),
-  getMentionsFromTwitter: vi.fn(),
-  getLatestTwitterTweetIdCursor: vi.fn(),
-  decodeKeys: vi.fn(),
   maybeEvolveSoul: vi.fn(),
-  discoverAndFollow: vi.fn(),
   checkPerformance: vi.fn(),
   buildLearnings: vi.fn(),
   autoAdjustSettings: vi.fn(),
@@ -40,16 +30,11 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/account-access', () => ({
-  getAccessibleAgentCount: mocks.getAccessibleAgentCount,
+  getPrimaryAgent: mocks.getPrimaryAgent,
 }));
 
 vi.mock('@/lib/kv-storage', () => ({
-  getAgents: mocks.getAgents,
   getProtocolSettings: mocks.getProtocolSettings,
-  getAgent: mocks.getAgent,
-  createMention: mocks.createMention,
-  getMentions: mocks.getMentions,
-  getRecentMentions: mocks.getRecentMentions,
   addPostLogEntry: mocks.addPostLogEntry,
   addCronLogEntry: mocks.addCronLogEntry,
   getLearnings: mocks.getLearnings,
@@ -63,7 +48,6 @@ vi.mock('@/lib/kv-storage', () => ({
   acquireAutopilotLock: mocks.acquireAutopilotLock,
   releaseAutopilotLock: mocks.releaseAutopilotLock,
   addOutcomeEvent: mocks.addOutcomeEvent,
-  invalidateAgentConnection: mocks.invalidateAgentConnection,
   setAutopilotHealth: mocks.setAutopilotHealth,
 }));
 
@@ -71,18 +55,8 @@ vi.mock('@/lib/autopilot', () => ({
   runAutopilot: mocks.runAutopilot,
 }));
 
-vi.mock('@/lib/twitter-client', () => ({
-  decodeKeys: mocks.decodeKeys,
-  getLatestTwitterTweetIdCursor: mocks.getLatestTwitterTweetIdCursor,
-  getMentionsFromTwitter: mocks.getMentionsFromTwitter,
-}));
-
 vi.mock('@/lib/soul-evolution', () => ({
   maybeEvolveSoul: mocks.maybeEvolveSoul,
-}));
-
-vi.mock('@/lib/proactive-engagement', () => ({
-  discoverAndFollow: mocks.discoverAndFollow,
 }));
 
 vi.mock('@/lib/performance', () => ({
@@ -108,19 +82,7 @@ import { TwitterActionError } from '@/lib/twitter-debug';
 import { LEARNING_DERIVATION_VERSION } from '@/lib/learning-evidence';
 import { VOICE_CORPUS_SCHEMA_VERSION } from '@/lib/voice-corpus';
 
-describe('cron autopilot isolation', () => {
-  it('leaves operator-managed accounts to their sole scheduler before doing any per-account work', async () => {
-    process.env.CLAWFABLE_OPERATOR_MANAGED_AGENT_IDS = 'agent-1';
-    mocks.getAgents.mockResolvedValue([{ id: 'agent-1', handle: 'antihunterai' }]);
-    const response = await GET(new Request('http://localhost/api/cron/post', {
-      headers: { authorization: 'Bearer test-cron-secret' },
-    }) as any);
-    expect(response.status).toBe(200);
-    expect(mocks.getProtocolSettings).not.toHaveBeenCalled();
-    expect(mocks.runAutopilot).not.toHaveBeenCalled();
-    expect(mocks.checkPerformance).not.toHaveBeenCalled();
-  });
-
+describe('cron autopilot single-account execution', () => {
   it('has enough runtime and lock headroom for the quality generation pipeline', () => {
     expect(maxDuration).toBe(800);
     expect(CRON_AUTOPILOT_LOCK_TTL_SECONDS).toBeGreaterThan(maxDuration);
@@ -129,47 +91,29 @@ describe('cron autopilot isolation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     process.env.CRON_SECRET = 'test-cron-secret';
-    process.env.AUTOMATION_EXEMPT_AGENT_IDS = 'agent-1';
-    mocks.getAgents.mockResolvedValue([
-      {
-        id: 'agent-1',
-        handle: 'geoffreywoo',
-        name: 'Geoffrey Woo',
-        isConnected: 0,
-        apiKey: null,
-        apiSecret: null,
-        accessToken: null,
-        accessSecret: null,
-        xUserId: null,
-      },
-    ]);
+    mocks.getPrimaryAgent.mockResolvedValue({
+      id: 'agent-1',
+      handle: 'geoffreywoo',
+      name: 'Geoffrey Woo',
+      isConnected: 0,
+      apiKey: null,
+      apiSecret: null,
+      accessToken: null,
+      accessSecret: null,
+      xUserId: null,
+    });
     mocks.getProtocolSettings.mockResolvedValue({
       enabled: true,
       postsPerDay: 6,
-      activeHoursStart: 0,
-      activeHoursEnd: 24,
       minQueueSize: 10,
-      autoReply: false,
-      maxRepliesPerRun: 3,
-      replyIntervalMins: 30,
       lastPostedAt: null,
-      lastRepliedAt: null,
       totalAutoPosted: 0,
-      totalAutoReplied: 0,
       lengthMix: { short: 30, medium: 30, long: 40 },
       autonomyMode: 'balanced',
       explorationRate: 35,
       enabledFormats: [],
-      qtRatio: 0,
-      marketingEnabled: false,
-      marketingMix: 0,
-      marketingRole: '',
       soulEvolutionMode: 'off',
       lastEvolvedAt: null,
-      proactiveReplies: false,
-      proactiveLikes: false,
-      autoFollow: false,
-      agentShoutouts: false,
       peakHours: [],
       contentCalendar: {},
     });
@@ -192,9 +136,7 @@ describe('cron autopilot isolation', () => {
     });
     mocks.releaseAutopilotLock.mockResolvedValue(true);
     mocks.addOutcomeEvent.mockResolvedValue({});
-    mocks.invalidateAgentConnection.mockResolvedValue(undefined);
     mocks.setAutopilotHealth.mockResolvedValue({});
-    mocks.getLatestTwitterTweetIdCursor.mockReturnValue(null);
     mocks.refreshAutopilotHealth.mockResolvedValue(null);
     mocks.runAutopilotWatchdog.mockResolvedValue(null);
     mocks.refreshAgentTopicIntelligence.mockResolvedValue({
@@ -210,9 +152,7 @@ describe('cron autopilot isolation', () => {
   });
 
   afterEach(() => {
-    delete process.env.CLAWFABLE_OPERATOR_MANAGED_AGENT_IDS;
     delete process.env.CRON_SECRET;
-    delete process.env.AUTOMATION_EXEMPT_AGENT_IDS;
   });
 
   function cronRequest(): Request {
@@ -227,16 +167,37 @@ describe('cron autopilot isolation', () => {
     const response = await GET(new Request('http://localhost/api/cron/post') as any);
 
     expect(response.status).toBe(503);
-    expect(mocks.getAgents).not.toHaveBeenCalled();
+    expect(mocks.getPrimaryAgent).not.toHaveBeenCalled();
   });
 
-  it('shuts down a non-paying account before any X, learning, or autopilot work', async () => {
-    delete process.env.AUTOMATION_EXEMPT_AGENT_IDS;
+  it('returns cleanly when no primary account exists', async () => {
+    mocks.getPrimaryAgent.mockResolvedValue(null);
+
+    const response = await GET(cronRequest() as any);
+    const data = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(data.autopilotProcessed).toBe(0);
+    expect(mocks.runAutopilot).not.toHaveBeenCalled();
+  });
+
+  it('shuts down an ineligible non-primary account before any X, learning, or autopilot work', async () => {
+    mocks.getPrimaryAgent.mockResolvedValue({
+      id: 'non-primary-99',
+      handle: 'otheraccount',
+      name: 'Other Account',
+      isConnected: 0,
+      apiKey: null,
+      apiSecret: null,
+      accessToken: null,
+      accessSecret: null,
+      xUserId: null,
+    });
 
     const response = await GET(cronRequest() as any);
 
     expect(response.status).toBe(200);
-    expect(mocks.quarantineAgentAutomation).toHaveBeenCalledWith('agent-1', expect.any(String));
+    expect(mocks.quarantineAgentAutomation).toHaveBeenCalledWith('non-primary-99', expect.any(String));
     expect(mocks.runAutopilot).not.toHaveBeenCalled();
     expect(mocks.checkPerformance).not.toHaveBeenCalled();
     expect(mocks.buildLearnings).not.toHaveBeenCalled();
@@ -269,45 +230,28 @@ describe('cron autopilot isolation', () => {
       }),
     );
     expect(mocks.addCronLogEntry).toHaveBeenCalledWith(expect.objectContaining({
-      mentionsRefreshed: 0,
       performanceTracked: 0,
       autopilotProcessed: 1,
       results: [expect.objectContaining({ agentId: 'agent-1', action: 'error' })],
     }));
   });
 
-  it('isolates one agent failing before its lock so the rest of the tick still runs', async () => {
-    process.env.AUTOMATION_EXEMPT_AGENT_IDS = 'agent-1,agent-2';
-    const disconnected = {
-      isConnected: 0,
-      apiKey: null,
-      apiSecret: null,
-      accessToken: null,
-      accessSecret: null,
-      xUserId: null,
-    };
-    mocks.getAgents.mockResolvedValue([
-      { id: 'agent-1', handle: 'first', name: 'First', ...disconnected },
-      { id: 'agent-2', handle: 'second', name: 'Second', ...disconnected },
-    ]);
+  it('isolates an account error thrown before acquiring the autopilot lock', async () => {
     mocks.getProtocolSettings.mockRejectedValueOnce(new Error('settings hash corrupted'));
-    mocks.runAutopilot.mockResolvedValue({ agentId: 'agent-2', action: 'skipped', reason: 'nothing to post' });
 
     const response = await GET(cronRequest() as any);
     const data = await response.json();
 
     expect(response.status).toBe(200);
-    expect(mocks.runAutopilot).toHaveBeenCalledTimes(1);
-    expect(mocks.runAutopilot.mock.calls[0][0]).toMatchObject({ id: 'agent-2' });
-    expect(data.results).toEqual(expect.arrayContaining([
+    expect(mocks.runAutopilot).not.toHaveBeenCalled();
+    expect(data.results).toEqual([
       expect.objectContaining({ agentId: 'agent-1', action: 'error', reason: expect.stringContaining('settings hash corrupted') }),
-      expect.objectContaining({ agentId: 'agent-2', action: 'skipped' }),
-    ]));
+    ]);
     expect(mocks.addPostLogEntry).toHaveBeenCalledWith(
       'agent-1',
       expect.objectContaining({ format: 'cron_agent_error', action: 'error', source: 'cron' }),
     );
-    expect(mocks.addCronLogEntry).toHaveBeenCalledWith(expect.objectContaining({ autopilotProcessed: 2 }));
+    expect(mocks.addCronLogEntry).toHaveBeenCalledWith(expect.objectContaining({ autopilotProcessed: 1 }));
   });
 
   it('logs performance tracking failures instead of swallowing them', async () => {
@@ -322,46 +266,21 @@ describe('cron autopilot isolation', () => {
       accessSecret: Buffer.from('access-secret').toString('base64'),
       xUserId: 'user-1',
     };
-    mocks.getAgents.mockResolvedValue([connectedAgent]);
-    mocks.getAgent.mockResolvedValue(connectedAgent);
+    mocks.getPrimaryAgent.mockResolvedValue(connectedAgent);
     mocks.getProtocolSettings.mockResolvedValue({
       enabled: false,
       postsPerDay: 6,
-      activeHoursStart: 0,
-      activeHoursEnd: 24,
       minQueueSize: 10,
-      autoReply: false,
-      maxRepliesPerRun: 3,
-      replyIntervalMins: 30,
       lastPostedAt: null,
-      lastRepliedAt: null,
       totalAutoPosted: 0,
-      totalAutoReplied: 0,
       lengthMix: { short: 30, medium: 30, long: 40 },
       autonomyMode: 'balanced',
       explorationRate: 35,
       enabledFormats: [],
-      qtRatio: 0,
-      marketingEnabled: false,
-      marketingMix: 0,
-      marketingRole: '',
       soulEvolutionMode: 'off',
       lastEvolvedAt: null,
-      proactiveReplies: false,
-      proactiveLikes: false,
-      autoFollow: false,
-      agentShoutouts: false,
       peakHours: [],
       contentCalendar: {},
-    });
-    mocks.getMentions.mockResolvedValue([]);
-    mocks.getRecentMentions.mockResolvedValue([]);
-    mocks.getMentionsFromTwitter.mockResolvedValue([]);
-    mocks.decodeKeys.mockReturnValue({
-      appKey: 'key',
-      appSecret: 'secret',
-      accessToken: 'token',
-      accessSecret: 'access-secret',
     });
     mocks.checkPerformance.mockRejectedValue(new Error('timeline lookup blocked'));
 
@@ -386,11 +305,7 @@ describe('cron autopilot isolation', () => {
       id: 'agent-1', handle: 'geoffreywoo', name: 'Geoffrey Woo', isConnected: 1,
       apiKey: 'key', apiSecret: 'secret', accessToken: 'token', accessSecret: 'access-secret', xUserId: 'user-1',
     };
-    mocks.getAgents.mockResolvedValue([connectedAgent]);
-    mocks.getAgent.mockResolvedValue(connectedAgent);
-    mocks.getRecentMentions.mockResolvedValue([]);
-    mocks.getMentionsFromTwitter.mockResolvedValue([]);
-    mocks.decodeKeys.mockReturnValue({ appKey: 'key', appSecret: 'secret', accessToken: 'token', accessSecret: 'access-secret' });
+    mocks.getPrimaryAgent.mockResolvedValue(connectedAgent);
     mocks.runAutopilot.mockResolvedValue({ agentId: 'agent-1', action: 'skipped', reason: 'nothing to post' });
     const freshLearnings = {
       updatedAt: new Date().toISOString(),
@@ -414,95 +329,5 @@ describe('cron autopilot isolation', () => {
       expect(mocks.autoAdjustSettings).not.toHaveBeenCalled();
     }
     expect(mocks.addPostLogEntry).not.toHaveBeenCalledWith('agent-1', expect.objectContaining({ format: 'cron_learning_error' }));
-  });
-
-  it('logs reset-aware X rate limits from cron mention refresh', async () => {
-    const connectedAgent = {
-      id: 'agent-1',
-      handle: 'geoffreywoo',
-      name: 'Geoffrey Woo',
-      isConnected: 1,
-      apiKey: Buffer.from('key').toString('base64'),
-      apiSecret: Buffer.from('secret').toString('base64'),
-      accessToken: Buffer.from('token').toString('base64'),
-      accessSecret: Buffer.from('access-secret').toString('base64'),
-      xUserId: 'user-1',
-    };
-    mocks.getAgents.mockResolvedValue([connectedAgent]);
-    mocks.getAgent.mockResolvedValue(connectedAgent);
-    mocks.getProtocolSettings.mockResolvedValue({
-      enabled: false,
-      postsPerDay: 6,
-      activeHoursStart: 0,
-      activeHoursEnd: 24,
-      minQueueSize: 10,
-      autoReply: false,
-      maxRepliesPerRun: 3,
-      replyIntervalMins: 30,
-      lastPostedAt: null,
-      lastRepliedAt: null,
-      totalAutoPosted: 0,
-      totalAutoReplied: 0,
-      lengthMix: { short: 30, medium: 30, long: 40 },
-      autonomyMode: 'balanced',
-      explorationRate: 35,
-      enabledFormats: [],
-      qtRatio: 0,
-      marketingEnabled: false,
-      marketingMix: 0,
-      marketingRole: '',
-      soulEvolutionMode: 'off',
-      lastEvolvedAt: null,
-      proactiveReplies: false,
-      proactiveLikes: false,
-      autoFollow: false,
-      agentShoutouts: false,
-      peakHours: [],
-      contentCalendar: {},
-    });
-    mocks.getRecentMentions.mockResolvedValue([{ tweetId: '999' }]);
-    mocks.getLatestTwitterTweetIdCursor.mockReturnValue('999');
-    mocks.getMentionsFromTwitter.mockRejectedValue(new TwitterActionError({
-      action: 'fetch_mentions',
-      statusCode: 429,
-      title: 'Too Many Requests',
-      detail: 'Rate limit exceeded',
-      rateLimit: { resetAt: '2026-04-07T12:20:00.000Z' },
-    }));
-    mocks.decodeKeys.mockReturnValue({
-      appKey: 'key',
-      appSecret: 'secret',
-      accessToken: 'token',
-      accessSecret: 'access-secret',
-    });
-
-    const response = await GET(cronRequest() as any);
-
-    expect(response.status).toBe(200);
-    expect(mocks.getMentionsFromTwitter).toHaveBeenCalledWith(
-      expect.any(Object),
-      'user-1',
-      '999',
-    );
-    expect(mocks.addPostLogEntry).toHaveBeenCalledWith(
-      'agent-1',
-      expect.objectContaining({
-        format: 'cron_mentions_error',
-        action: 'error',
-        source: 'cron',
-        errorCode: 'x_rate_limit',
-        reason: expect.stringContaining('X mention refresh rate limited until 2026-04-07T12:20:00.000Z'),
-      }),
-    );
-    expect(mocks.addPostLogEntry).toHaveBeenCalledWith(
-      'agent-1',
-      expect.objectContaining({
-        reason: expect.stringContaining('fetch_mentions [429 Too Many Requests]: Rate limit exceeded'),
-      }),
-    );
-    expect(mocks.addCronLogEntry).toHaveBeenCalledWith(expect.objectContaining({
-      mentionsRefreshed: 0,
-      performanceTracked: 0,
-    }));
   });
 });

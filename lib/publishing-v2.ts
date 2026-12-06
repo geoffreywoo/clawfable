@@ -15,6 +15,7 @@ import type {
 } from './types';
 import type { RankedPublishingCandidate as RankedProtocolTweet } from './publishing-candidate';
 import {
+  finalizeTrace,
   generateTweetBatchV2,
   getCommittedTweetCopyMemoryV2,
   getV2EditorialFeedbackLessons,
@@ -25,6 +26,7 @@ import {
   V2_MIN_COPY_INSIGHT,
   V2_MIN_COPY_OVERALL,
   V2_MIN_COPY_VOICE_FIT,
+  zeroActionReward,
   type GenerateTweetBatchV2Input,
 } from './generation-v2';
 import {
@@ -44,7 +46,6 @@ import { assessClaimEvidence } from './claim-evidence';
 import { getAutopostPolicyIssue, getGeneratedTweetIssue, getTweetLengthIssue, isNearDuplicate } from './survivability';
 import { buildCoverageCluster, extractCandidateFeatureTags } from './tweet-features';
 import { buildResearchSemanticKey, clampResearchScore, researchTokenSimilarity, stableResearchId } from './research-utils';
-import { summarizeGenerationUsage } from './generation-usage';
 import { assessAccountTaste, isGeoffreyVoiceProfile } from './account-taste';
 import { ENTITY_MENTION_POLICY_VERSION } from './entity-mentions';
 import {
@@ -167,7 +168,6 @@ function evidenceForRequest(request: PublishingGenerationRequest): GenerationEvi
   if (request.surface === 'reply') return [request.targetPost, ...(request.threadContext || [])];
   if (request.surface === 'followup') return [request.originalPost, request.performance];
   if (request.surface === 'remix') return request.inheritedEvidence;
-  if (request.surface === 'marketing') return request.productFacts;
   return [request.targetPost];
 }
 
@@ -258,7 +258,6 @@ function surfaceInstruction(request: Exclude<PublishingGenerationRequest, { surf
   if (request.surface === 'reply') return 'Reply directly to the target post. Add one useful distinction, answer, example, or question. Do not restate the target or perform for bystanders.';
   if (request.surface === 'followup') return 'Add a substantive follow-up to the original post using its observed performance as context. Add information or a sharper implication; do not celebrate engagement or ask for more.';
   if (request.surface === 'remix') return `Create an immutable child draft. Apply this direction: ${request.direction}. ${request.changesClaim ? 'The direction changes the claim, so establish a newly qualified judgment.' : 'Preserve the parent claim exactly; change only its expression.'}`;
-  if (request.surface === 'marketing') return 'Write a natural builder update supported only by the active product facts. No unverified metrics, customer claims, roadmap promises, or generic ad language.';
   return `Respond naturally to or highlight @${request.targetHandle} using only the verified target post. Use that exact handle, but never begin the post with @; put ordinary feed text before it so this remains a broadly distributed original mention. Make the relationship-specific reason clear without empty praise.`;
 }
 
@@ -266,7 +265,6 @@ function topicForRequest(request: Exclude<PublishingGenerationRequest, { surface
   if (request.surface === 'reply') return `reply:${request.targetPost.publisher || 'x'}`;
   if (request.surface === 'followup') return 'followup';
   if (request.surface === 'remix') return 'remix';
-  if (request.surface === 'marketing') return 'clawfable_product';
   return `relationship:${request.targetHandle.replace(/^@/, '')}`;
 }
 
@@ -322,20 +320,6 @@ function toLegacyEvidence(evidence: GenerationEvidenceReference[]): TweetEvidenc
     trustTier: entry.trustTier || 'trusted',
     claim: entry.content,
   }));
-}
-
-function zeroReward(overall: number): ActionRewardBreakdown {
-  return {
-    likeReward: 0,
-    replyReward: 0,
-    repostReward: 0,
-    impressionReward: 0,
-    engagementRateReward: 0,
-    profileClickReward: 0,
-    followReward: 0,
-    negativeFeedbackRisk: clampResearchScore(0.5 - overall / 2),
-    total: Number((overall - 0.5).toFixed(3)),
-  };
 }
 
 function contextualCriticBreakdown(
@@ -443,7 +427,7 @@ function rankedContextualDraft(
     featureTags,
   });
   const judgeBreakdown = persistedBreakdown || contextualCriticBreakdown(input, idea, draft, score, evidence);
-  const reward = zeroReward(score.overall);
+  const reward = zeroActionReward(score.overall);
   return {
     content: draft.content,
     format: draft.format,
@@ -537,29 +521,6 @@ function rankedContextualDraft(
       replyPotential: scoreReplyPotential(draft.content, featureTags),
     },
     actionRewardPrediction: reward,
-  };
-}
-
-function finalizeTrace(trace: GenerationRunTrace): GenerationRunTrace {
-  const completedAt = new Date().toISOString();
-  const usage = summarizeGenerationUsage(trace.modelCalls);
-  return {
-    ...trace,
-    completedAt,
-    durationMs: Date.parse(completedAt) - Date.parse(trace.startedAt),
-    totalInputTokens: usage.totalInputTokens,
-    totalOutputTokens: usage.totalOutputTokens,
-    estimatedCostUsd: usage.estimatedCostUsd,
-    costDataStatus: usage.costDataStatus,
-    stageCounts: {
-      ...trace.stageCounts,
-      providerAttempts: usage.providerAttempts,
-      fallbackAttempts: usage.fallbackAttempts,
-      timeoutAttempts: usage.timeoutAttempts,
-      tokenUnknownAttempts: usage.unknownTokenAttempts,
-      costUnknownAttempts: usage.unknownCostAttempts,
-      costUnknownCalls: usage.unknownCostCalls,
-    },
   };
 }
 

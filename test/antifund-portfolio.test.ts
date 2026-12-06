@@ -18,6 +18,7 @@ import {
   isAntiFundAutonomousPromotionEligible,
   isAntiFundPortfolioBriefDue,
   isAntiFundPortfolioPromotionEligible,
+  isAntiFundPortfolioSnapshotExpired,
   resolveAntiFundPortfolioContext,
   selectAntiFundPortfolioCompany,
 } from '@/lib/antifund-portfolio';
@@ -340,5 +341,11 @@ describe('Anti Fund portfolio generation policy', () => {
       createdAt: '2026-08-21T12:00:00.000Z',
       metadata: { portfolioCompanyId: 'betr' },
     }], new Date('2026-08-21T18:00:00.000Z'))).toBe(true);
+  });
+
+  it('tracks portfolio snapshot expiration before and at the expiry boundary', () => {
+    expect(isAntiFundPortfolioSnapshotExpired(Date.parse('2026-11-18T23:59:59.000Z'))).toBe(false);
+    expect(isAntiFundPortfolioSnapshotExpired(Date.parse(ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT))).toBe(true);
+    expect(isAntiFundPortfolioSnapshotExpired(Date.parse('2026-12-01T00:00:00.000Z'))).toBe(true);
   });
 });

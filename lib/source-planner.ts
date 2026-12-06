@@ -17,8 +17,9 @@ import { formatFrontierIdeaSeedBrief, pickFrontierIdeaSeed, pickGeoffreyIdeaSeed
 import { isGeoffreyVoiceProfile } from './account-taste';
 import { isVoiceProfileTopicBlocked } from './account-topic-policy';
 import { inferContentSpreadMechanics } from './winner-learning';
-import { weightedSpreadEngagement } from './performance-signals';
+import { confidenceAdjustedPerformanceAverage, weightedSpreadEngagement } from './performance-signals';
 import { canonicalizeLearningTopic } from './learning-topic';
+import { scoreTopicBanditSignal, type BanditPolicy } from './bandit';
 
 export interface TrendFitScores {
   freshness: number;
@@ -29,6 +30,8 @@ export interface TrendFitScores {
   driftRisk?: number;
   networkMomentum?: number;
   operatorEngagement?: number;
+  outcomeFit?: number;
+  explorationBonus?: number;
   sourceQuality?: number;
   total: number;
 }
@@ -336,17 +339,26 @@ export function buildManualTopicProfile(
     buckets.set(key, bucket);
   }
 
+  const globalAvgWeight = usable.reduce((sum, tweet) => sum + engagementWeight(tweet), 0) / Math.max(usable.length, 1);
+
   return [...buckets.entries()]
     .map(([topic, tweets]) => {
       const sorted = [...tweets].sort((a, b) => engagementWeight(b) - engagementWeight(a));
       const totalWeight = sorted.reduce((sum, tweet) => sum + engagementWeight(tweet), 0);
+      const confidenceWeight = confidenceAdjustedPerformanceAverage(totalWeight, sorted.length, globalAvgWeight, 3);
       const avgEngagement = Math.round(sorted.reduce((sum, tweet) => sum + weightedEngagement(tweet), 0) / Math.max(sorted.length, 1));
+      const avgLikes = Number((sorted.reduce((sum, tweet) => sum + Math.max(0, tweet.likes || 0), 0) / Math.max(sorted.length, 1)).toFixed(1));
+      const avgRetweets = Number((sorted.reduce((sum, tweet) => sum + Math.max(0, tweet.retweets || 0), 0) / Math.max(sorted.length, 1)).toFixed(1));
+      const avgImpressions = Math.round(sorted.reduce((sum, tweet) => sum + Math.max(0, tweet.impressions || 0), 0) / Math.max(sorted.length, 1));
       return {
         topic,
         angle: firstMeaningfulLine(sorted[0]?.thesis || sorted[0]?.content || topic),
-        weight: Number(totalWeight.toFixed(2)),
+        weight: Number(confidenceWeight.toFixed(2)),
         sampleCount: sorted.length,
         avgEngagement,
+        avgLikes,
+        avgRetweets,
+        avgImpressions,
         topTweets: sorted.slice(0, 3),
       } satisfies ManualTopicCluster;
     })
@@ -423,7 +435,10 @@ function freshnessScore(topic: TrendingTopic): number {
 }
 
 function velocityScore(topic: TrendingTopic): number {
-  const engagement = topic.engagementScore ?? topic.topTweet?.likes ?? 0;
+  const topLikes = topic.topTweet?.likes ?? 0;
+  const topRetweets = topic.topTweet?.retweets ?? 0;
+  const rtWeightedLikes = topLikes + (topRetweets * 3);
+  const engagement = Math.max(topic.engagementScore ?? 0, rtWeightedLikes);
   const ageHours = Math.max(0.5, (Date.now() - parseDate(topic.timestamp)) / (1000 * 60 * 60));
   const sourceScale = topic.sourceType === 'hacker_news' ? 12 : 250;
   return clamp((engagement / ageHours) / sourceScale);
@@ -575,6 +590,7 @@ export function enrichTrendingTopics(
   voiceProfile: VoiceProfile,
   learnings: AgentLearnings | null,
   tolerance: TrendTolerance = 'moderate',
+  banditPolicy?: BanditPolicy | null,
 ): EnrichedTrendingTopic[] {
   return trending.map((topic) => {
     const semanticDomain = classifyGeoffreyTopicDomain(
@@ -589,20 +605,6 @@ export function enrichTrendingTopics(
     const networkMomentum = followedNetworkMomentumScore(topic);
     const operatorEngagement = clamp(Number(topic.operatorEngagementScore || 0));
     const isFollowedNetworkTopic = topic.discoveryMethod === 'followed_network';
-    const total = clamp(isFollowedNetworkTopic
-      ? (freshness * 0.12)
-        + (velocity * 0.1)
-        + (soul * 0.18)
-        + (manual * 0.14)
-        + (identityFit * 0.16)
-        + (sourceQuality * 0.1)
-        + (networkMomentum * 0.2)
-        + (operatorEngagement * 0.12)
-      : (freshness * 0.25)
-        + (velocity * 0.2)
-        + (soul * 0.2)
-        + (manual * 0.2)
-        + (sourceQuality * 0.15));
     const networkQualified = isFollowedNetworkTopic
       && networkMomentum >= 0.62
       && (topic.topicConfidence || 0) >= 0.45
@@ -634,6 +636,39 @@ export function enrichTrendingTopics(
       || (!isFollowedNetworkTopic && isFactualLiveStory && !factualSourceQualified)
       || topic.topicUncertainty === 'high'
     );
+
+    const baseTotal = clamp(isFollowedNetworkTopic
+      ? (freshness * 0.1)
+        + (velocity * 0.08)
+        + (soul * 0.16)
+        + (manual * 0.12)
+        + (identityFit * 0.15)
+        + (sourceQuality * 0.09)
+        + (networkMomentum * 0.19)
+        + (operatorEngagement * 0.11)
+      : (freshness * 0.25)
+        + (velocity * 0.2)
+        + (soul * 0.2)
+        + (manual * 0.2)
+        + (sourceQuality * 0.15));
+
+    let outcomeFit: number | undefined;
+    let explorationBonus: number | undefined;
+    let total = baseTotal;
+    if (banditPolicy) {
+      const categorySignal = scoreTopicBanditSignal(banditPolicy, topic.category || topic.headline);
+      const domainSignal = semanticDomain
+        ? scoreTopicBanditSignal(banditPolicy, semanticDomain.replace(/_/g, ' '))
+        : null;
+      const effectiveSignal = categorySignal.outcomePulls >= (domainSignal?.outcomePulls || 0)
+        ? categorySignal
+        : (domainSignal || categorySignal);
+      outcomeFit = Number(clamp(0.5 + (effectiveSignal.prior * 0.5)).toFixed(3));
+      explorationBonus = hasAdjacentIdentityBridge && !incompleteNetworkEvidence
+        ? Number(clamp(effectiveSignal.explorationBonus, 0, 0.24).toFixed(3))
+        : 0;
+      total = clamp(baseTotal + ((outcomeFit - 0.5) * 0.18) + (explorationBonus * 0.35));
+    }
 
     let sourceLane: ContentSourceLane | 'reject' = 'reject';
     let plannerReason = 'Trend is too stale or too far from the account voice.';
@@ -679,6 +714,8 @@ export function enrichTrendingTopics(
         driftRisk: Number(driftRisk.toFixed(3)),
         networkMomentum: Number(networkMomentum.toFixed(3)),
         operatorEngagement: Number(operatorEngagement.toFixed(3)),
+        ...(outcomeFit !== undefined ? { outcomeFit } : {}),
+        ...(explorationBonus !== undefined ? { explorationBonus } : {}),
         sourceQuality: Number(sourceQuality.toFixed(3)),
         total: Number(total.toFixed(3)),
       },
@@ -889,23 +926,26 @@ export function selectOperatorTopicSignals(
   tolerance: TrendTolerance = 'moderate',
   limit = 4,
   nowMs = Date.now(),
+  banditPolicy?: BanditPolicy | null,
 ): OperatorTopicSignal[] {
   const boundedLimit = Math.max(0, Math.min(12, Math.floor(limit)));
   if (boundedLimit === 0) return [];
   let explorationSelected = false;
-  return enrichTrendingTopics(trending, voiceProfile, learnings, tolerance)
+  return enrichTrendingTopics(trending, voiceProfile, learnings, tolerance, banditPolicy)
     .filter(topic => isSpecificOperatorSubjectSignal(topic, nowMs))
     .filter((topic) => !isVoiceProfileTopicBlocked(
       voiceProfile,
       `${topic.category} ${topic.headline} ${topic.topTweet?.text || ''}`,
       topic.semanticDomain,
     ))
-    .sort((left, right) => (
-      Number(right.operatorEngagementScore || 0) - Number(left.operatorEngagementScore || 0)
-      || right.fitScores.identityFit - left.fitScores.identityFit
-      || Number(right.networkMomentumScore || 0) - Number(left.networkMomentumScore || 0)
-      || right.fitScores.total - left.fitScores.total
-    ))
+    .sort((left, right) => {
+      const leftBlend = (Number(left.operatorEngagementScore || 0) * 0.45) + (left.fitScores.total * 0.55);
+      const rightBlend = (Number(right.operatorEngagementScore || 0) * 0.45) + (right.fitScores.total * 0.55);
+      return rightBlend - leftBlend
+        || right.fitScores.total - left.fitScores.total
+        || right.fitScores.identityFit - left.fitScores.identityFit
+        || Number(right.networkMomentumScore || 0) - Number(left.networkMomentumScore || 0);
+    })
     .filter((topic) => {
       if (topic.fitScores.identityFit >= 0.45) return true;
       if (explorationSelected) return false;
@@ -966,6 +1006,7 @@ export function buildSourcePlannerPlan({
   trending,
   fallbackTopics = [],
   excludedTrendTopicIds = [],
+  banditPolicy,
 }: {
   count: number;
   autonomyMode: 'safe' | 'balanced' | 'explore';
@@ -976,10 +1017,11 @@ export function buildSourcePlannerPlan({
   trending: TrendingTopic[] | null;
   fallbackTopics?: string[];
   excludedTrendTopicIds?: string[];
+  banditPolicy?: BanditPolicy | null;
 }): SourcePlannerPlan {
   const geoffreyStrict = isGeoffreyVoiceProfile(voiceProfile);
   const excludedTrendIds = new Set(excludedTrendTopicIds.map((id) => String(id).trim()).filter(Boolean));
-  const classified = enrichTrendingTopics(trending || [], voiceProfile, learnings, trendTolerance)
+  const classified = enrichTrendingTopics(trending || [], voiceProfile, learnings, trendTolerance, banditPolicy)
     .sort((a, b) => b.fitScores.total - a.fitScores.total || b.relevanceScore - a.relevanceScore);
   const accountTopicAllowed = (topic: EnrichedTrendingTopic) => !isVoiceProfileTopicBlocked(
     voiceProfile,

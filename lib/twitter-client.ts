@@ -10,7 +10,6 @@ import { normalizeTwitterError, type TwitterErrorContext } from './twitter-debug
 import { getInternalPromptLeakIssue } from './survivability';
 import { normalizeGeneratedTweetContent } from './tweet-text';
 import { isLeadingXMention } from './entity-mentions';
-import { hasOperatorXBudget, operatorXBudgetPlugin } from './antihunter-x-budget';
 
 export interface TwitterKeys {
   appKey: string;
@@ -33,21 +32,16 @@ function normalizeUsername(value: string | null | undefined): string | null {
   return clean || null;
 }
 
-function stripHallucinatedStatusUrls(text: string): string {
-  return text.replace(/\s*https?:\/\/(x|twitter)\.com\/\w+\/status\/\d+\S*/gi, '').trim();
-}
-
 /**
  * Create a TwitterApi client from raw key strings.
  */
 export function createClient(keys: TwitterKeys): TwitterApi {
-  const budgetPlugin = operatorXBudgetPlugin(keys);
   return new TwitterApi({
     appKey: normalizeKeyPart(keys.appKey),
     appSecret: normalizeKeyPart(keys.appSecret),
     accessToken: normalizeKeyPart(keys.accessToken),
     accessSecret: normalizeKeyPart(keys.accessSecret),
-  }, budgetPlugin ? { plugins: [budgetPlugin] } : undefined);
+  });
 }
 
 function handleApiError(error: unknown, context: TwitterErrorContext): never {
@@ -77,26 +71,6 @@ export function getSanitizedTweetTextIssue(
   const label = surface === 'reply' ? 'Reply' : 'Tweet';
   return `${label} text is empty after removing hallucinated X/Twitter status links.`;
 }
-
-export function getLatestTwitterTweetIdCursor(
-  items: Array<{ tweetId?: string | number | null }>,
-): string | undefined {
-  let latest: { raw: string; value: bigint } | null = null;
-
-  for (const item of items) {
-    const raw = String(item.tweetId ?? '').trim();
-    if (!/^\d+$/.test(raw)) continue;
-
-    const value = BigInt(raw);
-    if (!latest || value > latest.value) {
-      latest = { raw, value };
-    }
-  }
-
-  return latest?.raw;
-}
-
-export const MAX_MENTIONS_PER_FETCH = 300;
 
 function requireSanitizedTweetText(text: string, surface: 'post' | 'reply'): string {
   const issue = getSanitizedTweetTextIssue(text, surface);
@@ -132,14 +106,6 @@ export async function postTweet(
     });
   }
 }
-
-async function createAppReadClient(): Promise<TwitterApi> {
-  if (hasOperatorXBudget()) throw new Error('Operator reads require the verified account client and its budget interceptor');
-  const { appKey, appSecret } = getConsumerKeys();
-  const client = new TwitterApi({ appKey, appSecret });
-  return client.appLogin();
-}
-
 
 export async function replyToTweet(
   keys: TwitterKeys,
@@ -226,163 +192,6 @@ export async function lookupTweetAvailability(keys: TwitterKeys, tweetId: string
     return { status: isExplicitTweetNotFound(result, tweetId) ? 'not_found' : 'unavailable', tweetId };
   } catch (error) {
     return { status: isExplicitTweetNotFound(error, tweetId) ? 'not_found' : 'unavailable', tweetId };
-  }
-}
-
-export async function fetchTweetByIdApp(
-  tweetId: string
-): Promise<{ id: string; text: string; authorId: string; authorUsername: string; likes: number; createdAt: string; inReplyToId: string | null } | null> {
-  try {
-    const client = await createAppReadClient();
-    const result = await client.v2.singleTweet(tweetId, {
-      'tweet.fields': ['created_at', 'author_id', 'public_metrics', 'referenced_tweets', 'conversation_id'],
-      expansions: ['author_id'],
-      'user.fields': ['username'],
-    });
-    const tweet = result.data;
-    if (!tweet) return null;
-    const includes = (result as any).includes;
-    const author = includes?.users?.[0];
-    const refs = (tweet as any).referenced_tweets as Array<{ type: string; id: string }> | undefined;
-    const repliedTo = refs?.find((r) => r.type === 'replied_to');
-    return {
-      id: tweet.id,
-      text: tweet.text,
-      authorId: tweet.author_id || '',
-      authorUsername: author?.username || '',
-      likes: tweet.public_metrics?.like_count ?? 0,
-      createdAt: tweet.created_at || new Date().toISOString(),
-      inReplyToId: repliedTo?.id || null,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export async function searchRecentTweets(
-  keys: TwitterKeys,
-  query: string,
-  maxResults = 20
-): Promise<Array<{ id: string; text: string; authorId: string; createdAt: string }>> {
-  const client = createClient(keys);
-  try {
-    const result = await client.v2.search(query, {
-      max_results: Math.min(maxResults, 100),
-      'tweet.fields': ['created_at', 'author_id', 'public_metrics'],
-    });
-    return (result.data.data || []).map((tweet) => ({
-      id: tweet.id,
-      text: tweet.text,
-      authorId: tweet.author_id || '',
-      createdAt: tweet.created_at || new Date().toISOString(),
-    }));
-  } catch (error) {
-    return handleApiError(error, {
-      action: 'search_recent_tweets',
-      preview: query,
-    });
-  }
-}
-
-export async function getMentionsFromTwitter(
-  keys: TwitterKeys,
-  userId: string,
-  sinceId?: string,
-  maxTotal = MAX_MENTIONS_PER_FETCH,
-): Promise<Array<{ id: string; text: string; authorId: string; authorName: string; authorUsername: string; authorFollowers: number | null; createdAt: string; conversationId: string | null; inReplyToTweetId: string | null }>> {
-  const client = createClient(keys);
-  try {
-    const fetchLimit = Math.max(1, Math.min(MAX_MENTIONS_PER_FETCH, Math.floor(maxTotal)));
-    const params: Record<string, unknown> = {
-      max_results: Math.min(100, fetchLimit),
-      'tweet.fields': ['created_at', 'author_id', 'public_metrics', 'conversation_id', 'in_reply_to_user_id', 'referenced_tweets'],
-      expansions: ['author_id'],
-      'user.fields': ['name', 'username', 'public_metrics'],
-    };
-    if (sinceId) params.since_id = sinceId;
-    const timeline = await client.v2.userMentionTimeline(
-      userId,
-      params as Parameters<typeof client.v2.userMentionTimeline>[1]
-    );
-    const initialCount = timeline.data.data?.length || 0;
-    if (initialCount < fetchLimit && !timeline.done) {
-      await timeline.fetchLast(fetchLimit - initialCount);
-    }
-    const result = timeline.data;
-
-    // Build a map of author IDs to user info from expansions
-    const userMap = new Map<string, { name: string; username: string; followers: number | null }>();
-    const includes = (result as any).includes;
-    if (includes?.users) {
-      for (const u of includes.users) {
-        userMap.set(u.id, {
-          name: u.name || u.id,
-          username: u.username || u.id,
-          followers: typeof u.public_metrics?.followers_count === 'number' ? u.public_metrics.followers_count : null,
-        });
-      }
-    }
-
-    return (result.data || []).slice(0, fetchLimit).map((tweet) => {
-      const authorId = tweet.author_id || '';
-      const user = userMap.get(authorId);
-      // Extract in_reply_to from referenced_tweets
-      const refs = (tweet as any).referenced_tweets as Array<{ type: string; id: string }> | undefined;
-      const repliedTo = refs?.find((r) => r.type === 'replied_to');
-      return {
-        id: tweet.id,
-        text: tweet.text,
-        authorId,
-        authorName: user?.name || authorId,
-        authorUsername: user?.username || authorId,
-        authorFollowers: user?.followers ?? null,
-        createdAt: tweet.created_at || new Date().toISOString(),
-        conversationId: (tweet as any).conversation_id || null,
-        inReplyToTweetId: repliedTo?.id || null,
-      };
-    });
-  } catch (error) {
-    return handleApiError(error, {
-      action: 'fetch_mentions',
-      targetUserId: userId,
-    });
-  }
-}
-
-export async function followUser(
-  keys: TwitterKeys,
-  sourceUserId: string,
-  targetUserId: string
-): Promise<{ following: boolean }> {
-  const client = createClient(keys);
-  try {
-    const rwClient = client.readWrite;
-    const result = await rwClient.v2.follow(sourceUserId, targetUserId);
-    return { following: result.data.following };
-  } catch (error) {
-    return handleApiError(error, {
-      action: 'follow_user',
-      targetUserId,
-    });
-  }
-}
-
-export async function likeTweet(
-  keys: TwitterKeys,
-  userId: string,
-  tweetId: string
-): Promise<{ liked: boolean }> {
-  const client = createClient(keys);
-  try {
-    const rwClient = client.readWrite;
-    const result = await rwClient.v2.like(userId, tweetId);
-    return { liked: result.data.liked };
-  } catch (error) {
-    return handleApiError(error, {
-      action: 'like_tweet',
-      targetTweetId: tweetId,
-      targetUserId: userId,
-    });
   }
 }
 

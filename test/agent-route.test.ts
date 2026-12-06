@@ -110,56 +110,25 @@ describe('agent PATCH route', () => {
     expect(await getFeedback(other.id)).toEqual([]);
   });
 
-  it('maps a handle collision to 409 with the duplicate agent id', async () => {
-    const taken = await makeAgent('taken-handle');
-    const agent = await makeAgent('renaming-agent');
-
-    const response = await PATCH(
-      patchRequest(JSON.stringify({ handle: '@Taken-Handle' })) as any,
-      { params: Promise.resolve({ id: agent.id }) },
-    );
-    const data = await response.json();
-
-    expect(response.status).toBe(409);
-    expect(data).toMatchObject({ code: 'agent_handle_conflict', duplicateAgentId: taken.id });
-    expect((await getAgent(agent.id))?.handle).toBe('renaming-agent');
-  });
-
-  it('refuses to rename a connected agent away from its verified X handle', async () => {
+  it('updates name and soulMd while ignoring handle mutations', async () => {
     const agent = await makeAgent('verifiedhandle', {
       isConnected: 1,
       xIdentityVerifiedHandle: 'verifiedhandle',
     });
 
     const response = await PATCH(
-      patchRequest(JSON.stringify({ handle: 'somebodyelse', soulMd: '# updated soul' })) as any,
-      { params: Promise.resolve({ id: agent.id }) },
-    );
-    const data = await response.json();
-
-    expect(response.status).toBe(400);
-    expect(data).toMatchObject({ code: 'handle_locked_to_x_identity', verifiedHandle: 'verifiedhandle' });
-    const stored = await getAgent(agent.id);
-    expect(stored?.handle).toBe('verifiedhandle');
-    expect(stored?.soulMd).toBe('# soul');
-  });
-
-  it('still accepts the verified handle itself on a connected agent', async () => {
-    const agent = await makeAgent('keptverified', {
-      isConnected: 1,
-      xIdentityVerifiedHandle: 'keptverified',
-    });
-
-    const response = await PATCH(
-      patchRequest(JSON.stringify({ handle: '@KeptVerified', name: 'Renamed display' })) as any,
+      patchRequest(JSON.stringify({ handle: 'somebodyelse', name: 'Renamed display', soulMd: '# updated soul' })) as any,
       { params: Promise.resolve({ id: agent.id }) },
     );
 
     expect(response.status).toBe(200);
-    expect((await getAgent(agent.id))?.name).toBe('Renamed display');
+    const stored = await getAgent(agent.id);
+    expect(stored?.handle).toBe('verifiedhandle');
+    expect(stored?.name).toBe('Renamed display');
+    expect(stored?.soulMd).toBe('# updated soul');
   });
 
-  it('answers 400 for malformed JSON and non-string fields', async () => {
+  it('answers 400 for malformed JSON and non-string name/soulMd fields', async () => {
     const agent = await makeAgent('malformed-json-agent');
 
     const malformed = await PATCH(
@@ -169,10 +138,10 @@ describe('agent PATCH route', () => {
     expect(malformed.status).toBe(400);
     expect((await malformed.json()).error).toBe('Invalid JSON body');
 
-    const badHandle = await PATCH(
-      patchRequest(JSON.stringify({ handle: 42 })) as any,
+    const badName = await PATCH(
+      patchRequest(JSON.stringify({ name: 42 })) as any,
       { params: Promise.resolve({ id: agent.id }) },
     );
-    expect(badHandle.status).toBe(400);
+    expect(badName.status).toBe(400);
   });
 });

@@ -380,7 +380,7 @@ Evolve this SOUL.md to incorporate what actually works. Respect operator directi
       await pushSoulVersion(agent.id, currentSoul, 'Pre-evolution backup');
 
       // Apply the new soul
-      const voiceProfile = parseSoulMd(agent.name, newSoul);
+      const voiceProfile = parseSoulMd(agent.name, newSoul, agent.handle);
       await updateAgent(agent.id, {
         soulMd: newSoul,
         soulSummary: voiceProfile.summary,
@@ -505,7 +505,7 @@ export async function resolvePendingSoulProposal(
     }
     await pushSoulVersion(agent.id, pending.soulMd, `Approved by operator: ${changeSummary}`);
 
-    const voiceProfile = parseSoulMd(agent.name, pending.soulMd);
+    const voiceProfile = parseSoulMd(agent.name, pending.soulMd, agent.handle);
     await updateAgent(agent.id, {
       soulMd: pending.soulMd,
       soulSummary: voiceProfile.summary,

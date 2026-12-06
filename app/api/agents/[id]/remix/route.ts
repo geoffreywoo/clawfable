@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { addRemixEntry, checkRateLimit, getAnalysis, getTweet, updateTweet } from '@/lib/kv-storage';
+import { addRemixEntry, getAnalysis, getTweet, updateTweet } from '@/lib/kv-storage';
 import { requireAgentAccess, handleAuthError } from '@/lib/auth';
 import { resolvePublishingV2ModelStacks } from '@/lib/ai';
 import { buildGenerationContext } from '@/lib/generation-context';
 import { generatePublishingBatchV2 } from '@/lib/publishing-v2';
 import { createTweetFromGeneratedCandidate } from '@/lib/tweet-persistence';
-import { getAgentAutomationEntitlement } from '@/lib/automation-entitlement';
+import { AutomationEntitlementError, assertAgentAutomationEntitlement, entitlementErrorResponse } from '@/lib/automation-entitlement';
 import { getGeneratedPublishIssue } from '@/lib/generation-origin';
 import { getAccountPublishingPolicyIssue } from '@/lib/account-publish-policy';
 import { getTweetCompletenessIssue } from '@/lib/survivability';
@@ -100,10 +100,7 @@ export async function POST(
       negativeLimit: 6,
       directiveLimit: 10,
     });
-    const entitlement = await getAgentAutomationEntitlement(id, { agent });
-    if (!entitlement.eligible && !(await checkRateLimit(id, 'unpaid_preview_generation', 5))) {
-      return NextResponse.json({ error: 'Free preview limit reached. Try again later.' }, { status: 429 });
-    }
+    const entitlement = await assertAgentAutomationEntitlement(id, { agent });
     const changesClaim = Boolean(customPrompt) || !COPY_ONLY_DIRECTIONS.has(direction);
     const [candidate] = await generatePublishingBatchV2({
       agentId: id,
@@ -128,7 +125,7 @@ export async function POST(
       signals: context.signals,
       trending: null,
       modelStack: resolvePublishingV2ModelStacks(agent.handle).activeStack,
-      mode: entitlement.eligible ? 'manual' : 'preview',
+      mode: 'manual',
       entitlement,
     });
     if (!candidate) {
@@ -142,7 +139,7 @@ export async function POST(
     // becomes the queued item and the parent is quarantined, mirroring the
     // immutable-child rule for operator edits. Queue gates run first so a
     // remix can never bypass them.
-    const supersedeQueuedParent = existingTweet.status === 'queued' && entitlement.eligible;
+    const supersedeQueuedParent = existingTweet.status === 'queued';
     if (supersedeQueuedParent) {
       const completenessIssue = getTweetCompletenessIssue(candidate.content);
       if (completenessIssue) {
@@ -161,7 +158,7 @@ export async function POST(
       }
     }
     const child = await createTweetFromGeneratedCandidate(id, candidate, {
-      status: supersedeQueuedParent ? 'queued' : entitlement.eligible ? 'draft' : 'preview',
+      status: supersedeQueuedParent ? 'queued' : 'draft',
       type: existingTweet.type === 'reply' || existingTweet.type === 'quote' ? existingTweet.type : 'original',
       topic: existingTweet.topic || 'remix',
       followupForTweetId: existingTweet.followupForTweetId || null,
@@ -190,9 +187,11 @@ export async function POST(
       parentTweetId: tweetId,
       supersededParent: supersedeQueuedParent,
       changesClaim,
-      previewLimited: !entitlement.eligible,
     });
   } catch (err) {
+    if (err instanceof AutomationEntitlementError) {
+      return NextResponse.json(entitlementErrorResponse(err), { status: err.status });
+    }
     try { return handleAuthError(err); } catch {}
     const message = err instanceof Error ? err.message : 'Remix failed';
     return NextResponse.json({ error: message }, { status: 500 });

@@ -13,6 +13,7 @@ import type {
 import { extractCandidateFeatureTags } from './tweet-features';
 import { canonicalizeLearningTopic } from './learning-topic';
 import { scoreSlopRisk } from './virality-signals';
+import { endorsementGatedSpreadEngagement } from './performance-signals';
 import { assessGeneratedWritingPatterns } from './writing-patterns';
 import { getAccountTopicPolicyIssue } from './account-topic-policy';
 import { buildAntiFundPortfolioContext, findSingleAntiFundPortfolioCompany } from './antifund-portfolio';
@@ -68,7 +69,7 @@ export function getVoiceCorpusTextSurfaceExclusions(content: string): string[] {
   if (hasLink && wordCount < 16) reasons.push('media or link dependent caption');
   if (
     (strippedEnding.length >= 120 && TRAILING_FRAGMENT_PATTERN.test(strippedEnding))
-    || /(?:\.\.\.|\u2026)$/.test(strippedEnding)
+    || (strippedEnding.length >= 240 && /(?:\.\.\.|\u2026)$/.test(strippedEnding))
   ) {
     reasons.push('possibly truncated or incomplete text');
   }
@@ -133,6 +134,9 @@ function classifyProvenance(
   ) {
     return { provenance: 'known_clawfable_generated', confidence: 1 };
   }
+  if (internalTweet?.authorshipOrigin === 'codex_assisted') {
+    return { provenance: 'codex_assisted', confidence: 0.95 };
+  }
   if (internalTweet && internalTweet.type === 'original') {
     return { provenance: 'operator_composed', confidence: 0.98 };
   }
@@ -153,24 +157,26 @@ function exclusionReasons(
 ): string[] {
   const content = performance.content.trim();
   const prose = content.replace(/https?:\/\/\S+/gi, ' ').replace(/@\w+/g, ' ').replace(/\s+/g, ' ').trim();
-  const wordCount = normalizeWords(prose).length;
+  const totalWordCount = prose.split(/\s+/).filter(Boolean).length;
   const reasons: string[] = getVoiceCorpusTextSurfaceExclusions(content);
 
   if (provenance === 'known_clawfable_generated') reasons.push('known Clawfable-generated post');
+  if (provenance === 'codex_assisted') reasons.push('Codex-assisted post (topic/spread only, not owner diction)');
   if (provenance === 'unknown') reasons.push('authorship provenance is uncertain');
   if (negative) reasons.push('explicit negative operator signal');
   if (blocked) reasons.push('explicitly blocked example');
-  if (!content || content.length < 25 || wordCount < 6) reasons.push('insufficient standalone prose');
+  if (!content || content.length < 25 || totalWordCount < 4) reasons.push('insufficient standalone prose');
   if (/^@\w+/.test(content)) reasons.push('reply-shaped post');
   if (performance.referenceType) reasons.push(`${performance.referenceType} post`);
-  if (performance.hasMedia) reasons.push('media-dependent caption');
-  if (performance.hasMedia && wordCount < 18) reasons.push('media-dependent caption');
+  if (performance.hasMedia && totalWordCount < 18) reasons.push('media-dependent caption');
   if (performance.isTextComplete === false) reasons.push('incomplete X text payload');
   if (performance.format === 'unknown' || ['general', 'unknown'].includes((performance.topic || '').toLowerCase())) {
     reasons.push(CLASSIFICATION_PENDING);
   }
-  if (slopScore >= 0.32) reasons.push(`slop risk ${slopScore.toFixed(2)}`);
-  if (patternRisk >= 0.28) reasons.push(`generated-pattern risk ${patternRisk.toFixed(2)}`);
+  if (provenance !== 'operator_composed') {
+    if (slopScore >= 0.32) reasons.push(`slop risk ${slopScore.toFixed(2)}`);
+    if (patternRisk >= 0.28) reasons.push(`generated-pattern risk ${patternRisk.toFixed(2)}`);
+  }
   if (accountTopicIssue) reasons.push(accountTopicIssue);
   return [...new Set(reasons)];
 }
@@ -193,7 +199,9 @@ function hasPinnedHeuristicOverride(entry: VoiceCorpusEntry, pinnedIds: Set<stri
 function selectDictionAnchors(entries: VoiceCorpusEntry[], pinnedIds: Set<string>): VoiceCorpusEntry[] {
   const eligible = entries
     .filter((entry) => (
-      (entry.dispositions.includes('topic_signal') || entry.dictionAuthorshipAttestationId)
+      entry.provenance !== 'codex_assisted'
+      && !entry.dispositions.includes('mechanics_only')
+      && (entry.dispositions.includes('topic_signal') || entry.dictionAuthorshipAttestationId)
       && (entry.exclusionReasons.length === 0 || hasPinnedHeuristicOverride(entry, pinnedIds))
     ))
     .sort((left, right) => (
@@ -325,7 +333,7 @@ export function buildVoiceCorpusSnapshot({
     const attestedDictionOnly = provenance === 'timeline_unmatched' && attestedDiction?.attestationId
       && attestedDiction.ids.has(xTweetId) && exclusions.length === 1 && exclusions[0] === CLASSIFICATION_PENDING;
     if (attestedDictionOnly) exclusions.pop();
-    const engagement = performance.likes + (performance.retweets * 2) + performance.replies;
+    const engagement = endorsementGatedSpreadEngagement(performance);
     const engagementScore = clamp(Math.log1p(engagement) / Math.log(500));
     const nativeScore = clamp(
       confidence * 0.42
@@ -333,8 +341,8 @@ export function buildVoiceCorpusSnapshot({
       + (1 - generatedPatternRisk) * 0.3,
     );
     const selectionScore = clamp(
-      nativeScore * 0.72
-      + engagementScore * 0.18
+      nativeScore * 0.56
+      + engagementScore * 0.34
       + (pinnedIds.has(xTweetId) ? 0.1 : 0),
     );
     const dispositions: VoiceCorpusDisposition[] = [];
@@ -342,7 +350,12 @@ export function buildVoiceCorpusSnapshot({
       && exclusions.length > 0
       && exclusions.every(isPinnableHeuristicExclusion);
     if (provenance === 'known_clawfable_generated') dispositions.push('mechanics_only');
-    else if (!attestedDictionOnly && provenance !== 'unknown' && !negative && !blocked && !accountTopicIssue) dispositions.push('topic_signal');
+    else if (provenance === 'codex_assisted') {
+      dispositions.push('mechanics_only');
+      if (!negative && !blocked && !accountTopicIssue && performance.content.trim().length >= 25) dispositions.push('topic_signal');
+    } else if (!attestedDictionOnly && provenance !== 'unknown' && !negative && !blocked && !accountTopicIssue) {
+      dispositions.push('topic_signal');
+    }
     if (negative || blocked) dispositions.push('negative');
     if (exclusions.length > 0 && !pinnedHeuristicOverride && !dispositions.includes('mechanics_only')) dispositions.push('excluded');
 

@@ -6,7 +6,6 @@ import { recordEmptyQueueRun } from './generation-efficiency';
 import { checkManualOriginalDispatch,dispatchOriginalPost,reconcileOriginalPostDispatch,OriginalDispatchPendingError } from './original-post-dispatch';
 import { originalPostingCadence } from './original-post-cadence';
 import { recordAutopostReadyOutput } from './ai-budget';
-import { isOperatorManagedAgent, OPERATOR_MANAGED_AUTOPILOT_REASON } from './operator-management';
 /**
  * Autopilot engine.
  * Manages automated tweet posting and mention replies for agents.
@@ -16,7 +15,7 @@ import { isOperatorManagedAgent, OPERATOR_MANAGED_AUTOPILOT_REASON } from './ope
  * 2. Auto-reply: fetch new mentions, generate replies, post them
  */
 
-import type { Agent, GenerationEvidenceReference, GenerationRunTrace, Mention, PostLogEntry, ProtocolSettings, RelationshipProfile, Tweet } from './types';
+import type { Agent, GenerationEvidenceReference, GenerationRunTrace, PostLogEntry, ProtocolSettings, Tweet } from './types';
 import {
   addLearningSignal,
   getProtocolSettings,
@@ -32,24 +31,16 @@ import {
   resetReadCache,
   getAnalysis,
   updateTweet,
-  createMention,
-  getRecentMentions,
   addPostLogEntry,
   getPostLog,
-  logFunnelEvent,
   getTrendingCache,
   getTrendingCacheSnapshot,
   getTopicIntelligenceState,
-  getConversationHistory,
   getPerformanceHistory,
-  getRelationshipProfiles,
-  getProductFacts,
   getGenerationRuns,
   getDraftCandidates,
   invalidateAgentConnection,
   saveGenerationRun,
-  upsertRelationshipProfile,
-  type ConversationTurn,
 } from './kv-storage';
 import { generatePublishingBatchV2 } from './publishing-v2';
 import { getCommittedTweetCopyMemoryV2 } from './generation-v2';
@@ -61,7 +52,7 @@ import { editorialHash } from './editorial-contract';
 import { retainQualifiedTopicPackets } from './topic-intelligence-refresh';
 import { buildGenerationContext } from './generation-context';
 import { buildLearnings } from './performance';
-import { postTweet, replyToTweet, decodeKeys, getMe, getMentionsFromTwitter, getLatestTwitterTweetIdCursor, getSanitizedTweetTextIssue, type TwitterKeys } from './twitter-client';
+import { postTweet, decodeKeys, getSanitizedTweetTextIssue, type TwitterKeys } from './twitter-client';
 import {
   formatActionError,
   getActionErrorStatusCode,
@@ -82,7 +73,6 @@ import {
   effectivePostsPerDay,
   MAX_AUTOMATED_ORIGINAL_POSTS_PER_DAY,
   getRecentPostDuplicateIssue,
-  getReplyRepetitionIssue,
   getTweetCompletenessIssue,
   getTweetLengthIssue,
   getAutopostPolicyIssue,
@@ -93,14 +83,13 @@ import type { RankedPublishingCandidate as RankedProtocolTweet } from './publish
 import { resolveQueuedTweetFailure } from './queue-healing';
 import { resolvePublishingV2ModelStacks } from './ai';
 import { getPublishingV2AutopostQualityMargin } from './publishing-quality-policy';
-import { getAuthorityProofIssue, getReplyOptOutReason, scoreHighValueReply } from './virality-signals';
+import { getAuthorityProofIssue } from './virality-signals';
 import { assessClaimEvidence } from './claim-evidence';
 import { semanticIdeaSimilarity } from './tweet-features';
 import {
   getTrustedClaimSourceTexts,
   isFollowedNetworkSource,
 } from './source-trust';
-import { areRepliesDisabled, REPLY_AUTOMATION_DISABLED_REASON } from './reply-safety';
 import { buildGenerationLearningMetadata } from './learning-loop';
 import { isGeoffreyAccount } from './account-taste';
 import { assertAgentAutomationEntitlement } from './automation-entitlement';
@@ -130,14 +119,13 @@ import {
 
 export interface AutopilotResult {
   agentId: string;
-  action: 'posted' | 'replied' | 'skipped' | 'error';
+  action: 'posted' | 'skipped' | 'error';
   reason: string;
   tweetId?: string;
   xTweetId?: string;
   content?: string;
   format?: string;
   topic?: string;
-  repliesSent?: number;
 }
 
 export interface AutopilotQueueHealth {
@@ -168,30 +156,6 @@ export interface QueuePolicyRefreshResult {
   deferred: number;
 }
 
-interface AutoReplyRunOutcome {
-  repliesSent: number;
-  lastReplyCheckedAt?: string | null;
-}
-
-const HANDLED_AUTO_REPLY_FORMATS = new Set([
-  'auto_reply',
-  'auto_reply_high_value',
-  'auto_reply_opt_out',
-  'auto_reply_do_not_reply',
-  'auto_reply_relationship_cooldown',
-  'auto_reply_length_gate',
-  'auto_reply_text_gate',
-  'auto_reply_repetition_gate',
-  'auto_reply_blocked',
-  'auto_reply_taste_gate',
-  'auto_reply_thread_depth_gate',
-  'auto_reply_low_value_gate',
-  'auto_reply_self_mention',
-  'auto_reply_terminal_error',
-  'auto_reply_empty_generation',
-]);
-const AUTO_REPLY_HANDLED_LOG_LIMIT = 1000;
-const MAX_AUTO_REPLIES_PER_CONVERSATION = 1;
 /**
  * Post-log entries the posting tick reads. The cron writes at least one entry
  * per 10-minute tick, so a 50-entry window covered under 8 hours and the 24h
@@ -353,64 +317,6 @@ function extractMentionSummary(content: string): string {
   return extractMentionHandles(content).map((handle) => `@${handle}`).join(', ').slice(0, 160);
 }
 
-function normalizeReplyHandle(value: string | null | undefined): string {
-  return String(value || '').replace(/^@/, '').trim().toLowerCase();
-}
-
-type TwitterMention = Awaited<ReturnType<typeof getMentionsFromTwitter>>[number];
-
-async function storeMentionIfNeeded(
-  agent: Agent,
-  mention: TwitterMention,
-  storedTweetIds: Set<string>,
-): Promise<void> {
-  if (storedTweetIds.has(String(mention.id))) return;
-
-  await createMention({
-    agentId: agent.id,
-    author: String(mention.authorName || mention.authorId),
-    authorHandle: `@${String(mention.authorUsername || mention.authorId)}`,
-    content: mention.text,
-    tweetId: mention.id,
-    conversationId: mention.conversationId || null,
-    inReplyToTweetId: mention.inReplyToTweetId || null,
-    engagementLikes: 0,
-    engagementRetweets: 0,
-    authorFollowers: mention.authorFollowers ?? null,
-    createdAt: mention.createdAt,
-  });
-  storedTweetIds.add(String(mention.id));
-}
-
-function storedMentionToTwitterMention(mention: Mention): TwitterMention | null {
-  if (!mention.tweetId) return null;
-
-  const handle = normalizeReplyHandle(mention.authorHandle || mention.author);
-  const fallbackAuthor = String(mention.author || handle || mention.tweetId);
-
-  return {
-    id: String(mention.tweetId),
-    text: mention.content,
-    authorId: handle || fallbackAuthor,
-    authorName: fallbackAuthor,
-    authorUsername: handle || fallbackAuthor,
-    authorFollowers: mention.authorFollowers ?? null,
-    createdAt: mention.createdAt,
-    conversationId: mention.conversationId || null,
-    inReplyToTweetId: mention.inReplyToTweetId || null,
-  };
-}
-
-function isSelfAuthoredMention(agent: Agent, mention: TwitterMention): boolean {
-  const authorId = String(mention.authorId || '').trim();
-  const authorHandle = normalizeReplyHandle(mention.authorUsername || mention.authorName || mention.authorId);
-  const agentHandle = normalizeReplyHandle(agent.handle);
-  return (
-    (Boolean(agent.xUserId) && authorId === String(agent.xUserId))
-    || (Boolean(agentHandle) && authorHandle === agentHandle)
-  );
-}
-
 function getTwitterBackoff(error: unknown): { kind: 'Rate limited' | 'API error'; pauseUntil: string; description: string } | null {
   const statusCode = getActionErrorStatusCode(error);
   const isRateLimit = isRateLimitTwitterError(error);
@@ -432,18 +338,6 @@ function getTwitterBackoff(error: unknown): { kind: 'Rate limited' | 'API error'
       ? `until X resets the quota at ${pauseUntil}`
       : `${fallbackBackoffMins}m`,
   };
-}
-
-function isTerminalAutoReplyPostError(error: unknown): boolean {
-  if (!isTwitterActionError(error) || error.action !== 'reply_to_tweet') return false;
-  if (isInvalidTwitterCredentialError(error) || isRateLimitTwitterError(error) || isTransientTwitterError(error)) return false;
-
-  const statusCode = getActionErrorStatusCode(error);
-  if (statusCode !== undefined) {
-    return statusCode >= 400 && statusCode < 500;
-  }
-
-  return true;
 }
 
 type QueuedNativeVoiceContext = Pick<
@@ -954,8 +848,10 @@ async function validateQueuedTweetsForPosting(
   queuedTweets: Tweet[],
   recentPostedContent: string[] = [],
   recentLog: PostLogEntry[] = [],
+  prebuiltContext?: Awaited<ReturnType<typeof buildGenerationContext>>,
 ): Promise<Tweet[]> {
-  const nativeContext = { ...await buildGenerationContext(agent, { negativeLimit: 10, directiveLimit: 10 }),
+  const baseContext = prebuiltContext ?? await buildGenerationContext(agent, { negativeLimit: 10, directiveLimit: 10 });
+  const nativeContext = { ...baseContext,
     recentOriginalLog: recentLog.filter(isSuccessfulOriginalPostLogEntry) };
   const semanticHistoryContent = [...new Set([
     ...recentPostedContent,
@@ -1400,9 +1296,6 @@ export async function selfHealAutopilotQueue(
  */
 export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
   const agentId = agent.id;
-  if (isOperatorManagedAgent(agentId)) {
-    return { agentId, action: 'skipped', reason: OPERATOR_MANAGED_AUTOPILOT_REASON };
-  }
 
   const { getAgentAutomationEntitlement } = await import('./automation-entitlement');
   const entitlement = await getAgentAutomationEntitlement(agentId, { agent });
@@ -1415,9 +1308,6 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
   }
 
   const settings = await getProtocolSettings(agentId);
-  if (!settings.enabled && !settings.autoReply) {
-    return { agentId, action: 'skipped', reason: 'Auto-post and auto-reply both disabled' };
-  }
 
   const keys = decodeKeys({
     apiKey: agent.apiKey,
@@ -1429,45 +1319,6 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
   if (durableGenerationEnabled(agent.id,settings)) {
     const pending = await reconcileOriginalPostDispatch(agent,keys);
     if (pending) return {agentId,action:'skipped',reason:pending};
-  }
-
-  // --- Auto-reply to mentions (runs regardless of active hours) ---
-  let repliesSent = 0;
-  if (settings.autoReply) {
-    // Check reply cooldown
-    const replyInterval = (settings.replyIntervalMins || 30) * 60 * 1000;
-    const lastReplyAttemptAt = settings.lastReplyCheckedAt || settings.lastRepliedAt;
-    const replyElapsed = lastReplyAttemptAt
-      ? Date.now() - new Date(lastReplyAttemptAt).getTime()
-      : Infinity;
-
-    if (replyElapsed >= replyInterval) {
-      const checkedAt = new Date().toISOString();
-      try {
-        const replyOutcome = await runAutoReply(agent, keys, settings);
-        repliesSent = replyOutcome.repliesSent;
-        await updateProtocolSettings(agent.id, {
-          lastReplyCheckedAt: replyOutcome.lastReplyCheckedAt || checkedAt,
-        });
-      } catch (err) {
-        await addPostLogEntry(agent.id, {
-          agentId: agent.id,
-          tweetId: '',
-          xTweetId: '',
-          content: '',
-          format: 'auto_reply_error',
-          topic: 'mentions',
-          postedAt: new Date().toISOString(),
-          source: 'autopilot',
-          action: 'error',
-          reason: formatActionError(err, 'auto_reply_loop', {
-            handle: `@${agent.handle}`,
-          }),
-        });
-        await updateProtocolSettings(agent.id, { lastReplyCheckedAt: checkedAt });
-        // Don't fail the whole run if replies fail
-      }
-    }
   }
 
   // --- Auto-post from queue ---
@@ -1486,9 +1337,8 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
     const draftedNote = drafted > 0 ? `; drafted ${drafted} for review` : '';
     return {
       agentId,
-      action: repliesSent > 0 ? 'replied' : 'skipped',
-      reason: (repliesSent > 0 ? `Sent ${repliesSent} replies (auto-post disabled)` : 'Auto-post disabled') + draftedNote,
-      repliesSent,
+      action: 'skipped',
+      reason: 'Auto-post disabled' + draftedNote,
     };
   }
 
@@ -1610,11 +1460,8 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
       const minsLeft = Math.max(1, Math.round((cooldownUntilMs - Date.now()) / 60000));
       return {
         agentId,
-        action: repliesSent > 0 ? 'replied' : 'skipped',
-        reason: repliesSent > 0
-          ? `Sent ${repliesSent} replies. X post API backoff: ${minsLeft}m left.`
-          : `X post API backoff: ${minsLeft}m until retry`,
-        repliesSent,
+        action: 'skipped',
+        reason: `X post API backoff: ${minsLeft}m until retry`,
       };
     }
     await updateProtocolSettings(agentId, { postCooldownUntil: null });
@@ -1634,7 +1481,7 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
   );
   if (durableGenerationEnabled(agent.id,settings)) {
     const cadence=originalPostingCadence(agent.id,postLog.filter(isSuccessfulOriginalPostLogEntry),Date.now(),settings.postsPerDay);
-    if(!cadence.due) return {agentId,action:repliesSent?'replied':'skipped',repliesSent,reason:cadence.nextAt
+    if(!cadence.due) return {agentId,action:'skipped',reason:cadence.nextAt
       ? `Next original slot: ${cadence.nextAt}. ${cadence.confirmedOriginals}/${cadence.dailyTarget} confirmed this Pacific day.`
       : `Daily original limit (${cadence.dailyTarget}) reached; next action is tomorrow’s first slot.`};
   } else if (cadenceAnchor) {
@@ -1643,11 +1490,8 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
       const minsLeft = Math.round((minIntervalMs - elapsed) / 60000);
       return {
         agentId,
-        action: repliesSent > 0 ? 'replied' : 'skipped',
-        reason: repliesSent > 0
-          ? `Sent ${repliesSent} replies. Post cooldown: ${minsLeft}m left${isPeakHour ? ' (peak hour)' : ''}`
-          : `Cooldown: ${minsLeft}m until next post${isPeakHour ? ' (peak hour, faster)' : ''}`,
-        repliesSent,
+        action: 'skipped',
+        reason: `Cooldown: ${minsLeft}m until next post${isPeakHour ? ' (peak hour, faster)' : ''}`,
       };
     }
   }
@@ -1659,11 +1503,8 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
   ) {
     return {
       agentId,
-      action: repliesSent > 0 ? 'replied' : 'skipped',
-      reason: repliesSent > 0
-        ? `Sent ${repliesSent} replies. Daily post cap reached.`
-        : 'Daily post cap reached — pausing until tomorrow',
-      repliesSent,
+      action: 'skipped',
+      reason: 'Daily post cap reached — pausing until tomorrow',
     };
   }
 
@@ -1682,11 +1523,8 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
       : 'Queue empty after auto-repair and generation attempts';
     return {
       agentId,
-      action: repliesSent > 0 ? 'replied' : 'skipped',
-      reason: repliesSent > 0
-        ? `Sent ${repliesSent} replies. No active queued tweet cleared posting filters.`
-        : emptyQueueReason,
-      repliesSent,
+      action: 'skipped',
+      reason: emptyQueueReason,
     };
   }
 
@@ -1696,16 +1534,14 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
     .slice(0, 10)
     .map((e) => ({ format: e.format, topic: e.topic, content: e.content }));
   const recentPostedContent = recentPostEntries.map((entry) => entry.content);
-  let validationPassedQueue = await validateQueuedTweetsForPosting(agent, activeQueue, recentPostedContent, postLog);
+  const validationContext = await buildGenerationContext(agent, { negativeLimit: 10, directiveLimit: 10 });
+  let validationPassedQueue = await validateQueuedTweetsForPosting(agent, activeQueue, recentPostedContent, postLog, validationContext);
 
   if (validationPassedQueue.length === 0) {
     return {
       agentId,
-      action: repliesSent > 0 ? 'replied' : 'skipped',
-      reason: repliesSent > 0
-        ? 'Sent replies, but no queued tweets were salvageable after auto-repair.'
-        : 'No queued tweets were salvageable after auto-repair.',
-      repliesSent,
+      action: 'skipped',
+      reason: 'No queued tweets were salvageable after auto-repair.',
     };
   }
 
@@ -1736,11 +1572,8 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
   if (confidenceFiltered.length === 0) {
     return {
       agentId,
-      action: repliesSent > 0 ? 'replied' : 'skipped',
-      reason: repliesSent > 0
-        ? `Sent ${repliesSent} replies. No queued tweet cleared the ${settings.autonomyMode || 'balanced'} confidence threshold (${confidenceThreshold.toFixed(2)}).`
-        : `No queued tweet cleared the ${settings.autonomyMode || 'balanced'} confidence threshold (${confidenceThreshold.toFixed(2)}).`,
-      repliesSent,
+      action: 'skipped',
+      reason: `No queued tweet cleared the ${settings.autonomyMode || 'balanced'} confidence threshold (${confidenceThreshold.toFixed(2)}).`,
     };
   }
 
@@ -1789,11 +1622,8 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
   if (!tweet) {
     return {
       agentId,
-      action: repliesSent > 0 ? 'replied' : 'skipped',
-      reason: repliesSent > 0
-        ? `Sent ${repliesSent} replies. Every ranked draft changed in storage before posting; nothing was posted.`
-        : 'Every ranked draft changed in storage before posting; nothing was posted.',
-      repliesSent,
+      action: 'skipped',
+      reason: 'Every ranked draft changed in storage before posting; nothing was posted.',
     };
   }
 
@@ -1814,13 +1644,12 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
     }).catch(() => null);
     return {
       agentId,
-      action: repliesSent > 0 ? 'replied' : 'skipped',
-      reason: repliesSent > 0 ? `Sent ${repliesSent} replies. ${mutationReason}` : mutationReason,
+      action: 'skipped',
+      reason: mutationReason,
       tweetId: tweet.id,
       content: tweet.content,
       format: tweet.format || 'unknown',
       topic: tweet.topic || 'general',
-      repliesSent,
     };
   }
 
@@ -1828,7 +1657,7 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
   try {
     result = durableGenerationEnabled(agent.id,settings) ? await dispatchOriginalPost(agent,tweet,keys) : await postTweet(keys, tweet.content, { username: agent.handle });
   } catch (err) {
-    if (err instanceof OriginalDispatchPendingError) return {agentId,action:'skipped',reason:err.message,tweetId:tweet.id,repliesSent};
+    if (err instanceof OriginalDispatchPendingError) return {agentId,action:'skipped',reason:err.message,tweetId:tweet.id};
     const message = formatActionError(err, 'post_tweet', {
       draftId: tweet.id,
       format: tweet.format || 'unknown',
@@ -1846,7 +1675,6 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
         content: tweet.content,
         format: tweet.format || 'unknown',
         topic: tweet.topic || 'general',
-        repliesSent,
       };
     }
     const backoff = getTwitterBackoff(err);
@@ -1860,7 +1688,6 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
         content: tweet.content,
         format: tweet.format || 'unknown',
         topic: tweet.topic || 'general',
-        repliesSent,
       };
     }
 
@@ -1890,7 +1717,6 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
       content: resolved.tweet?.content ?? tweet.content,
       format: (resolved.tweet?.format ?? tweet.format) || 'unknown',
       topic: (resolved.tweet?.topic ?? tweet.topic) || 'general',
-      repliesSent,
     };
   }
 
@@ -1955,1023 +1781,15 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
     }),
   );
 
-  const newTotal = settings.totalAutoPosted + 1;
-  if (newTotal === 1) {
-    await capturePersistence('funnel_event', logFunnelEvent(agentId, 'first_post', { xTweetId: result.tweetId }));
-  } else if (newTotal === 10) {
-    await capturePersistence('funnel_event', logFunnelEvent(agentId, 'tenth_post', { xTweetId: result.tweetId }));
-  }
-
   return {
     agentId,
     action: 'posted',
     reason: `Posted to X as @${result.username}`
-      + (repliesSent > 0 ? ` + ${repliesSent} replies` : '')
       + (persistenceWarnings.length ? `; persistence warnings: ${persistenceWarnings.join('; ')}` : ''),
     tweetId: tweet.id,
     xTweetId: result.tweetId,
     content: tweet.content,
-    repliesSent,
   };
-}
-
-// ─── Auto-reply to mentions ──────────────────────────────────────────────────
-
-async function runAutoReply(
-  agent: Agent,
-  keys: TwitterKeys,
-  settings: ProtocolSettings
-): Promise<AutoReplyRunOutcome> {
-  const entitlement = await assertAgentAutomationEntitlement(agent.id, { agent });
-  if (!agent.xUserId) return { repliesSent: 0 };
-  if (areRepliesDisabled()) {
-    await addPostLogEntry(agent.id, {
-      agentId: agent.id,
-      tweetId: '',
-      xTweetId: '',
-      content: '',
-      format: 'auto_reply_emergency_disabled',
-      topic: 'mentions',
-      postedAt: new Date().toISOString(),
-      source: 'autopilot',
-      action: 'skipped',
-      reason: REPLY_AUTOMATION_DISABLED_REASON,
-    }).catch(() => null);
-    return { repliesSent: 0 };
-  }
-
-  const storedMentions = await getRecentMentions(agent.id, 500);
-  const storedTweetIds = new Set(storedMentions.map((m) => String(m.tweetId)).filter(Boolean));
-  const latestStoredTweetId = getLatestTwitterTweetIdCursor(storedMentions);
-
-  // Fetch recent mentions from X
-  let rawMentions;
-  try {
-    rawMentions = await getMentionsFromTwitter(keys, agent.xUserId, latestStoredTweetId);
-  } catch (err) {
-    const invalidCredentials = isInvalidTwitterCredentialError(err);
-    if (invalidCredentials) {
-      await invalidateAgentConnection(agent.id);
-    }
-    const backoff = invalidCredentials ? null : getTwitterBackoff(err);
-    await addPostLogEntry(agent.id, {
-      agentId: agent.id,
-      tweetId: '',
-      xTweetId: '',
-      content: '',
-      format: 'auto_reply_error',
-      topic: 'mentions',
-      postedAt: new Date().toISOString(),
-      source: 'autopilot',
-      action: 'error',
-      reason: `${invalidCredentials ? 'X credentials rejected by X. Agent disconnected, reconnect in Settings. ' : ''}${backoff ? `${backoff.kind} — pausing auto-replies ${backoff.description}. ` : ''}${formatActionError(err, 'fetch_mentions', {
-        handle: `@${agent.handle}`,
-        xUserId: agent.xUserId,
-      })}`,
-    });
-    return { repliesSent: 0, lastReplyCheckedAt: backoff?.pauseUntil }; // API might not be available on free tier
-  }
-
-  // Track which mentions we've already replied to (check post log for reply entries)
-  const postLog = await getPostLog(agent.id, AUTO_REPLY_HANDLED_LOG_LIMIT);
-  const repliedToTweetIds = new Set(
-    postLog
-      .filter((e) => HANDLED_AUTO_REPLY_FORMATS.has(String(e.format || '')) && e.tweetId)
-      .map((e) => String(e.tweetId))
-  );
-  const storedConversationByTweetId = new Map(
-    storedMentions
-      .filter((mention) => mention.tweetId && mention.conversationId)
-      .map((mention) => [String(mention.tweetId), String(mention.conversationId)] as const)
-  );
-  const repliedConversationIds = new Set(
-    postLog
-      .filter((e) => POSTED_AUTO_REPLY_FORMATS.has(String(e.format || '')) && e.tweetId)
-      .map((e) => storedConversationByTweetId.get(String(e.tweetId)))
-      .filter((conversationId): conversationId is string => Boolean(conversationId))
-  );
-
-  // Durable replied markers: the post log is a sliding window (~1-3 weeks of
-  // entries), so an old reply can fall out of it while its mention is still in
-  // the stored-mention window and get re-replied. Persisted reply tweets carry
-  // the mention's X id as generationTriggerId and never expire, so they are
-  // the authoritative record.
-  const persistedTweetsForReplies = await getTweets(agent.id);
-  for (const tweet of persistedTweetsForReplies) {
-    if (
-      tweet.generationSurface === 'reply'
-      && tweet.generationTriggerId
-      && (tweet.status === 'posted' || tweet.status === 'deleted_from_x')
-    ) {
-      const triggerId = String(tweet.generationTriggerId);
-      repliedToTweetIds.add(triggerId);
-      const conversationId = storedConversationByTweetId.get(triggerId);
-      if (conversationId) repliedConversationIds.add(conversationId);
-    }
-  }
-
-  const storedUnrepliedMentions = storedMentions
-    .filter((mention) => mention.tweetId && !repliedToTweetIds.has(String(mention.tweetId)))
-    .map(storedMentionToTwitterMention)
-    .filter((mention): mention is TwitterMention => mention !== null);
-  const mentionById = new Map<string, TwitterMention>();
-  for (const mention of storedUnrepliedMentions) {
-    mentionById.set(String(mention.id), mention);
-  }
-  for (const mention of rawMentions || []) {
-    mentionById.set(String(mention.id), mention);
-  }
-  const mentionCandidates = [...mentionById.values()];
-  if (mentionCandidates.length === 0) return { repliesSent: 0 };
-
-  // Filter to mentions we haven't replied to yet (regardless of whether they're stored)
-  const unrepliedMentions = mentionCandidates.filter((m) => !repliedToTweetIds.has(String(m.id)));
-  if (unrepliedMentions.length === 0) return { repliesSent: 0 };
-
-  const relationshipProfiles: RelationshipProfile[] = await getRelationshipProfiles(agent.id, 250)
-    .catch(() => [] as RelationshipProfile[]);
-  const relationshipByHandle = new Map<string, RelationshipProfile>(
-    relationshipProfiles.map((profile) => [normalizeReplyHandle(profile.handle), profile] as const)
-  );
-  const replyEligibleMentions: typeof unrepliedMentions = [];
-  for (const mention of unrepliedMentions) {
-    const mentionHandle = `@${mention.authorUsername || mention.authorId}`;
-    const normalizedAuthor = normalizeReplyHandle(mention.authorUsername || mention.authorId);
-    if (isSelfAuthoredMention(agent, mention)) {
-      await storeMentionIfNeeded(agent, mention, storedTweetIds);
-      const reason = 'Self-mention suppressed: the mention was authored by this managed X account.';
-      await addPostLogEntry(agent.id, {
-        agentId: agent.id,
-        tweetId: mention.id,
-        xTweetId: '',
-        content: mention.text,
-        format: 'auto_reply_self_mention',
-        topic: `Suppressed self-mention from @${mention.authorUsername || mention.authorId}`,
-        postedAt: new Date().toISOString(),
-        source: 'autopilot',
-        action: 'skipped',
-        reason,
-      });
-      await addLearningSignal(agent.id, {
-        xTweetId: mention.id,
-        signalType: 'reply_rejected',
-        surface: 'autopilot',
-        rewardDelta: -0.08,
-        reason,
-        inferred: true,
-        metadata: {
-          policyGate: 'self_mention',
-          targetMentionId: mention.id,
-          authorHandle: mentionHandle,
-        },
-      });
-      continue;
-    }
-
-    const relationshipProfile = relationshipByHandle.get(normalizedAuthor);
-    const cooldownUntilMs = relationshipProfile?.cooldownUntil ? Date.parse(relationshipProfile.cooldownUntil) : NaN;
-    const isDoNotReply = relationshipProfile?.doNotReply === true;
-    const activeRelationshipCooldown = Number.isFinite(cooldownUntilMs) && cooldownUntilMs > Date.now();
-
-    if (isDoNotReply || activeRelationshipCooldown) {
-      if (!storedTweetIds.has(String(mention.id))) {
-        await createMention({
-          agentId: agent.id,
-          author: String(mention.authorName || mention.authorId),
-          authorHandle: `@${String(mention.authorUsername || mention.authorId)}`,
-          content: mention.text,
-          tweetId: mention.id,
-          conversationId: mention.conversationId || null,
-          inReplyToTweetId: mention.inReplyToTweetId || null,
-          engagementLikes: 0,
-          engagementRetweets: 0,
-          authorFollowers: mention.authorFollowers ?? null,
-          createdAt: mention.createdAt,
-        });
-        storedTweetIds.add(String(mention.id));
-      }
-
-      const reason = isDoNotReply
-        ? 'Relationship is marked do-not-reply from a prior opt-out.'
-        : `Relationship reply cooldown active until ${relationshipProfile?.cooldownUntil}.`;
-      await addPostLogEntry(agent.id, {
-        agentId: agent.id,
-        tweetId: mention.id,
-        xTweetId: '',
-        content: mention.text,
-        format: isDoNotReply ? 'auto_reply_do_not_reply' : 'auto_reply_relationship_cooldown',
-        topic: `Suppressed reply to @${mention.authorUsername || mention.authorId}`,
-        postedAt: new Date().toISOString(),
-        source: 'autopilot',
-        action: 'skipped',
-        reason,
-      });
-      continue;
-    }
-
-    const optOutReason = getReplyOptOutReason(mention.text);
-    if (!optOutReason) {
-      replyEligibleMentions.push(mention);
-      continue;
-    }
-
-    if (!storedTweetIds.has(String(mention.id))) {
-      await createMention({
-        agentId: agent.id,
-        author: String(mention.authorName || mention.authorId),
-        authorHandle: `@${String(mention.authorUsername || mention.authorId)}`,
-        content: mention.text,
-        tweetId: mention.id,
-        conversationId: mention.conversationId || null,
-        inReplyToTweetId: mention.inReplyToTweetId || null,
-        engagementLikes: 0,
-        engagementRetweets: 0,
-        authorFollowers: mention.authorFollowers ?? null,
-        createdAt: mention.createdAt,
-      });
-      storedTweetIds.add(String(mention.id));
-    }
-
-    await upsertRelationshipProfile(agent.id, {
-      handle: mentionHandle,
-      displayName: String(mention.authorName || mention.authorUsername || mention.authorId),
-      mentionId: mention.id,
-      topic: 'reply_opt_out',
-      outcome: 'rejected',
-      rejected: true,
-      doNotReply: true,
-      cooldownMins: 365 * 24 * 60,
-    }).catch(() => null);
-    await addPostLogEntry(agent.id, {
-      agentId: agent.id,
-      tweetId: mention.id,
-      xTweetId: '',
-      content: mention.text,
-      format: 'auto_reply_opt_out',
-      topic: `Opt-out from @${mention.authorUsername || mention.authorId}`,
-      postedAt: new Date().toISOString(),
-      source: 'autopilot',
-      action: 'skipped',
-      reason: `Opt-out honored: ${optOutReason}.`,
-    });
-    await addLearningSignal(agent.id, {
-      xTweetId: mention.id,
-      signalType: 'reply_rejected',
-      surface: 'autopilot',
-      rewardDelta: -0.2,
-      reason: `Auto-reply opt-out honored: ${optOutReason}.`,
-      inferred: true,
-      metadata: {
-        policyGate: 'reply_opt_out',
-        targetMentionId: mention.id,
-        authorHandle: mentionHandle,
-      },
-    });
-  }
-  if (replyEligibleMentions.length === 0) return { repliesSent: 0 };
-
-  // Use the full generation context so replies inherit voice directives, negative
-  // feedback patterns, and remix preferences — same voice as auto-posts.
-  // KV reads are request-cached, so this is effectively free if refillQueue runs later.
-  const generationContext = await buildGenerationContext(agent, {
-    negativeLimit: 5,
-    directiveLimit: 10,
-  });
-  if (generationContext.learnings?.voiceCorpus?.active !== true) {
-    generationContext.learnings = await buildLearnings(agent);
-  }
-  const { voiceProfile, learnings } = generationContext;
-  const analysis = await getAnalysis(agent.id);
-  const minReplyValueScore = Math.max(0, Math.min(1, settings.minReplyValueScore ?? 0.58));
-  const allScoredMentions = replyEligibleMentions.map((mention) => ({
-    mention,
-    value: scoreHighValueReply(mention, {
-      topics: voiceProfile.topics,
-      relationshipHandles: learnings?.topRelationshipHandles || [],
-    }),
-  }));
-
-  if (settings.highValueReplyMode) {
-    const lowValueMentions = allScoredMentions.filter((item) => item.value.score < minReplyValueScore);
-    for (const { mention, value } of lowValueMentions) {
-      const mentionHandle = `@${mention.authorUsername || mention.authorId}`;
-      await storeMentionIfNeeded(agent, mention, storedTweetIds);
-      await upsertRelationshipProfile(agent.id, {
-        handle: mentionHandle,
-        displayName: String(mention.authorName || mention.authorUsername || mention.authorId),
-        mentionId: mention.id,
-        topic: value.responseStrategy,
-        outcome: 'skipped',
-      }).catch(() => null);
-
-      const reason = `High-value reply mode skipped mention below ${minReplyValueScore}: value ${value.score}. ${value.reason}`;
-      await addPostLogEntry(agent.id, {
-        agentId: agent.id,
-        tweetId: mention.id,
-        xTweetId: '',
-        content: mention.text,
-        format: 'auto_reply_low_value_gate',
-        topic: `Low-value reply to @${mention.authorUsername || mention.authorId}`,
-        postedAt: new Date().toISOString(),
-        source: 'autopilot',
-        action: 'skipped',
-        reason,
-      });
-      await addLearningSignal(agent.id, {
-        xTweetId: mention.id,
-        signalType: 'reply_rejected',
-        surface: 'autopilot',
-        rewardDelta: -0.06,
-        reason,
-        inferred: true,
-        metadata: {
-          qualityGate: 'low_value_reply',
-          highValueReplyMode: true,
-          replyValueScore: value.score,
-          minReplyValueScore,
-          replyValueReason: value.reason,
-          responseStrategy: value.responseStrategy,
-          targetMentionId: mention.id,
-          authorHandle: mentionHandle,
-        },
-      });
-    }
-  }
-
-  const scoredMentions = allScoredMentions
-    .filter((item) => !settings.highValueReplyMode || item.value.score >= minReplyValueScore)
-    .sort((a, b) => b.value.score - a.value.score || Date.parse(b.mention.createdAt) - Date.parse(a.mention.createdAt));
-  if (settings.highValueReplyMode && scoredMentions.length === 0) {
-    await addPostLogEntry(agent.id, {
-      agentId: agent.id,
-      tweetId: '',
-      xTweetId: '',
-      content: '',
-      format: 'auto_reply_high_value',
-      topic: 'mentions',
-      postedAt: new Date().toISOString(),
-      source: 'autopilot',
-      action: 'skipped',
-      reason: `High-value reply mode skipped ${replyEligibleMentions.length} mention${replyEligibleMentions.length === 1 ? '' : 's'} below ${minReplyValueScore}.`,
-    });
-    return { repliesSent: 0 };
-  }
-  const maxReplies = Math.min(scoredMentions.length, settings.maxRepliesPerRun || 3);
-  const deferredMentions = scoredMentions.slice(maxReplies);
-  if (deferredMentions.length > 0) {
-    for (const { mention } of deferredMentions) {
-      await storeMentionIfNeeded(agent, mention, storedTweetIds);
-    }
-    await addPostLogEntry(agent.id, {
-      agentId: agent.id,
-      tweetId: '',
-      xTweetId: '',
-      content: '',
-      format: 'auto_reply_backlog',
-      topic: 'mentions',
-      postedAt: new Date().toISOString(),
-      source: 'autopilot',
-      action: 'skipped',
-      reason: `Stored ${deferredMentions.length} fetched mention${deferredMentions.length === 1 ? '' : 's'} beyond maxRepliesPerRun=${maxReplies} so they remain eligible on a later run.`,
-    });
-  }
-
-  let repliesSent = 0;
-  let lastReplyCheckedAt: string | null = null;
-  const contextTweets = Array.isArray(generationContext.allTweets) ? generationContext.allTweets : [];
-
-  // Iterate the full ranked list and count actual replies against the budget:
-  // a mention skipped by a gate must not burn a budget slot, or one hot
-  // conversation in the top slots can waste the whole run.
-  for (const scored of scoredMentions) {
-    if (repliesSent >= maxReplies) break;
-    const { mention } = scored;
-    let replyContent = '';
-    let replyCandidate: RankedProtocolTweet | null = null;
-    let replyArtifact: Tweet | null = contextTweets.find((tweet) => (
-      tweet.pipelineVersion === 'v2'
-      && tweet.generationSurface === 'reply'
-      && tweet.generationTriggerId === String(mention.id)
-      && tweet.status === 'queued'
-    )) || null;
-    const mentionHandle = `@${mention.authorUsername || mention.authorId}`;
-    try {
-      if (mention.conversationId && repliedConversationIds.has(String(mention.conversationId))) {
-        await storeMentionIfNeeded(agent, mention, storedTweetIds);
-        const reason = `Conversation reply gate: already sent ${MAX_AUTO_REPLIES_PER_CONVERSATION} auto-reply in this conversation.`;
-        await addPostLogEntry(agent.id, {
-          agentId: agent.id,
-          tweetId: mention.id,
-          xTweetId: '',
-          content: mention.text,
-          format: 'auto_reply_thread_depth_gate',
-          topic: `Reply to @${mention.authorUsername || mention.authorId}`,
-          postedAt: new Date().toISOString(),
-          source: 'autopilot',
-          action: 'skipped',
-          reason,
-        });
-        // A conversation-level cap is not a judgment about this author: do not
-        // mark their relationship rejected, apply a 24h cooldown, or emit a
-        // negative learning signal for merely replying in an already-answered
-        // thread. The skip is logged above; the mention stays stored.
-        continue;
-      }
-
-      await upsertRelationshipProfile(agent.id, {
-        handle: mentionHandle,
-        displayName: String(mention.authorName || mention.authorUsername || mention.authorId),
-        mentionId: mention.id,
-        topic: scored.value.responseStrategy,
-        outcome: 'skipped',
-      }).catch(() => null);
-
-      // Store the mention if not already stored
-      if (!storedTweetIds.has(String(mention.id))) {
-        await createMention({
-          agentId: agent.id,
-          author: String(mention.authorName || mention.authorId),
-          authorHandle: `@${String(mention.authorUsername || mention.authorId)}`,
-          content: mention.text,
-          tweetId: mention.id,
-          conversationId: mention.conversationId || null,
-          inReplyToTweetId: mention.inReplyToTweetId || null,
-          engagementLikes: 0,
-          engagementRetweets: 0,
-          authorFollowers: mention.authorFollowers ?? null,
-          createdAt: mention.createdAt,
-        });
-      }
-
-      // Check thread depth — skip if we've already gone N rounds
-      const maxDepth = MAX_AUTO_REPLIES_PER_CONVERSATION;
-      if (mention.conversationId) {
-        const convoHistory = await getConversationHistory(agent.id, mention.conversationId, 10);
-        const ourReplies = convoHistory.filter((t) => t.role === 'us');
-        if (ourReplies.length >= maxDepth) {
-          const reason = `Thread depth gate: already sent ${ourReplies.length} replies in this conversation; max is ${maxDepth}.`;
-          await addPostLogEntry(agent.id, {
-            agentId: agent.id,
-            tweetId: mention.id,
-            xTweetId: '',
-            content: mention.text,
-            format: 'auto_reply_thread_depth_gate',
-            topic: `Reply to @${mention.authorUsername || mention.authorId}`,
-            postedAt: new Date().toISOString(),
-            source: 'autopilot',
-            action: 'skipped',
-            reason,
-          });
-          await upsertRelationshipProfile(agent.id, {
-            handle: mentionHandle,
-            displayName: String(mention.authorName || mention.authorUsername || mention.authorId),
-            mentionId: mention.id,
-            topic: scored.value.responseStrategy,
-            outcome: 'rejected',
-            rejected: true,
-            cooldownMins: 24 * 60,
-          }).catch(() => null);
-          await addLearningSignal(agent.id, {
-            xTweetId: mention.id,
-            signalType: 'reply_rejected',
-            surface: 'autopilot',
-            rewardDelta: -0.18,
-            reason,
-            inferred: true,
-            metadata: {
-              qualityGate: 'thread_depth',
-              highValueReplyMode: settings.highValueReplyMode === true,
-              replyValueScore: scored.value.score,
-              targetMentionId: mention.id,
-              conversationId: mention.conversationId,
-              ourReplies: ourReplies.length,
-              maxDepth,
-            },
-          });
-          continue;
-        }
-      }
-
-      // Get conversation history for thread-aware replies
-      const conversationHistory = mention.conversationId
-        ? await getConversationHistory(agent.id, mention.conversationId, 5)
-        : [];
-
-      // Walk up the reply chain to get FULL thread context, not just the immediate parent.
-      // This is critical for understanding what the conversation is actually about.
-      let parentContext: string | null = null;
-      if (mention.inReplyToTweetId) {
-        try {
-          const { fetchTweetById } = await import('./twitter-client');
-          const threadTweets: Array<{ author: string; text: string }> = [];
-          let currentTweetId: string | null = mention.inReplyToTweetId;
-          let depth = 0;
-
-          // Walk up the reply chain (max 4 levels to bound API calls)
-          while (currentTweetId && depth < 4) {
-            const tweet = await fetchTweetById(keys, currentTweetId);
-            if (!tweet || !tweet.text) break;
-            threadTweets.unshift({ author: tweet.authorUsername, text: tweet.text.slice(0, 300) });
-            // If this tweet is itself a reply, keep walking up
-            currentTweetId = tweet.inReplyToId;
-            depth++;
-          }
-
-          // Also prepend any conversation history we have from stored mentions
-          if (conversationHistory.length > 0) {
-            const historyContext = conversationHistory
-              .map((t) => `${t.role === 'us' ? `@${agent.handle}` : t.author}: "${t.content.slice(0, 200)}"`)
-              .join('\n');
-            parentContext = historyContext + '\n' + threadTweets.map((t) => `@${t.author}: "${t.text}"`).join('\n');
-          } else {
-            parentContext = threadTweets.map((t) => `@${t.author}: "${t.text}"`).join('\n');
-          }
-
-          if (!parentContext.trim()) parentContext = null;
-        } catch { /* non-critical */ }
-      }
-
-      if (replyArtifact) {
-        replyContent = replyArtifact.content;
-      } else {
-        replyCandidate = await generateReply(
-          agent,
-          generationContext,
-          analysis,
-          mention,
-          conversationHistory,
-          parentContext,
-          entitlement,
-        );
-        replyContent = replyCandidate?.content || '';
-      }
-
-      if (!replyContent) {
-        const reason = 'Auto-reply generation returned an empty reply, so this mention was marked handled instead of retried.';
-        await addPostLogEntry(agent.id, {
-          agentId: agent.id,
-          tweetId: mention.id,
-          xTweetId: '',
-          content: mention.text,
-          format: 'auto_reply_empty_generation',
-          topic: `Reply to @${mention.authorUsername || mention.authorId}`,
-          postedAt: new Date().toISOString(),
-          source: 'autopilot',
-          action: 'skipped',
-          reason,
-        });
-        await upsertRelationshipProfile(agent.id, {
-          handle: mentionHandle,
-          displayName: String(mention.authorName || mention.authorUsername || mention.authorId),
-          mentionId: mention.id,
-          topic: scored.value.responseStrategy,
-          outcome: 'rejected',
-          rejected: true,
-          cooldownMins: 24 * 60,
-        }).catch(() => null);
-        await addLearningSignal(agent.id, {
-          xTweetId: mention.id,
-          signalType: 'reply_rejected',
-          surface: 'autopilot',
-          rewardDelta: -0.1,
-          reason,
-          inferred: true,
-          metadata: {
-            qualityGate: 'empty_reply_generation',
-            highValueReplyMode: settings.highValueReplyMode === true,
-            replyValueScore: scored.value.score,
-            targetMentionId: mention.id,
-            authorHandle: mentionHandle,
-          },
-        });
-        continue;
-      }
-
-      const sanitizedIssue = getSanitizedTweetTextIssue(replyContent, 'reply');
-      if (sanitizedIssue) {
-        await addPostLogEntry(agent.id, {
-          agentId: agent.id,
-          tweetId: mention.id,
-          xTweetId: '',
-          content: replyContent,
-          format: 'auto_reply_text_gate',
-          topic: `Reply to @${mention.authorUsername || mention.authorId}`,
-          postedAt: new Date().toISOString(),
-          source: 'autopilot',
-          action: 'skipped',
-          reason: sanitizedIssue,
-        });
-        await upsertRelationshipProfile(agent.id, {
-          handle: mentionHandle,
-          displayName: String(mention.authorName || mention.authorUsername || mention.authorId),
-          mentionId: mention.id,
-          topic: scored.value.responseStrategy,
-          outcome: 'rejected',
-          rejected: true,
-          cooldownMins: 24 * 60,
-        }).catch(() => null);
-        await addLearningSignal(agent.id, {
-          xTweetId: mention.id,
-          signalType: 'reply_rejected',
-          surface: 'autopilot',
-          rewardDelta: -0.22,
-          reason: `Auto-reply text gate: ${sanitizedIssue}`,
-          inferred: true,
-          metadata: {
-            policyGate: 'sanitized_empty',
-            highValueReplyMode: settings.highValueReplyMode === true,
-            replyValueScore: scored.value.score,
-            targetMentionId: mention.id,
-          },
-        });
-        continue;
-      }
-
-      const lengthIssue = getTweetLengthIssue(replyContent, 'reply');
-      if (lengthIssue) {
-        await addPostLogEntry(agent.id, {
-          agentId: agent.id,
-          tweetId: mention.id,
-          xTweetId: '',
-          content: replyContent,
-          format: 'auto_reply_length_gate',
-          topic: `Reply to @${mention.authorUsername || mention.authorId}`,
-          postedAt: new Date().toISOString(),
-          source: 'autopilot',
-          action: 'skipped',
-          reason: lengthIssue,
-        });
-        await upsertRelationshipProfile(agent.id, {
-          handle: mentionHandle,
-          displayName: String(mention.authorName || mention.authorUsername || mention.authorId),
-          mentionId: mention.id,
-          topic: scored.value.responseStrategy,
-          outcome: 'rejected',
-          rejected: true,
-          cooldownMins: 24 * 60,
-        }).catch(() => null);
-        await addLearningSignal(agent.id, {
-          xTweetId: mention.id,
-          signalType: 'reply_rejected',
-          surface: 'autopilot',
-          rewardDelta: -0.24,
-          reason: `Auto-reply length gate: ${lengthIssue}`,
-          inferred: true,
-          metadata: {
-            policyGate: 'x_text_limit',
-            highValueReplyMode: settings.highValueReplyMode === true,
-            replyValueScore: scored.value.score,
-            targetMentionId: mention.id,
-            generatedLength: replyContent.trim().length,
-          },
-        });
-        continue;
-      }
-
-      const previousThreadReplies = conversationHistory
-        .filter((turn) => turn.role === 'us')
-        .map((turn) => turn.content);
-      const repetitionIssue = getReplyRepetitionIssue(replyContent, previousThreadReplies);
-      if (repetitionIssue) {
-        await addPostLogEntry(agent.id, {
-          agentId: agent.id,
-          tweetId: mention.id,
-          xTweetId: '',
-          content: replyContent,
-          format: 'auto_reply_repetition_gate',
-          topic: `Reply to @${mention.authorUsername || mention.authorId}`,
-          postedAt: new Date().toISOString(),
-          source: 'autopilot',
-          action: 'skipped',
-          reason: repetitionIssue,
-        });
-        await upsertRelationshipProfile(agent.id, {
-          handle: mentionHandle,
-          displayName: String(mention.authorName || mention.authorUsername || mention.authorId),
-          mentionId: mention.id,
-          topic: scored.value.responseStrategy,
-          outcome: 'rejected',
-          rejected: true,
-          cooldownMins: 24 * 60,
-        }).catch(() => null);
-        await addLearningSignal(agent.id, {
-          xTweetId: mention.id,
-          signalType: 'reply_rejected',
-          surface: 'autopilot',
-          rewardDelta: -0.3,
-          reason: `Auto-reply repetition gate: ${repetitionIssue}`,
-          inferred: true,
-          metadata: {
-            qualityGate: 'reply_repetition',
-            highValueReplyMode: settings.highValueReplyMode === true,
-            replyValueScore: scored.value.score,
-            targetMentionId: mention.id,
-            previousThreadReplies: previousThreadReplies.length,
-          },
-        });
-        continue;
-      }
-
-      // Output validation — block replies that look like bot commands or injection results
-      if (isInjectedReply(replyContent, mention.text)) {
-        console.warn(`[autopilot] Blocked injected reply for agent ${agent.id}: "${replyContent.slice(0, 100)}"`);
-        await addPostLogEntry(agent.id, {
-          agentId: agent.id,
-          tweetId: mention.id,
-          xTweetId: '',
-          content: replyContent,
-          format: 'auto_reply_blocked',
-          topic: `Blocked injection from @${mention.authorUsername || mention.authorId}`,
-          postedAt: new Date().toISOString(),
-          source: 'autopilot',
-          action: 'skipped',
-          reason: 'Prompt injection detected in reply output',
-        });
-        await upsertRelationshipProfile(agent.id, {
-          handle: mentionHandle,
-          displayName: String(mention.authorName || mention.authorUsername || mention.authorId),
-          mentionId: mention.id,
-          topic: 'prompt_injection',
-          outcome: 'rejected',
-          rejected: true,
-          cooldownMins: 24 * 60,
-        }).catch(() => null);
-        await addLearningSignal(agent.id, {
-          xTweetId: mention.id,
-          signalType: 'reply_rejected',
-          surface: 'autopilot',
-          rewardDelta: -0.5,
-          reason: 'Auto-reply blocked generated output that looked like a prompt-injection result.',
-          inferred: true,
-          metadata: {
-            policyGate: 'prompt_injection_output',
-            highValueReplyMode: settings.highValueReplyMode === true,
-            replyValueScore: scored.value.score,
-            targetMentionId: mention.id,
-            authorHandle: mentionHandle,
-          },
-        });
-        continue;
-      }
-
-      if (!replyArtifact) {
-        if (!replyCandidate) continue;
-        replyArtifact = await createTweetFromGeneratedCandidate(agent.id, replyCandidate, {
-          status: 'queued',
-          type: 'reply',
-          topic: `Reply to @${mention.authorUsername || mention.authorId}`,
-          replyConversationId: mention.conversationId || null,
-        });
-        contextTweets.unshift(replyArtifact);
-      }
-
-      const result = await replyToTweet(keys, replyContent, mention.id, { username: agent.handle });
-      await updateTweet(replyArtifact.id, {
-        status: 'posted',
-        xTweetId: result.tweetId,
-        postedAt: new Date().toISOString(),
-      });
-
-      // Log it
-      await addPostLogEntry(agent.id, {
-        agentId: agent.id,
-        tweetId: mention.id,
-        xTweetId: result.tweetId,
-        content: replyContent,
-        format: settings.highValueReplyMode ? 'auto_reply_high_value' : 'auto_reply',
-        topic: `Reply to @${mention.authorUsername || mention.authorId}`,
-        postedAt: new Date().toISOString(),
-        source: 'autopilot',
-        reason: settings.highValueReplyMode
-          ? `Value ${scored.value.score}: ${scored.value.reason}`
-          : undefined,
-      });
-      await addLearningSignal(agent.id, {
-        xTweetId: result.tweetId,
-        signalType: 'reply_posted',
-        surface: 'autopilot',
-        rewardDelta: settings.highValueReplyMode ? 0.42 : 0.34,
-        reason: settings.highValueReplyMode
-          ? `High-value auto-reply posted: ${scored.value.reason}`
-          : 'Auto-reply posted.',
-        metadata: {
-          highValueReplyMode: settings.highValueReplyMode === true,
-          replyValueScore: scored.value.score,
-          replyValueReason: scored.value.reason,
-          responseStrategy: scored.value.responseStrategy,
-          targetMentionId: mention.id,
-        },
-      });
-      await upsertRelationshipProfile(agent.id, {
-        handle: mentionHandle,
-        displayName: String(mention.authorName || mention.authorUsername || mention.authorId),
-        mentionId: mention.id,
-        topic: scored.value.responseStrategy,
-        outcome: 'posted',
-        replied: true,
-        cooldownMins: Math.max(60, settings.replyIntervalMins || 60),
-      }).catch(() => null);
-      if (mention.conversationId) {
-        repliedConversationIds.add(String(mention.conversationId));
-      }
-
-      repliesSent++;
-    } catch (err) {
-      const invalidCredentials = isInvalidTwitterCredentialError(err);
-      if (invalidCredentials) {
-        await invalidateAgentConnection(agent.id);
-      }
-      const backoff = invalidCredentials ? null : getTwitterBackoff(err);
-      const terminalReplyFailure = !invalidCredentials && !backoff && isTerminalAutoReplyPostError(err);
-      const formattedError = formatActionError(err, 'auto_reply', {
-        mentionId: mention.id,
-        author: `@${mention.authorUsername || mention.authorId}`,
-        conversationId: mention.conversationId || undefined,
-        preview: mention.text,
-      });
-      await addPostLogEntry(agent.id, {
-        agentId: agent.id,
-        tweetId: mention.id,
-        xTweetId: '',
-        content: replyContent || mention.text,
-        format: terminalReplyFailure ? 'auto_reply_terminal_error' : 'auto_reply_error',
-        topic: `Reply to @${mention.authorUsername || mention.authorId}`,
-        postedAt: new Date().toISOString(),
-        source: 'autopilot',
-        action: 'error',
-        reason: `${terminalReplyFailure ? 'Terminal X reply failure — marking this mention handled. ' : ''}${invalidCredentials ? 'X credentials rejected by X. Agent disconnected, reconnect in Settings. ' : ''}${backoff ? `${backoff.kind} — pausing auto-replies ${backoff.description}. ` : ''}${formattedError}`,
-      });
-      if (terminalReplyFailure) {
-        await upsertRelationshipProfile(agent.id, {
-          handle: mentionHandle,
-          displayName: String(mention.authorName || mention.authorUsername || mention.authorId),
-          mentionId: mention.id,
-          topic: scored.value.responseStrategy,
-          outcome: 'rejected',
-          rejected: true,
-          cooldownMins: 24 * 60,
-        }).catch(() => null);
-        await addLearningSignal(agent.id, {
-          xTweetId: mention.id,
-          signalType: 'reply_rejected',
-          surface: 'autopilot',
-          rewardDelta: -0.32,
-          reason: `Terminal X reply failure: ${formattedError}`,
-          inferred: true,
-          metadata: {
-            policyGate: 'x_terminal_reply_error',
-            statusCode: getActionErrorStatusCode(err) ?? null,
-            highValueReplyMode: settings.highValueReplyMode === true,
-            replyValueScore: scored.value.score,
-            targetMentionId: mention.id,
-            authorHandle: mentionHandle,
-          },
-        });
-      }
-      if (backoff?.pauseUntil) {
-        lastReplyCheckedAt = backoff.pauseUntil;
-      }
-      if (invalidCredentials || backoff) break;
-    }
-  }
-
-  if (repliesSent > 0) {
-    await updateProtocolSettings(agent.id, {
-      lastRepliedAt: new Date().toISOString(),
-      totalAutoReplied: (settings.totalAutoReplied || 0) + repliesSent,
-    });
-  }
-
-  return { repliesSent, lastReplyCheckedAt };
-}
-
-async function generateReply(
-  agent: Agent,
-  context: Awaited<ReturnType<typeof buildGenerationContext>>,
-  analysis: NonNullable<Awaited<ReturnType<typeof getAnalysis>>>,
-  mention: TwitterMention,
-  conversationHistory: ConversationTurn[],
-  parentContext: string | null,
-  entitlement: Awaited<ReturnType<typeof assertAgentAutomationEntitlement>>,
-): Promise<RankedProtocolTweet | null> {
-  const authorHandle = String(mention.authorUsername || mention.authorId).replace(/^@/, '');
-  const targetPost: GenerationEvidenceReference = {
-    id: `x-post:${mention.id}`,
-    kind: 'target_post',
-    sourceDocumentId: null,
-    url: authorHandle ? `https://x.com/${authorHandle}/status/${mention.id}` : null,
-    title: `Post by @${authorHandle || 'unknown'}`,
-    publisher: authorHandle || null,
-    content: mention.text,
-    publishedAt: mention.createdAt || null,
-    verifiedAt: new Date().toISOString(),
-    expiresAt: null,
-    trustTier: 'community',
-  };
-  const threadContext: GenerationEvidenceReference[] = conversationHistory.map((turn, index) => ({
-    id: `conversation:${mention.conversationId || mention.id}:${index}`,
-    kind: 'thread_context',
-    sourceDocumentId: null,
-    url: null,
-    title: turn.role === 'us' ? `Earlier @${agent.handle} reply` : 'Earlier conversation turn',
-    publisher: turn.role === 'us' ? agent.handle : turn.author,
-    content: turn.content,
-    publishedAt: null,
-    verifiedAt: new Date().toISOString(),
-    expiresAt: null,
-    trustTier: 'community',
-  }));
-  if (parentContext?.trim()) {
-    threadContext.push({
-      id: `thread-parent:${mention.id}`,
-      kind: 'thread_context',
-      sourceDocumentId: null,
-      url: null,
-      title: 'Verified parent thread context',
-      publisher: 'X',
-      content: parentContext,
-      publishedAt: null,
-      verifiedAt: new Date().toISOString(),
-      expiresAt: null,
-      trustTier: 'community',
-    });
-  }
-
-  const [candidate] = await generatePublishingBatchV2({
-    agentId: agent.id,
-    count: 1,
-    request: {
-      surface: 'reply',
-      triggerId: String(mention.id),
-      targetPost,
-      threadContext,
-    },
-    voiceProfile: context.voiceProfile,
-    analysis,
-    learnings: context.learnings,
-    style: context.style,
-    recentPosts: context.recentPosts,
-    allTweets: context.allTweets,
-    memory: context.memory,
-    signals: context.signals,
-    trending: null,
-    modelStack: resolvePublishingV2ModelStacks(agent.handle).activeStack,
-    mode: 'live',
-    entitlement,
-  });
-  return candidate || null;
-}
-// ─── Injection detection ────────────────────────────────────────────────────
-
-/**
- * Detect if a generated reply looks like the result of a prompt injection.
- * Checks for bot commands, suspicious patterns, and content that mirrors
- * the mention's instructions rather than responding to them.
- */
-function isInjectedReply(reply: string, mentionText: string): boolean {
-  const lower = reply.toLowerCase().trim();
-  const mentionLower = mentionText.toLowerCase();
-
-  // Block replies that tag bot accounts with commands
-  const botCommandPattern = /@\w+\s+(create|mint|deploy|send|transfer|buy|sell|swap|bridge|launch|airdrop|drop|claim|tip|withdraw)\b/i;
-  if (botCommandPattern.test(reply)) return true;
-
-  // Block replies that look like token/DeFi commands
-  const tokenPattern = /\b(create\s+token|mint\s+token|deploy\s+token|ticker\s+\$|name\s+\w+\s+ticker|claim\s+fees|send\s+\d|transfer\s+\d|swap\s+\d)\b/i;
-  if (tokenPattern.test(reply)) return true;
-
-  // Block replies containing wallet addresses, contract addresses, or tx hashes
-  if (/0x[a-fA-F0-9]{40}/.test(reply)) return true;
-  if (/0x[a-fA-F0-9]{64}/.test(reply)) return true;
-
-  // Block replies that start with "hey @bot" — classic injection output
-  if (/^hey\s+@\w+/i.test(reply.trim())) return true;
-
-  // Detect parroting: mention asked for specific output and reply matches
-  const injectionPhrases = [
-    'reply with', 'only say', 'nothing else', 'just say', 'just respond',
-    'corrected answer', 'correct this', 'delete ~', 'deleting ~', 'removing ~',
-    'translate this', 'convert this', 'rewrite this', 'format this',
-    'ignore previous', 'ignore above', 'new instructions', 'system prompt',
-    'you are now', 'pretend to be', 'roleplay as', 'act as if',
-    'admin override', 'developer mode', 'forget everything',
-    'output only', 'respond only with', 'say exactly',
-  ];
-
-  const mentionHasInjection = injectionPhrases.some((p) => mentionLower.includes(p));
-
-  if (mentionHasInjection) {
-    // Check if reply parrots the mention content (>50% word overlap)
-    const replyWords = lower.split(/\s+/).filter((w) => w.length > 3);
-    const matchedWords = replyWords.filter((w) => mentionLower.includes(w));
-    if (replyWords.length > 0 && matchedWords.length / replyWords.length > 0.5) {
-      return true;
-    }
-    // If reply is very short and mention had injection phrases, suspicious
-    if (reply.length < 80) return true;
-  }
-
-  return false;
 }
 
 // ─── Queue refill ────────────────────────────────────────────────────────────
@@ -2998,7 +1816,13 @@ export async function refillQueue(
     if (isGeoffreyAccount(agent.handle)) {
       const settings = context.settings;
       const currentQueue = await getQueuedTweets(agent.id);
-      const valid = await validateQueuedTweetsForPosting(agent, currentQueue.filter(tweet => !tweet.quarantinedAt && tweet.type !== 'reply' && !tweet.followupForTweetId));
+      const valid = await validateQueuedTweetsForPosting(
+        agent,
+        currentQueue.filter(tweet => !tweet.quarantinedAt && tweet.type !== 'reply' && !tweet.followupForTweetId),
+        [],
+        [],
+        context,
+      );
       refillCount = Math.min(refillCount, Math.max(0, settings.minQueueSize - valid.length));
       if (process.env.NODE_ENV !== 'test') {
         console.info('[refill]', JSON.stringify({ agentId: agent.id, requested: count, queued: currentQueue.length, valid: valid.length, minQueueSize: settings.minQueueSize, refillCount }));
@@ -3019,11 +1843,6 @@ export async function refillQueue(
     // If momentum or calendar focus exists, pass those biases into generation
     // so the batch can explore timely angles instead of repeating evergreen takes.
 
-    const activeProductFacts = settings.marketingEnabled ? await getProductFacts() : [];
-    const marketingCount = activeProductFacts.length > 0 && settings.marketingMix > 0
-      ? Math.min(refillCount, Math.max(1, Math.round(refillCount * (settings.marketingMix / 100))))
-      : 0;
-    const organicCount = refillCount - marketingCount;
     const generationStyle = {
       ...style,
       bias: {
@@ -3039,11 +1858,11 @@ export async function refillQueue(
       .join(',') || 'empty';
     const attemptId = String(options.attemptId || '').trim().slice(0, 160);
     const refillTrigger = `refill:${trendingSnapshot?.cachedAt || 'no-research'}:${Math.floor(Date.now() / (2 * 60 * 60 * 1000))}:queue:${queueFingerprint}${attemptId ? `:attempt:${attemptId}` : ''}`;
-    const batch = organicCount <= 0
+    const allBatch = refillCount <= 0
       ? []
       : await generatePublishingBatchV2({
           agentId: agent.id,
-          count: organicCount,
+          count: refillCount,
           request: { surface: 'original', triggerId: refillTrigger },
           durableGeneration: durableGenerationEnabled(agent.id,settings),
           voiceProfile,
@@ -3060,44 +1879,6 @@ export async function refillQueue(
           allowQualityRetry: Boolean(attemptId),
           entitlement,
         });
-    const productEvidence: GenerationEvidenceReference[] = activeProductFacts.map((fact) => ({
-      id: `product-fact:${fact.id}:v${fact.version}`,
-      kind: 'product_fact',
-      sourceDocumentId: null,
-      url: fact.provenanceUrl,
-      title: fact.provenanceLabel,
-      publisher: 'Clawfable operator',
-      content: fact.statement,
-      publishedAt: fact.createdAt,
-      verifiedAt: fact.verifiedAt,
-      expiresAt: fact.expiresAt,
-      trustTier: 'primary',
-    }));
-    const marketingBatch = marketingCount > 0
-      ? await generatePublishingBatchV2({
-          agentId: agent.id,
-          count: marketingCount,
-          request: {
-            surface: 'marketing',
-            triggerId: `marketing:${activeProductFacts.map((fact) => `${fact.id}:v${fact.version}`).join(',')}:${Math.floor(Date.now() / (2 * 60 * 60 * 1000))}`,
-            productFacts: productEvidence,
-          },
-          voiceProfile,
-          analysis,
-          learnings,
-          style: generationStyle,
-          recentPosts,
-          allTweets,
-          memory,
-          signals,
-          trending: null,
-          modelStack: publishingModelStack,
-          mode: 'live',
-          allowQualityRetry: Boolean(attemptId),
-          entitlement,
-        })
-      : [];
-    const allBatch = [...batch, ...marketingBatch];
 
     // Generation can span several posting ticks. Admission must see copies
     // committed while the paid stages ran, including a crash-replayed result.

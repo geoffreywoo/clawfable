@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { addPostLogEntry, checkRateLimit, invalidateAgentConnection, saveAnalysis, updateAgent } from '@/lib/kv-storage';
+import { addPostLogEntry, checkRateLimit, invalidateAgentConnection, saveAnalysis } from '@/lib/kv-storage';
 import { decodeKeys } from '@/lib/twitter-client';
 import { analyzeAccount } from '@/lib/analysis';
 import { requireAgentAccess, handleAuthError } from '@/lib/auth';
-import { getPostAnalysisStep } from '@/lib/setup-state';
 import { formatActionError, getTwitterRateLimitResetAt, isInvalidTwitterCredentialError, isRateLimitTwitterError, isTransientTwitterError, isTwitterCreditsDepletedError } from '@/lib/twitter-debug';
 
 // POST /api/agents/[id]/analyze — run account analysis
@@ -39,11 +38,6 @@ export async function POST(
 
     const analysis = await analyzeAccount(keys, agent.xUserId, id);
     await saveAnalysis(id, analysis);
-
-    // Analysis unlocks preview, but launch approval is what makes the agent ready.
-    if (agent.setupStep === 'analyze') {
-      await updateAgent(id, { setupStep: getPostAnalysisStep(agent.setupStep) });
-    }
 
     return NextResponse.json(analysis);
   } catch (err) {

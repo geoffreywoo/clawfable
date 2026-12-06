@@ -36,7 +36,6 @@ describe('internal topic intelligence refresh route', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     process.env.CRON_SECRET = 'test-cron-secret';
-    process.env.AUTOMATION_EXEMPT_AGENT_IDS = '13';
     mocks.getAgent.mockResolvedValue({ id: '13', handle: 'geoffwoo' });
     mocks.getAgentOwnerId.mockResolvedValue('owner-13');
     mocks.acquireAutopilotLock.mockResolvedValue({
@@ -95,7 +94,6 @@ describe('internal topic intelligence refresh route', () => {
 
   afterEach(() => {
     delete process.env.CRON_SECRET;
-    delete process.env.AUTOMATION_EXEMPT_AGENT_IDS;
   });
 
   it('rejects requests without the configured bearer secret', async () => {

@@ -1,10 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { normalizeSourceBrief } from './source-brief';
 import { normalizeCandidateDisposition } from './candidate-disposition';
 import type {
   Agent,
   Tweet,
   Mention,
-  Metric,
   CreateAgentInput,
   UpdateAgentInput,
   CreateTweetInput,
@@ -16,30 +16,19 @@ import type {
   Session,
   ProtocolSettings,
   PostLogEntry,
-  TweetJob,
-  CreateTweetJobInput,
-  UpdateTweetJobInput,
   TweetPerformance,
   AgentLearnings,
-  WizardData,
-  StyleSignals,
   FeedbackEntry,
-  FunnelEvent,
   SoulVersion,
   VoiceDirective,
   LearningSignal,
   VoiceDirectiveRule,
-  BrowserCompanionPairing,
-  EngagementSession,
   ManualExampleCuration,
   AutopilotHealthSnapshot,
   DraftExperiment,
-  TrendOpportunity,
-  RelationshipOpportunity,
   ViralityPostmortem,
   OutcomeEvent,
   MetricAvailability,
-  RelationshipProfile,
   IdeaAtom,
   CriticVerdict,
   VoiceCorpusSnapshot,
@@ -53,10 +42,10 @@ import type {
   GenerationOutcomeEvent,
   SemanticBlock,
   ResearchRefreshState,
-  ProductFact,
+  DynamicIdeaSeed,
 } from './types';
 import { classifyAudienceVoiceComplaint } from './audience-feedback';
-import { normalizeUsername } from './internal-accounts';
+import { normalizeHandle as normalizeUsername } from './primary-account';
 import { buildVoiceDirectiveRule, getActiveVoiceDirectiveRules, mergeVoiceDirectiveRule } from './voice-directives';
 import { computeActionRewards, computeEarlyVelocityScore } from './virality-signals';
 import { assessTasteRisk } from './virality-signals';
@@ -124,28 +113,40 @@ const READ_CACHE_TTL_MS = 2000;
 
 type ReadCacheEntry = { value: unknown; expiresAt: number };
 
-const readCache = new Map<string, ReadCacheEntry>();
+const fallbackReadCache = new Map<string, ReadCacheEntry>();
+const requestReadCache = new AsyncLocalStorage<Map<string, ReadCacheEntry>>();
+
+function activeReadCache(): Map<string, ReadCacheEntry> {
+  return requestReadCache.getStore() ?? fallbackReadCache;
+}
+
+export function withRequestReadCache<T>(fn: () => Promise<T>): Promise<T> {
+  return requestReadCache.run(new Map<string, ReadCacheEntry>(), fn);
+}
 
 export function resetReadCache(): void {
-  readCache.clear();
+  fallbackReadCache.clear();
+  requestReadCache.enterWith(new Map<string, ReadCacheEntry>());
 }
 
 function getCached<T>(key: string): { hit: boolean; value: T | null } {
-  const entry = readCache.get(key);
+  const cache = activeReadCache();
+  const entry = cache.get(key);
   if (!entry) return { hit: false, value: null };
   if (Date.now() >= entry.expiresAt) {
-    readCache.delete(key);
+    cache.delete(key);
     return { hit: false, value: null };
   }
   return { hit: true, value: entry.value as T | null };
 }
 
 function setCached(key: string, value: unknown): void {
-  readCache.set(key, { value, expiresAt: Date.now() + READ_CACHE_TTL_MS });
+  activeReadCache().set(key, { value, expiresAt: Date.now() + READ_CACHE_TTL_MS });
 }
 
 function invalidateCached(key: string): void {
-  readCache.delete(key);
+  requestReadCache.getStore()?.delete(key);
+  fallbackReadCache.delete(key);
 }
 
 function deleteMemKey(key: string): void {
@@ -166,10 +167,11 @@ function isMemExpired(key: string): boolean {
 // every namespaced cache entry for that raw key. Otherwise a stale cached
 // hash/list/set survives a delete and `getX` returns the old value.
 function invalidateAllNamespaces(key: string): void {
-  readCache.delete(key);
-  readCache.delete(`hash:${key}`);
-  readCache.delete(`list:${key}`);
-  readCache.delete(`set:${key}`);
+  const scoped = requestReadCache.getStore();
+  for (const cacheKey of [key, `hash:${key}`, `list:${key}`, `set:${key}`]) {
+    scoped?.delete(cacheKey);
+    fallbackReadCache.delete(cacheKey);
+  }
 }
 
 function normalizeAgentHandle(handle: string | null | undefined): string {
@@ -628,12 +630,10 @@ const KEYS = {
   agentExperiments: (id: string) => `agent:${id}:experiments`,
   draftExperiment: (id: string) => `experiment:${id}`,
   agentLearnings: (id: string) => `agent:${id}:learnings`,
-  agentTrendOpportunities: (id: string) => `agent:${id}:trend_opportunities`,
   agentRelationshipOpportunities: (id: string) => `agent:${id}:relationship_opportunities`,
   agentViralityPostmortems: (id: string) => `agent:${id}:virality_postmortems`,
   agentTrendingCache: (id: string) => `agent:${id}:trending_cache`,
   agentTopicIntelligence: (id: string) => `agent:${id}:topic_intelligence`,
-  agentEngagementSessions: (id: string) => `agent:${id}:engage_sessions`,
   agentSoulVersions: (id: string) => `agent:${id}:soul_versions`,
   agentRemixMemory: (id: string) => `agent:${id}:remix_memory`,
   agentVoiceChat: (id: string) => `agent:${id}:voice_chat`,
@@ -663,33 +663,19 @@ const KEYS = {
   agentAutopilotLock: (id: string) => `agent:${id}:autopilot_lock`,
   agentTopicIntelligenceLock: (id: string) => `agent:${id}:topic_intelligence_lock`,
   agentAutopilotHealth: (id: string) => `agent:${id}:autopilot_health`,
-  browserPairing: (id: string) => `browser:pairing:${id}`,
-  browserPairingByToken: (token: string) => `browser:pairing:token:${token}`,
-  browserPairingChallenge: (challenge: string) => `browser:pairing:challenge:${challenge}`,
-  userBrowserPairings: (userId: string) => `user:${userId}:browser_pairings`,
-  engagementSession: (id: string) => `engage:session:${id}`,
   cronLog: () => 'cron:log',
   userSet: () => 'users',
   user: (xUserId: string) => `user:${xUserId}`,
   userAgents: (xUserId: string) => `user:${xUserId}:agents`,
-  stripeCustomerUser: (customerId: string) => `stripe:customer:${customerId}:user`,
-  stripeSubscriptionUser: (subscriptionId: string) => `stripe:subscription:${subscriptionId}:user`,
-  stripeWebhookEvent: (eventId: string) => `stripe:webhook:event:${eventId}`,
-  productFacts: () => 'product_facts:v2',
   session: (token: string) => `session:${token}`,
   userUsername: (username: string) => `user:username:${username}`,
   tweet: (id: string) => `tweet:${id}`,
   mention: (id: string) => `mention:${id}`,
   audienceVoiceComplaint: (id: string) => `audience_voice_complaint:${id}`,
-  agentJobs: (id: string) => `agent:${id}:jobs`,
-  job: (id: string) => `job:${id}`,
   counterAgent: () => 'counter:agent',
   counterTweet: () => 'counter:tweet',
   counterMention: () => 'counter:mention',
   counterAudienceVoiceComplaint: () => 'counter:audience_voice_complaint',
-  counterJob: () => 'counter:job',
-  counterEngagementSession: () => 'counter:engagement_session',
-  counterBrowserPairing: () => 'counter:browser_pairing',
   agentWizard: (id: string) => `agent:${id}:wizard`,
   agentStyle: (id: string) => `agent:${id}:style`,
   agentFeedback: (id: string) => `agent:${id}:feedback`,
@@ -699,7 +685,6 @@ const KEYS = {
   agentBaseline: (id: string) => `agent:${id}:baseline`,
   counterOutcomeEvent: () => 'counter:outcome_event',
   counterIdeaAtom: () => 'counter:idea_atom',
-  counterProductFact: () => 'counter:product_fact',
 };
 
 export class AgentHandleConflictError extends Error {
@@ -728,9 +713,6 @@ function compareCanonicalHandleAgents(a: Agent, b: Agent): number {
 
   const xUserDelta = Number(Boolean(b.xUserId)) - Number(Boolean(a.xUserId));
   if (xUserDelta !== 0) return xUserDelta;
-
-  const readyDelta = Number(b.setupStep === 'ready') - Number(a.setupStep === 'ready');
-  if (readyDelta !== 0) return readyDelta;
 
   const createdAtDelta = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
   if (createdAtDelta !== 0) return createdAtDelta;
@@ -828,8 +810,6 @@ export async function createAgent(data: Omit<CreateAgentInput, 'id'>): Promise<A
     xIdentityVerifiedHandle: data.xIdentityVerifiedHandle ?? null,
     xIdentityVerifiedUserId: data.xIdentityVerifiedUserId ?? null,
     xIdentityVerificationSource: data.xIdentityVerificationSource ?? null,
-    soulPublic: data.soulPublic ?? 1,
-    setupStep: data.setupStep ?? 'oauth',
     createdAt: new Date().toISOString(),
   };
   await kvHset(KEYS.agent(id), agent as unknown as Record<string, unknown>);
@@ -934,7 +914,6 @@ export async function deleteAgent(id: string): Promise<void> {
   await kvDel(KEYS.agentDynamicSeeds(id));
   await kvDel(KEYS.agentLearnings(id));
   await kvDel(KEYS.agentPerformance(id));
-  await kvDel(KEYS.agentTrendOpportunities(id));
   await kvDel(KEYS.agentRelationshipOpportunities(id));
   await kvDel(KEYS.agentViralityPostmortems(id));
   await kvDel(KEYS.agentTrendingCache(id));
@@ -972,13 +951,6 @@ export async function deleteAgent(id: string): Promise<void> {
   ]));
   await kvDel(KEYS.agentExperiments(id));
   await kvDel(KEYS.agentBaseline(id));
-  const engagementSessionIds = await kvLrange(KEYS.agentEngagementSessions(id), 0, -1);
-  await Promise.all(engagementSessionIds.map((sessionId) => kvDel(KEYS.engagementSession(String(sessionId)))));
-  await kvDel(KEYS.agentEngagementSessions(id));
-  // Delete jobs
-  const jobIds = await kvLrange(KEYS.agentJobs(id), 0, -1);
-  await Promise.all(jobIds.map((jid) => kvDel(`job:${jid}`)));
-  await kvDel(KEYS.agentJobs(id));
 
   // Remove agent
   await kvDel(KEYS.agent(id));
@@ -1018,23 +990,10 @@ function compareNewestRecordFirst<T extends { createdAt: string; id?: unknown }>
 
 function normalizeUser(user: User): User {
   return {
-    ...user,
     id: String(user.id),
-    stripeCustomerId: user.stripeCustomerId ?? null,
-    stripeSubscriptionId: user.stripeSubscriptionId ?? null,
-    billingEmail: user.billingEmail ?? null,
-    billingStatus: user.billingStatus ?? 'free',
-    plan: user.plan ?? 'free',
-    currentPeriodEnd: user.currentPeriodEnd ?? null,
-    billingVerifiedAt: user.billingVerifiedAt ?? null,
-    paidThrough: user.paidThrough ?? null,
-    lastPaidInvoiceId: user.lastPaidInvoiceId ?? null,
-    lastPaidInvoiceSubscriptionId: user.lastPaidInvoiceSubscriptionId ?? null,
-    lastPaidInvoiceAt: user.lastPaidInvoiceAt ?? null,
-    lastPaidAmountCents: user.lastPaidAmountCents ?? null,
-    lastPaidCurrency: user.lastPaidCurrency ?? null,
-    lastRefundedInvoiceId: user.lastRefundedInvoiceId ?? null,
-    lastRefundedAt: user.lastRefundedAt ?? null,
+    username: user.username,
+    name: user.name,
+    createdAt: user.createdAt,
   };
 }
 
@@ -1172,6 +1131,7 @@ function normalizeTweetRecord(tweet: Tweet): Tweet {
     promptVariant: tweet.promptVariant ?? null,
     trendTopicId: tweet.trendTopicId ?? null,
     trendHeadline: tweet.trendHeadline ?? null,
+    authorshipOrigin: tweet.authorshipOrigin ?? null,
     quarantineReason: tweet.quarantineReason ?? null,
     quarantinedAt: tweet.quarantinedAt ?? null,
     preQuarantineStatus: tweet.preQuarantineStatus ?? null,
@@ -1239,7 +1199,7 @@ export async function getPreviewTweets(agentId: string): Promise<Tweet[]> {
  * The bump runs under the version key's write lock, matching the per-key
  * serialization every other read-modify-write ledger uses.
  */
-export async function bumpQueueVersion(agentId: string): Promise<number> {
+async function bumpQueueVersion(agentId: string): Promise<number> {
   const key = KEYS.agentQueueVersion(String(agentId));
   return withKeyLock(key, () => kvIncr(key));
 }
@@ -1358,6 +1318,7 @@ async function createTweetRecord(data: CreateTweetInput): Promise<Tweet> {
     generationTriggerId: data.generationTriggerId ?? null,
     generationIdempotencyKey: data.generationIdempotencyKey ?? null,
     contentProvenance: data.contentProvenance ?? (data.pipelineVersion === 'v2' ? 'generated_v2' : data.pipelineVersion === 'v1' ? 'historical_v1' : 'operator_written'),
+    authorshipOrigin: data.authorshipOrigin ?? null,
     generationRunId: data.generationRunId ?? null,
     storyClusterId: data.storyClusterId ?? null,
     ideaId: data.ideaId ?? null,
@@ -1547,6 +1508,16 @@ export async function updateTweet(id: string, data: UpdateTweetInput): Promise<T
   if (data.status === 'queued' && prevStatus !== 'queued' && !existing.approvedAt) {
     nextData.approvedAt = new Date().toISOString();
   }
+  if (
+    data.status === 'queued'
+    && existing.quarantinedAt
+    && data.quarantinedAt === undefined
+    && data.quarantineReason === undefined
+  ) {
+    nextData.quarantinedAt = null;
+    nextData.quarantineReason = null;
+    nextData.preQuarantineStatus = null;
+  }
 
   if (data.status === 'posted' && prevStatus !== 'posted') {
     nextData.postedAt = typeof data.postedAt === 'string' ? data.postedAt : new Date().toISOString();
@@ -1663,16 +1634,6 @@ export async function quarantineAgentAutomation(
 ): Promise<{ generatedQuarantined: number; operatorDraftsReturned: number }> {
   await updateProtocolSettings(agentId, {
     enabled: false,
-    autoReply: false,
-    proactiveReplies: false,
-    proactiveLikes: false,
-    autoFollow: false,
-    agentShoutouts: false,
-    earlyVelocityFollowups: false,
-    supervisedTrendDesk: false,
-    relationshipQueueEnabled: false,
-    portfolioOptimizerEnabled: false,
-    marketingEnabled: false,
   });
 
   const queued = await getQueuedTweets(agentId);
@@ -1782,14 +1743,6 @@ export async function getRecentMentions(agentId: string, limit = 100): Promise<M
   return getMentionsRange(agentId, 0, safeLimit - 1);
 }
 
-export async function getMentions(agentId: string): Promise<Mention[]> {
-  return getMentionsRange(agentId, 0, -1);
-}
-
-export async function getMentionCount(agentId: string): Promise<number> {
-  return kvLlen(KEYS.agentMentions(agentId));
-}
-
 export async function getAudienceVoiceComplaints(agentId: string, limit = 100): Promise<AudienceVoiceComplaint[]> {
   const safeLimit = Math.max(0, Math.min(1000, Math.floor(limit)));
   if (safeLimit === 0) return [];
@@ -1803,7 +1756,7 @@ export async function getAudienceVoiceComplaints(agentId: string, limit = 100): 
     .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
 }
 
-export async function getAudienceVoiceComplaintCount(agentId: string): Promise<number> {
+async function getAudienceVoiceComplaintCount(agentId: string): Promise<number> {
   return kvLlen(KEYS.agentAudienceVoiceComplaints(agentId));
 }
 
@@ -1867,26 +1820,8 @@ export async function createMention(data: CreateMentionInput): Promise<Mention> 
 
 // ─── Metrics storage ──────────────────────────────────────────────────────────
 
-export async function getMetrics(agentId: string): Promise<Record<string, number>> {
-  const hash = await kvHgetall<Record<string, number>>(KEYS.agentMetrics(agentId));
-  return hash ?? {};
-}
-
 export async function setMetric(agentId: string, name: string, value: number): Promise<void> {
   await kvHset(KEYS.agentMetrics(agentId), { [name]: value });
-}
-
-// ─── Convenience: get metrics as flat Metric array ───────────────────────────
-
-export async function getMetricsArray(agentId: string): Promise<Metric[]> {
-  const hash = await getMetrics(agentId);
-  return Object.entries(hash).map(([metricName, value], i) => ({
-    id: `${agentId}:${metricName}`,
-    agentId,
-    metricName,
-    value: Number(value),
-    date: new Date().toISOString(),
-  }));
 }
 
 // ─── Analysis storage ────────────────────────────────────────────────────────
@@ -1930,25 +1865,10 @@ export async function deleteOAuthTemp(oauthToken: string): Promise<void> {
 const DEFAULT_PROTOCOL: ProtocolSettings = {
   enabled: false,
   postsPerDay: 3,
-  activeHoursStart: 0,
-  activeHoursEnd: 0,
   minQueueSize: 5,
-  autoReply: false,
-  highValueReplyMode: false,
-  minReplyValueScore: 0.58,
-  earlyVelocityFollowups: true,
-  supervisedTrendDesk: true,
-  relationshipQueueEnabled: true,
-  portfolioOptimizerEnabled: true,
-  mediaExperimentRate: 15,
-  maxRepliesPerRun: 3,
-  replyIntervalMins: 30,
   lastPostedAt: null,
   postCooldownUntil: null,
-  lastRepliedAt: null,
-  lastReplyCheckedAt: null,
   totalAutoPosted: 0,
-  totalAutoReplied: 0,
   lengthMix: { short: 30, medium: 30, long: 40 },
   autonomyMode: 'balanced',
   explorationRate: 35,
@@ -1956,36 +1876,27 @@ const DEFAULT_PROTOCOL: ProtocolSettings = {
   trendTolerance: 'moderate',
   shitpoastEnabled: false,
   enabledFormats: [],  // empty = all formats
-  qtRatio: 0,
-  marketingEnabled: false,
-  marketingMix: 0,
-  marketingRole: '',
   soulEvolutionMode: 'auto',
   lastEvolvedAt: null,
-  proactiveReplies: false,
-  proactiveLikes: false,
-  autoFollow: false,
-  agentShoutouts: false,
   peakHours: [],
   contentCalendar: {},
 };
 
 export async function getProtocolSettings(agentId: string): Promise<ProtocolSettings> {
   const stored = await kvGet<ProtocolSettings>(KEYS.agentProtocol(agentId));
-  const settings = stored ? { ...DEFAULT_PROTOCOL, ...stored } : { ...DEFAULT_PROTOCOL };
-  return {
-    ...settings,
-    proactiveReplies: false,
-    proactiveLikes: false,
-  };
+  return stored ? { ...DEFAULT_PROTOCOL, ...stored } : { ...DEFAULT_PROTOCOL };
 }
 
 export async function updateProtocolSettings(agentId: string, updates: Partial<ProtocolSettings>): Promise<ProtocolSettings> {
-  return withKeyLock(KEYS.agentProtocol(agentId), async () => {
-    const current = await getProtocolSettings(agentId);
-    const merged = { ...current, ...updates, proactiveReplies: false, proactiveLikes: false };
-    await kvSet(KEYS.agentProtocol(agentId), merged);
-    return merged;
+  return mutateStoredValue<ProtocolSettings, ProtocolSettings>(KEYS.agentProtocol(agentId), (stored) => {
+    const current = stored
+      ? { ...DEFAULT_PROTOCOL, ...stored }
+      : { ...DEFAULT_PROTOCOL };
+    const merged: ProtocolSettings = {
+      ...current,
+      ...updates,
+    };
+    return { value: merged, result: merged };
   });
 }
 
@@ -2094,17 +2005,16 @@ export async function getFollowerSnapshots(agentId: string, limit = 100): Promis
 
 // ─── Dynamic idea seeds ──────────────────────────────────────────────────────
 // Research-synthesized premises for generation, replacing the ceiling of a
-// purely hand-written seed pool. Type lives in seed-synthesis.ts (type-only
-// import; no runtime cycle).
+// purely hand-written seed pool. Type lives in types.ts.
 
-export async function getDynamicIdeaSeeds(agentId: string): Promise<import('./seed-synthesis').DynamicIdeaSeed[]> {
-  const stored = await kvGet<import('./seed-synthesis').DynamicIdeaSeed[]>(KEYS.agentDynamicSeeds(agentId));
+export async function getDynamicIdeaSeeds(agentId: string): Promise<DynamicIdeaSeed[]> {
+  const stored = await kvGet<DynamicIdeaSeed[]>(KEYS.agentDynamicSeeds(agentId));
   return Array.isArray(stored) ? stored : [];
 }
 
 export async function saveDynamicIdeaSeeds(
   agentId: string,
-  seeds: import('./seed-synthesis').DynamicIdeaSeed[],
+  seeds: DynamicIdeaSeed[],
 ): Promise<void> {
   await kvSet(KEYS.agentDynamicSeeds(agentId), seeds);
 }
@@ -2114,10 +2024,9 @@ export async function saveDynamicIdeaSeeds(
 export interface CronLogEntry {
   id: string;
   timestamp: string;
-  mentionsRefreshed: number;
   performanceTracked?: number;
   autopilotProcessed: number;
-  results: Array<{ agentId: string; action: string; reason: string; content?: string; repliesSent?: number; runId?: string }>;
+  results: Array<{ agentId: string; action: string; reason: string; content?: string; runId?: string }>;
 }
 
 const MAX_CRON_LOG_ENTRIES = 2000;
@@ -2278,7 +2187,7 @@ export async function getDraftExperiment(id: string): Promise<DraftExperiment | 
   return experiment ? normalizeDraftExperiment(experiment) : null;
 }
 
-export async function getDraftExperiments(agentId: string, limit = 100): Promise<DraftExperiment[]> {
+async function getDraftExperiments(agentId: string, limit = 100): Promise<DraftExperiment[]> {
   const ids = await kvLrange(KEYS.agentExperiments(agentId), 0, limit - 1);
   const experiments = await Promise.all(ids.map((id) => getDraftExperiment(String(id))));
   return experiments.filter((experiment): experiment is DraftExperiment => experiment !== null);
@@ -2530,39 +2439,6 @@ function dedupeById<T extends { id: string; createdAt?: string }>(items: T[], li
     .slice(0, limit);
 }
 
-export async function saveTrendOpportunities(agentId: string, opportunities: TrendOpportunity[]): Promise<TrendOpportunity[]> {
-  return withKeyLock(KEYS.agentTrendOpportunities(agentId), async () => {
-    const existing = await getTrendOpportunities(agentId, 50);
-    const merged = dedupeById([...opportunities, ...existing], 50);
-    await kvSet(KEYS.agentTrendOpportunities(agentId), merged);
-    return merged;
-  });
-}
-
-export async function getTrendOpportunities(agentId: string, limit = 20): Promise<TrendOpportunity[]> {
-  const data = await kvGet<TrendOpportunity[]>(KEYS.agentTrendOpportunities(agentId));
-  return (data || []).slice(0, limit);
-}
-
-export async function saveRelationshipOpportunities(agentId: string, opportunities: RelationshipOpportunity[]): Promise<RelationshipOpportunity[]> {
-  return withKeyLock(KEYS.agentRelationshipOpportunities(agentId), async () => {
-    const existing = await getRelationshipOpportunities(agentId, 50);
-    const merged = dedupeById([...opportunities, ...existing], 50)
-      .sort((a, b) => b.score - a.score || Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt));
-    await kvSet(KEYS.agentRelationshipOpportunities(agentId), merged);
-    return merged;
-  });
-}
-
-export async function getRelationshipOpportunities(agentId: string, limit = 20): Promise<RelationshipOpportunity[]> {
-  const data = await kvGet<RelationshipOpportunity[]>(KEYS.agentRelationshipOpportunities(agentId));
-  return (data || []).slice(0, limit);
-}
-
-export async function saveViralityPostmortem(agentId: string, postmortem: ViralityPostmortem): Promise<ViralityPostmortem[]> {
-  return saveViralityPostmortems(agentId, [postmortem]);
-}
-
 export async function saveViralityPostmortems(agentId: string, postmortems: ViralityPostmortem[]): Promise<ViralityPostmortem[]> {
   return withKeyLock(KEYS.agentViralityPostmortems(agentId), async () => {
     const existing = await getViralityPostmortems(agentId, 50);
@@ -2572,7 +2448,7 @@ export async function saveViralityPostmortems(agentId: string, postmortems: Vira
   });
 }
 
-export async function getViralityPostmortems(agentId: string, limit = 20): Promise<ViralityPostmortem[]> {
+async function getViralityPostmortems(agentId: string, limit = 20): Promise<ViralityPostmortem[]> {
   const data = await kvGet<ViralityPostmortem[]>(KEYS.agentViralityPostmortems(agentId));
   return (data || []).slice(0, limit);
 }
@@ -2658,147 +2534,12 @@ export async function getOrCreateUser(xUserId: string, username: string, name: s
     id: xUserId,
     username,
     name,
-    stripeCustomerId: null,
-    stripeSubscriptionId: null,
-    billingEmail: null,
-    billingStatus: 'free',
-    plan: 'free',
-    currentPeriodEnd: null,
-    billingVerifiedAt: null,
-    paidThrough: null,
-    lastPaidInvoiceId: null,
-    lastPaidInvoiceSubscriptionId: null,
-    lastPaidInvoiceAt: null,
-    lastPaidAmountCents: null,
-    lastPaidCurrency: null,
-    lastRefundedInvoiceId: null,
-    lastRefundedAt: null,
     createdAt: new Date().toISOString(),
   };
   await kvHset(KEYS.user(xUserId), user as unknown as Record<string, unknown>);
   await kvSadd(KEYS.userSet(), xUserId);
   await setUserUsernameIndex(user);
   return user;
-}
-
-export async function updateUser(xUserId: string, updates: Partial<User>): Promise<User> {
-  // Different Stripe events and profile requests can update the same user in
-  // separate instances. Merge the patch against the authoritative hash so an
-  // email refresh cannot restore billing fields from a cached pre-refund row.
-  const { merged, previousUsername } = await mutateStoredValue<User, { merged: User; previousUsername: string }>(
-    KEYS.user(xUserId),
-    (current) => {
-      if (!current) throw new Error(`User ${xUserId} not found`);
-      const merged = normalizeUser({ ...current, ...updates });
-      return { value: merged, result: { merged, previousUsername: normalizeUsername(current.username) } };
-    },
-    'hash',
-  );
-  await kvSadd(KEYS.userSet(), xUserId);
-  const nextUsername = normalizeUsername(merged.username);
-  if (previousUsername && previousUsername !== nextUsername) {
-    await kvDel(KEYS.userUsername(previousUsername));
-  }
-  await setUserUsernameIndex(merged);
-  return merged;
-}
-
-export async function linkStripeCustomerToUser(userId: string, customerId: string): Promise<void> {
-  await kvSet(KEYS.stripeCustomerUser(customerId), userId);
-}
-
-export async function getUserIdByStripeCustomer(customerId: string): Promise<string | null> {
-  return kvGet<string>(KEYS.stripeCustomerUser(customerId));
-}
-
-export async function linkStripeSubscriptionToUser(userId: string, subscriptionId: string): Promise<void> {
-  await kvSet(KEYS.stripeSubscriptionUser(subscriptionId), userId);
-}
-
-export async function getUserIdByStripeSubscription(subscriptionId: string): Promise<string | null> {
-  return kvGet<string>(KEYS.stripeSubscriptionUser(subscriptionId));
-}
-
-export async function unlinkStripeSubscription(subscriptionId: string): Promise<void> {
-  await kvDel(KEYS.stripeSubscriptionUser(subscriptionId));
-}
-
-const STRIPE_PROCESSING_TTL_SECONDS = 330;
-const STRIPE_COMPLETED_TTL_SECONDS = 90 * 24 * 60 * 60;
-const CLAIM_STRIPE_EVENT_SCRIPT = `-- clawfable:stripe-claim:v2
-if redis.call('EXISTS', KEYS[1]) == 1 then return 2 end
-local raw = redis.call('GET', KEYS[2])
-if raw then
-  local value = cjson.decode(raw)
-  if value.owner == ARGV[1] then return 1 end
-  return 0
-end
-redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3], 'NX')
-return 1
-`;
-const COMPLETE_STRIPE_EVENT_SCRIPT = `-- clawfable:stripe-complete:v2
-if redis.call('EXISTS', KEYS[1]) == 1 then return 1 end
-local raw = redis.call('GET', KEYS[2])
-if not raw or cjson.decode(raw).owner ~= ARGV[1] then return 0 end
-redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
-redis.call('DEL', KEYS[2])
-return 1
-`;
-
-export async function claimStripeWebhookEvent(eventId: string, owner = crypto.randomUUID()): Promise<{
-  status: 'claimed' | 'completed' | 'busy'; owner: string;
-}> {
-  const key = KEYS.stripeWebhookEvent(eventId);
-  const leaseKey = `${key}:processing`;
-  const lease = { owner, acquiredAt: new Date().toISOString() };
-  const client = await getKvClient();
-  let result: number;
-  if (client) {
-    result = Number(await withClientRetry(() => client.eval(CLAIM_STRIPE_EVENT_SCRIPT, [key, leaseKey], [
-      owner, JSON.stringify(lease), String(STRIPE_PROCESSING_TTL_SECONDS),
-    ])));
-  } else {
-    result = await withKeyLock(leaseKey, async () => {
-      isMemExpired(key); isMemExpired(leaseKey);
-      if (memStore.has(key)) return 2;
-      const existing = memStore.get(leaseKey) as typeof lease | undefined;
-      if (existing) return existing.owner === owner ? 1 : 0;
-      memStore.set(leaseKey, lease);
-      memExpiry.set(leaseKey, Date.now() + STRIPE_PROCESSING_TTL_SECONDS * 1000);
-      return 1;
-    });
-  }
-  invalidateAllNamespaces(key); invalidateAllNamespaces(leaseKey);
-  return { status: result === 1 ? 'claimed' : result === 2 ? 'completed' : 'busy', owner };
-}
-
-export async function completeStripeWebhookEvent(eventId: string, owner: string): Promise<boolean> {
-  const key = KEYS.stripeWebhookEvent(eventId);
-  const leaseKey = `${key}:processing`;
-  const receipt = { owner, completedAt: new Date().toISOString() };
-  const client = await getKvClient();
-  let completed: boolean;
-  if (client) {
-    completed = Number(await withClientRetry(() => client.eval(COMPLETE_STRIPE_EVENT_SCRIPT, [key, leaseKey], [
-      owner, JSON.stringify(receipt), String(STRIPE_COMPLETED_TTL_SECONDS),
-    ]))) === 1;
-  } else {
-    completed = await withKeyLock(leaseKey, async () => {
-      isMemExpired(key); isMemExpired(leaseKey);
-      if (memStore.has(key)) return true;
-      if ((memStore.get(leaseKey) as { owner?: string } | undefined)?.owner !== owner) return false;
-      memStore.set(key, receipt);
-      memExpiry.set(key, Date.now() + STRIPE_COMPLETED_TTL_SECONDS * 1000);
-      deleteMemKey(leaseKey);
-      return true;
-    });
-  }
-  invalidateAllNamespaces(key); invalidateAllNamespaces(leaseKey);
-  return completed;
-}
-
-export async function releaseStripeWebhookEvent(eventId: string, owner: string): Promise<boolean> {
-  return kvCompareObjectFieldAndDelete(`${KEYS.stripeWebhookEvent(eventId)}:processing`, 'owner', owner);
 }
 
 // ─── Session storage ─────────────────────────────────────────────────────────
@@ -2832,31 +2573,12 @@ export async function deleteSession(token: string): Promise<void> {
 
 // ─── User-agent mapping ──────────────────────────────────────────────────────
 
-export async function getUserAgentIds(userId: string): Promise<string[]> {
-  return kvSmembers(KEYS.userAgents(userId));
-}
-
-export async function getUserAgents(userId: string): Promise<Agent[]> {
-  const ids = await getUserAgentIds(userId);
-  if (ids.length === 0) return [];
-  const agents = await Promise.all(ids.map((id) => kvHgetall<Agent>(KEYS.agent(id))));
-  return agents
-    .filter((a): a is Agent => a !== null)
-    .map(normalizeId)
-    .sort(compareNewestRecordFirst);
-}
-
 export async function addAgentToUser(userId: string, agentId: string): Promise<void> {
   await kvSadd(KEYS.userAgents(userId), agentId);
   await kvSet(KEYS.agentOwner(agentId), userId);
 }
 
-export async function removeAgentFromUser(userId: string, agentId: string): Promise<void> {
-  await kvSrem(KEYS.userAgents(userId), agentId);
-  await kvDel(KEYS.agentOwner(agentId));
-}
-
-export async function removeAgentFromAllUsers(agentId: string): Promise<void> {
+async function removeAgentFromAllUsers(agentId: string): Promise<void> {
   const users = await getUsers();
   if (users.length > 0) {
     await Promise.all(users.map((user) => kvSrem(KEYS.userAgents(String(user.id)), String(agentId))));
@@ -2866,79 +2588,6 @@ export async function removeAgentFromAllUsers(agentId: string): Promise<void> {
 
 export async function getAgentOwnerId(agentId: string): Promise<string | null> {
   return kvGet<string>(KEYS.agentOwner(agentId));
-}
-
-// ─── Tweet job storage ──────────────────────────────────────────────────────
-
-export async function getJobs(agentId: string): Promise<TweetJob[]> {
-  const ids = await kvSmembers(KEYS.agentJobs(agentId));
-  if (ids.length === 0) return [];
-  const jobs = await Promise.all(ids.map((id) => kvHgetall<TweetJob>(KEYS.job(id))));
-  return jobs
-    .filter((j): j is TweetJob => j !== null)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-}
-
-export async function getJob(id: string): Promise<TweetJob | null> {
-  return kvHgetall<TweetJob>(KEYS.job(id));
-}
-
-export async function createJob(data: CreateTweetJobInput): Promise<TweetJob> {
-  const counter = await kvIncr(KEYS.counterJob());
-  const id = String(counter);
-  const job: TweetJob = {
-    id,
-    agentId: data.agentId,
-    name: data.name,
-    description: data.description,
-    schedule: data.schedule,
-    postsPerRun: data.postsPerRun,
-    topics: data.topics,
-    formats: data.formats,
-    enabled: data.enabled,
-    lastRunAt: null,
-    totalPosted: 0,
-    createdAt: new Date().toISOString(),
-    source: data.source,
-  };
-  await kvHset(KEYS.job(id), job as unknown as Record<string, unknown>);
-  await kvSadd(KEYS.agentJobs(data.agentId), id);
-  return job;
-}
-
-export async function updateJob(id: string, data: UpdateTweetJobInput): Promise<TweetJob> {
-  const existing = await getJob(id);
-  if (!existing) throw new Error(`Job ${id} not found`);
-  const updated = { ...existing, ...data };
-  await kvHset(KEYS.job(id), updated as unknown as Record<string, unknown>);
-  return updated;
-}
-
-export async function deleteJob(id: string): Promise<void> {
-  const job = await getJob(id);
-  if (!job) return;
-  await kvDel(KEYS.job(id));
-  await kvSrem(KEYS.agentJobs(job.agentId), id);
-}
-
-// ─── Wizard data storage ────────────────────────────────────────────────────
-
-export async function saveWizardData(agentId: string, data: WizardData): Promise<void> {
-  await kvSet(KEYS.agentWizard(agentId), data);
-}
-
-export async function getWizardData(agentId: string): Promise<WizardData | null> {
-  return kvGet<WizardData>(KEYS.agentWizard(agentId));
-}
-
-// ─── Style signals storage ──────────────────────────────────────────────────
-
-export async function saveStyleSignals(agentId: string, signals: StyleSignals): Promise<void> {
-  await kvSet(KEYS.agentStyle(agentId), signals);
-}
-
-export async function getStyleSignals(agentId: string): Promise<StyleSignals | null> {
-  return kvGet<StyleSignals>(KEYS.agentStyle(agentId));
 }
 
 // ─── Feedback storage ───────────────────────────────────────────────────────
@@ -3042,64 +2691,6 @@ export async function getOutcomeEvents(agentId: string, limit = 100): Promise<Ou
 export async function getIdeaAtoms(agentId: string, limit = 40): Promise<IdeaAtom[]> {
   const data = await kvGet<IdeaAtom[]>(KEYS.agentIdeaAtoms(agentId));
   return (data ?? []).slice(0, limit);
-}
-
-export async function getProductFacts(options: { includeExpired?: boolean; now?: Date } = {}): Promise<ProductFact[]> {
-  const stored = await kvGet<Array<ProductFact & { familyId?: string }>>(KEYS.productFacts());
-  const now = (options.now || new Date()).getTime();
-  const facts = (stored ?? [])
-    .filter((fact) => fact.schemaVersion === 2)
-    .map((fact) => ({ ...fact, familyId: fact.familyId || fact.id }))
-    .sort((left, right) => right.version - left.version || Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
-  if (options.includeExpired) return facts;
-
-  const latestByFamily = new Map<string, ProductFact>();
-  for (const fact of facts) {
-    if (!latestByFamily.has(fact.familyId)) latestByFamily.set(fact.familyId, fact);
-  }
-  return [...latestByFamily.values()]
-    .filter((fact) => fact.active && Number.isFinite(Date.parse(fact.expiresAt)) && Date.parse(fact.expiresAt) > now)
-    .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
-}
-
-export async function upsertProductFact(input: {
-  id?: string;
-  statement: string;
-  provenanceUrl: string;
-  provenanceLabel: string;
-  verifiedByUserId: string;
-  verifiedAt: string;
-  expiresAt: string;
-  active?: boolean;
-}): Promise<ProductFact> {
-  return withKeyLock(KEYS.productFacts(), async () => {
-    const existingFacts = await getProductFacts({ includeExpired: true });
-    const existing = input.id ? existingFacts.find((fact) => (
-      fact.id === String(input.id) || fact.familyId === String(input.id)
-    )) : null;
-    const now = new Date().toISOString();
-    const familyId = existing?.familyId || String(await kvIncr(KEYS.counterProductFact()));
-    const version = (existing?.version || 0) + 1;
-    const id = `${familyId}:v${version}`;
-    const fact: ProductFact = {
-      schemaVersion: 2,
-      id,
-      familyId,
-      statement: input.statement.replace(/\s+/g, ' ').trim(),
-      provenanceUrl: input.provenanceUrl.trim(),
-      provenanceLabel: input.provenanceLabel.replace(/\s+/g, ' ').trim(),
-      verifiedByUserId: String(input.verifiedByUserId),
-      verifiedAt: input.verifiedAt,
-      expiresAt: input.expiresAt,
-      version,
-      active: input.active ?? true,
-      createdAt: now,
-      updatedAt: now,
-    };
-    const next = [fact, ...existingFacts.filter((entry) => entry.id !== id)].slice(0, 200);
-    await kvSet(KEYS.productFacts(), next);
-    return fact;
-  });
 }
 
 // ─── Evidence-to-idea generation V2 ────────────────────────────────────────
@@ -3562,74 +3153,6 @@ export async function saveMetricAvailability(agentId: string, availability: Metr
   return availability;
 }
 
-function normalizeRelationshipHandle(handle: string | null | undefined): string | null {
-  const normalized = normalizeUsername(handle || '');
-  return normalized || null;
-}
-
-export async function upsertRelationshipProfile(
-  agentId: string,
-  input: {
-    handle: string;
-    displayName?: string | null;
-    mentionId?: string | null;
-    topic?: string | null;
-    outcome?: RelationshipProfile['lastOutcome'];
-    replied?: boolean;
-    rejected?: boolean;
-    cooldownMins?: number;
-    doNotReply?: boolean;
-  }
-): Promise<RelationshipProfile | null> {
-  const handle = normalizeRelationshipHandle(input.handle);
-  if (!handle) return null;
-  return withKeyLock(KEYS.agentRelationshipProfiles(agentId), async () => {
-    const profiles = await getRelationshipProfiles(agentId, 250);
-    const existing = profiles.find((profile) => profile.handle.toLowerCase() === handle.toLowerCase());
-    const now = new Date().toISOString();
-    const topics = [...new Set([
-      ...(existing?.topics || []),
-      ...(input.topic ? [input.topic.slice(0, 80)] : []),
-    ])].slice(-8);
-    const interactions = (existing?.interactions || 0) + 1;
-    const repliesSent = (existing?.repliesSent || 0) + (input.replied ? 1 : 0);
-    const repliesRejected = (existing?.repliesRejected || 0) + (input.rejected ? 1 : 0);
-    const relationshipScore = Math.max(0, Math.min(1,
-      (existing?.relationshipScore ?? 0.2)
-      + (input.replied ? 0.08 : 0.02)
-      - (input.rejected ? 0.06 : 0)
-      + Math.min(0.2, interactions * 0.01)
-    ));
-    const cooldownUntil = input.cooldownMins
-      ? new Date(Date.now() + input.cooldownMins * 60 * 1000).toISOString()
-      : existing?.cooldownUntil || null;
-    const profile: RelationshipProfile = {
-      handle,
-      agentId,
-      displayName: input.displayName ?? existing?.displayName ?? null,
-      lastMentionId: input.mentionId ?? existing?.lastMentionId ?? null,
-      lastInteractionAt: now,
-      topics,
-      relationshipScore: Number(relationshipScore.toFixed(3)),
-      interactions,
-      repliesSent,
-      repliesRejected,
-      cooldownUntil,
-      doNotReply: input.doNotReply ?? existing?.doNotReply ?? false,
-      lastOutcome: input.outcome ?? existing?.lastOutcome ?? null,
-      updatedAt: now,
-    };
-    const rest = profiles.filter((item) => item.handle.toLowerCase() !== handle.toLowerCase());
-    await kvSet(KEYS.agentRelationshipProfiles(agentId), [profile, ...rest].slice(0, 250));
-    return profile;
-  });
-}
-
-export async function getRelationshipProfiles(agentId: string, limit = 100): Promise<RelationshipProfile[]> {
-  const data = await kvGet<RelationshipProfile[]>(KEYS.agentRelationshipProfiles(agentId));
-  return (data ?? []).slice(0, limit);
-}
-
 // Unique signal types collapse to one entry per tweet, so their id is stable.
 // Every other type may legitimately repeat for the same tweet (taste hints,
 // calibration edits), so each emission gets its own id and its own outcome event.
@@ -3693,82 +3216,6 @@ export async function getLearningSignals(agentId: string, limit = 200): Promise<
   return (data ?? []).slice(0, limit);
 }
 
-// ─── Conversation history ────────────────────────────────────────────────────
-
-export interface ConversationTurn {
-  role: 'them' | 'us';
-  author: string;
-  content: string;
-  tweetId: string;
-}
-
-const CONVERSATION_REPLY_FORMATS = new Set([
-  'auto_reply',
-  'auto_reply_high_value',
-]);
-
-export async function getConversationHistory(
-  agentId: string,
-  conversationId: string,
-  maxTurns = 5,
-): Promise<ConversationTurn[]> {
-  if (!conversationId) return [];
-
-  // Recent conversation context is enough for reply generation and avoids
-  // scanning very large historical mention archives on busy accounts.
-  const mentions = await getRecentMentions(agentId, 1000);
-
-  // Filter to same conversation
-  const inConvo = mentions.filter(
-    (m) => m.conversationId && String(m.conversationId) === String(conversationId)
-  );
-
-  // Get our replies from the post log
-  const postLog = await getPostLog(agentId, 100);
-  const ourReplies = postLog.filter(
-    (e) => (e.action === 'posted' || e.action === 'replied' || !e.action) && CONVERSATION_REPLY_FORMATS.has(e.format) && e.content
-  );
-
-  // Build conversation turns sorted by time
-  const turns: Array<ConversationTurn & { ts: number }> = [];
-
-  for (const m of inConvo) {
-    turns.push({
-      role: 'them',
-      author: m.authorHandle,
-      content: m.content,
-      tweetId: String(m.tweetId || ''),
-      ts: new Date(m.createdAt).getTime(),
-    });
-  }
-
-  // Match our replies to mentions in this conversation
-  const inConvoByTweetId = new Map(
-    inConvo
-      .map((mention) => [String(mention.tweetId || ''), mention] as const)
-      .filter(([tweetId]) => tweetId.length > 0)
-  );
-  for (const reply of ourReplies) {
-    const replyTargetId = String(reply.tweetId || '');
-    const matchedMention = replyTargetId
-      ? inConvoByTweetId.get(replyTargetId)
-      : inConvo.find((m) => reply.topic?.includes(String(m.authorHandle)) && reply.xTweetId);
-    if (matchedMention) {
-      turns.push({
-        role: 'us',
-        author: 'agent',
-        content: reply.content,
-        tweetId: reply.xTweetId || '',
-        ts: new Date(reply.postedAt).getTime(),
-      });
-    }
-  }
-
-  // Sort by time, take last N turns
-  turns.sort((a, b) => a.ts - b.ts);
-  return turns.slice(-maxTurns).map(({ role, author, content, tweetId }) => ({ role, author, content, tweetId }));
-}
-
 // ─── Soul backup storage ────────────────────────────────────────────────────
 
 export async function saveSoulBackup(agentId: string, soulMd: string): Promise<void> {
@@ -3792,58 +3239,6 @@ export async function pushSoulVersion(agentId: string, soulMd: string, reason: s
 export async function getSoulVersions(agentId: string): Promise<SoulVersion[]> {
   const raw = await kvLrange(KEYS.agentSoulVersions(agentId), 0, MAX_SOUL_VERSIONS - 1);
   return raw.map((s) => parseListEntry<SoulVersion>(s)).filter((e): e is SoulVersion => e !== null);
-}
-
-// ─── Funnel event storage ───────────────────────────────────────────────────
-
-export async function logFunnelEvent(agentId: string, event: string, meta?: Record<string, unknown>): Promise<void> {
-  const entry: FunnelEvent = { event, ts: new Date().toISOString(), meta };
-  await kvLpush(KEYS.agentEvents(agentId), JSON.stringify(entry));
-}
-
-export async function getFunnelEvents(agentId: string, limit = 100): Promise<FunnelEvent[]> {
-  const raw = await kvLrange(KEYS.agentEvents(agentId), 0, limit - 1);
-  return raw.map((s) => parseListEntry<FunnelEvent>(s)).filter((e): e is FunnelEvent => e !== null);
-}
-
-/** Milestone names in funnel order. */
-const FUNNEL_MILESTONES = ['wizard_start', 'wizard_soul_complete', 'preview_approve', 'first_post', 'tenth_post'] as const;
-
-export interface FunnelSummary {
-  milestones: Array<{ event: string; reached: boolean; ts: string | null }>;
-  currentStage: string;
-  completionPct: number;
-}
-
-export function computeFunnelSummary(events: FunnelEvent[]): FunnelSummary {
-  const eventMap = new Map<string, string>(); // event -> earliest ts
-  for (const e of events) {
-    if (!eventMap.has(e.event)) {
-      eventMap.set(e.event, e.ts);
-    }
-  }
-
-  const milestones = FUNNEL_MILESTONES.map((event) => ({
-    event,
-    reached: eventMap.has(event),
-    ts: eventMap.get(event) ?? null,
-  }));
-
-  // Current stage = last reached milestone, or 'not_started'
-  let currentStage = 'not_started';
-  let reached = 0;
-  for (const m of milestones) {
-    if (m.reached) {
-      currentStage = m.event;
-      reached++;
-    }
-  }
-
-  return {
-    milestones,
-    currentStage,
-    completionPct: Math.round((reached / FUNNEL_MILESTONES.length) * 100),
-  };
 }
 
 // ─── Voice coaching chat + directives ────────────────────────────────────
@@ -4005,13 +3400,6 @@ export interface TrendingCacheSnapshot {
   isFresh: boolean;
 }
 
-interface BrowserPairingChallenge {
-  challenge: string;
-  ownerUserId: string;
-  createdAt: string;
-  expiresAt: string;
-}
-
 const TRENDING_CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 export async function getTrendingCacheSnapshot(agentId: string): Promise<TrendingCacheSnapshot | null> {
@@ -4082,225 +3470,6 @@ export async function releaseTopicIntelligenceLock(agentId: string, owner: strin
     'owner',
     owner,
   );
-}
-
-// ─── Engagement sessions ────────────────────────────────────────────────────
-
-function normalizeEngagementSession(session: EngagementSession): EngagementSession {
-  return {
-    ...session,
-    id: String(session.id),
-    machineLabel: session.machineLabel ?? null,
-    approvedAt: session.approvedAt ?? null,
-    startedAt: session.startedAt ?? null,
-    completedAt: session.completedAt ?? null,
-    abortedAt: session.abortedAt ?? null,
-    lastError: session.lastError ?? null,
-    actions: Array.isArray(session.actions)
-      ? session.actions.map((action) => ({
-          ...action,
-          id: String(action.id),
-          draft: action.draft ? {
-            ...action.draft,
-            tweetId: String(action.draft.tweetId),
-            updatedAt: action.draft.updatedAt,
-          } : null,
-          resultTweetId: action.resultTweetId ? String(action.resultTweetId) : null,
-          resultTweetUrl: action.resultTweetUrl ?? null,
-          proof: action.proof ? {
-            ...action.proof,
-            localPath: action.proof.localPath ?? null,
-            note: action.proof.note ?? null,
-          } : null,
-          failureReason: action.failureReason ?? null,
-          startedAt: action.startedAt ?? null,
-          completedAt: action.completedAt ?? null,
-          candidate: {
-            ...action.candidate,
-            id: String(action.candidate.id),
-            agentId: String(action.candidate.agentId),
-            tweetId: String(action.candidate.tweetId),
-            tweetUrl: action.candidate.tweetUrl,
-            authorId: action.candidate.authorId ? String(action.candidate.authorId) : null,
-            authorName: action.candidate.authorName ?? null,
-            topic: action.candidate.topic ?? null,
-          },
-        }))
-      : [],
-  };
-}
-
-export async function getEngagementSession(id: string): Promise<EngagementSession | null> {
-  const session = await kvGet<EngagementSession>(KEYS.engagementSession(id));
-  return session ? normalizeEngagementSession(session) : null;
-}
-
-export async function listEngagementSessions(agentId: string, limit = 10): Promise<EngagementSession[]> {
-  const ids = await kvLrange(KEYS.agentEngagementSessions(agentId), 0, limit - 1);
-  const sessions = await Promise.all(ids.map((id) => getEngagementSession(String(id))));
-  return sessions
-    .filter((session): session is EngagementSession => session !== null)
-    .sort(compareNewestRecordFirst);
-}
-
-export async function getActiveEngagementSession(agentId: string): Promise<EngagementSession | null> {
-  const sessions = await listEngagementSessions(agentId, 20);
-  return sessions.find((session) => ['draft', 'approved', 'running'].includes(session.state)) ?? null;
-}
-
-export async function getDraftEngagementSession(agentId: string): Promise<EngagementSession | null> {
-  const sessions = await listEngagementSessions(agentId, 20);
-  return sessions.find((session) => session.state === 'draft') ?? null;
-}
-
-export async function saveEngagementSession(session: EngagementSession): Promise<EngagementSession> {
-  const normalized = normalizeEngagementSession({
-    ...session,
-    updatedAt: new Date().toISOString(),
-  });
-  await kvSet(KEYS.engagementSession(normalized.id), normalized);
-  return normalized;
-}
-
-export async function createEngagementSession(session: Omit<EngagementSession, 'id' | 'createdAt' | 'updatedAt'>): Promise<EngagementSession> {
-  const counter = await kvIncr(KEYS.counterEngagementSession());
-  const now = new Date().toISOString();
-  const created = normalizeEngagementSession({
-    ...session,
-    id: `engage-${counter}`,
-    createdAt: now,
-    updatedAt: now,
-  });
-  await kvSet(KEYS.engagementSession(created.id), created);
-  await kvLpush(KEYS.agentEngagementSessions(created.agentId), created.id);
-  return created;
-}
-
-export async function updateEngagementSession(
-  id: string,
-  updates: Partial<Omit<EngagementSession, 'id' | 'agentId' | 'createdAt'>>
-): Promise<EngagementSession> {
-  const existing = await getEngagementSession(id);
-  if (!existing) throw new Error(`Engagement session ${id} not found`);
-  const updated = normalizeEngagementSession({
-    ...existing,
-    ...updates,
-    id: existing.id,
-    agentId: existing.agentId,
-    createdAt: existing.createdAt,
-    updatedAt: new Date().toISOString(),
-  });
-  await kvSet(KEYS.engagementSession(id), updated);
-  return updated;
-}
-
-// ─── Browser companion pairings ─────────────────────────────────────────────
-
-function normalizeBrowserCompanionPairing(pairing: BrowserCompanionPairing): BrowserCompanionPairing {
-  return {
-    ...pairing,
-    id: String(pairing.id),
-    ownerUserId: String(pairing.ownerUserId),
-    token: String(pairing.token),
-    machineLabel: pairing.machineLabel,
-    currentAgentId: pairing.currentAgentId ? String(pairing.currentAgentId) : null,
-    currentAgentHandle: pairing.currentAgentHandle ?? null,
-    lastHeartbeatAt: pairing.lastHeartbeatAt ?? null,
-    expiresAt: pairing.expiresAt ?? null,
-  };
-}
-
-export async function createBrowserCompanionPairingChallenge(ownerUserId: string, ttlMinutes = 10): Promise<BrowserPairingChallenge> {
-  const challenge = crypto.randomUUID();
-  const createdAt = new Date().toISOString();
-  const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000).toISOString();
-  const record: BrowserPairingChallenge = {
-    challenge,
-    ownerUserId: String(ownerUserId),
-    createdAt,
-    expiresAt,
-  };
-  await kvSet(KEYS.browserPairingChallenge(challenge), record);
-  return record;
-}
-
-export async function consumeBrowserCompanionPairingChallenge(challenge: string): Promise<BrowserPairingChallenge | null> {
-  const record = await kvGet<BrowserPairingChallenge>(KEYS.browserPairingChallenge(challenge));
-  if (!record) return null;
-  await kvDel(KEYS.browserPairingChallenge(challenge));
-  if (new Date(record.expiresAt).getTime() < Date.now()) return null;
-  return record;
-}
-
-export async function getBrowserCompanionPairing(id: string): Promise<BrowserCompanionPairing | null> {
-  const pairing = await kvGet<BrowserCompanionPairing>(KEYS.browserPairing(id));
-  return pairing ? normalizeBrowserCompanionPairing(pairing) : null;
-}
-
-export async function getBrowserCompanionPairingByToken(token: string): Promise<BrowserCompanionPairing | null> {
-  const pairingId = await kvGet<string>(KEYS.browserPairingByToken(token));
-  if (!pairingId) return null;
-  return getBrowserCompanionPairing(String(pairingId));
-}
-
-export async function listBrowserCompanionPairingsForUser(ownerUserId: string): Promise<BrowserCompanionPairing[]> {
-  const ids = await kvSmembers(KEYS.userBrowserPairings(ownerUserId));
-  const pairings = await Promise.all(ids.map((id) => getBrowserCompanionPairing(String(id))));
-  return pairings
-    .filter((pairing): pairing is BrowserCompanionPairing => pairing !== null)
-    .sort(compareNewestRecordFirst);
-}
-
-export async function getLatestBrowserCompanionPairingForUser(ownerUserId: string): Promise<BrowserCompanionPairing | null> {
-  const pairings = await listBrowserCompanionPairingsForUser(ownerUserId);
-  return pairings[0] ?? null;
-}
-
-export async function createBrowserCompanionPairing(
-  ownerUserId: string,
-  machineLabel: string,
-  ttlHours = 24 * 7
-): Promise<BrowserCompanionPairing> {
-  const counter = await kvIncr(KEYS.counterBrowserPairing());
-  const id = `pair-${counter}`;
-  const token = crypto.randomUUID();
-  const now = new Date().toISOString();
-  const pairing = normalizeBrowserCompanionPairing({
-    id,
-    ownerUserId: String(ownerUserId),
-    machineLabel,
-    token,
-    status: 'active',
-    currentAgentId: null,
-    currentAgentHandle: null,
-    createdAt: now,
-    updatedAt: now,
-    lastHeartbeatAt: now,
-    expiresAt: new Date(Date.now() + ttlHours * 60 * 60 * 1000).toISOString(),
-  });
-  await kvSet(KEYS.browserPairing(id), pairing);
-  await kvSet(KEYS.browserPairingByToken(token), id);
-  await kvSadd(KEYS.userBrowserPairings(ownerUserId), id);
-  return pairing;
-}
-
-export async function updateBrowserCompanionPairing(
-  id: string,
-  updates: Partial<Omit<BrowserCompanionPairing, 'id' | 'ownerUserId' | 'createdAt' | 'token'>>
-): Promise<BrowserCompanionPairing> {
-  const existing = await getBrowserCompanionPairing(id);
-  if (!existing) throw new Error(`Browser companion pairing ${id} not found`);
-  const updated = normalizeBrowserCompanionPairing({
-    ...existing,
-    ...updates,
-    id: existing.id,
-    ownerUserId: existing.ownerUserId,
-    createdAt: existing.createdAt,
-    token: existing.token,
-    updatedAt: new Date().toISOString(),
-  });
-  await kvSet(KEYS.browserPairing(id), updated);
-  return updated;
 }
 
 // ─── Rate limiting ──────────────────────────────────────────────────────────

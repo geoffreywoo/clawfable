@@ -14,7 +14,7 @@ import type { TrendingTopic } from '@/lib/trending';
 import { readJsonObjectBody, validateGenerationRequest } from '@/lib/request-validation';
 import { createTweetFromGeneratedCandidate } from '@/lib/tweet-persistence';
 import { generatePublishingBatchV2 } from '@/lib/publishing-v2';
-import { getAgentAutomationEntitlement } from '@/lib/automation-entitlement';
+import { AutomationEntitlementError, assertAgentAutomationEntitlement, entitlementErrorResponse } from '@/lib/automation-entitlement';
 
 // POST /api/agents/[id]/generate-tweet
 export async function POST(
@@ -50,13 +50,7 @@ export async function POST(
     if (!allowed) {
       return NextResponse.json({ error: 'Rate limit exceeded. Try again later.' }, { status: 429 });
     }
-    const entitlement = await getAgentAutomationEntitlement(id, { agent });
-    if (!entitlement.eligible && !(await checkRateLimit(id, 'unpaid_preview_generation', 5))) {
-      return NextResponse.json({ error: 'Free preview limit reached. Try again later.' }, { status: 429 });
-    }
-    // Free previews are clamped to two drafts (mirrors protocol/generate) and
-    // flagged with previewLimited instead of rejecting the first batch outright.
-    const previewLimited = !entitlement.eligible;
+    const entitlement = await assertAgentAutomationEntitlement(id, { agent });
 
     if (isPreviewRequest) {
       const analysis = await getAnalysis(id);
@@ -74,8 +68,7 @@ export async function POST(
         return NextResponse.json({ error: 'Preview tweet not found' }, { status: 404 });
       }
 
-      const requestedCount = batchCount ?? 1;
-      const previewCount = previewLimited ? Math.min(requestedCount, 2) : requestedCount;
+      const previewCount = batchCount ?? 1;
       const cachedTrending = await getTrendingCache(id);
       const trending = Array.isArray(cachedTrending) ? cachedTrending as TrendingTopic[] : null;
       const batch = await generatePublishingBatchV2({
@@ -114,7 +107,7 @@ export async function POST(
         : existingPreviewTweets.map((tweet) => tweet.id);
       await Promise.all(stalePreviewIds.map((tweetId) => deleteTweet(tweetId)));
 
-      return NextResponse.json({ tweets, previewLimited });
+      return NextResponse.json({ tweets });
     }
 
     const analysis = await getAnalysis(id);
@@ -143,7 +136,7 @@ export async function POST(
         signals,
         trending: null,
         modelStack: resolvePublishingV2ModelStacks(agent.handle).activeStack,
-        mode: entitlement.eligible ? 'manual' : 'preview',
+        mode: 'manual',
         entitlement,
       });
       if (batch.length > 0) {
@@ -153,16 +146,19 @@ export async function POST(
           return NextResponse.json({ error: generationIssue }, { status: 502 });
         }
         const tweet = await createTweetFromGeneratedCandidate(id, item, {
-          status: entitlement.eligible ? 'draft' : 'preview',
+          status: 'draft',
           topic: topicContext,
         });
-        return NextResponse.json({ ...tweet, previewLimited: !entitlement.eligible });
+        return NextResponse.json(tweet);
       }
       return NextResponse.json({ error: 'No draft cleared the evidence, originality, and voice gates.' }, { status: 422 });
     }
 
     return NextResponse.json({ error: 'Run account analysis before generating V2 drafts.' }, { status: 400 });
   } catch (err) {
+    if (err instanceof AutomationEntitlementError) {
+      return NextResponse.json(entitlementErrorResponse(err), { status: err.status });
+    }
     try { return handleAuthError(err); } catch {}
     const message = err instanceof Error ? err.message : 'Failed to generate tweet';
     console.error('generate-tweet error:', err);

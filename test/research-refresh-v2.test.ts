@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   replaceLegacySemanticBackfillBlocks: vi.fn(),
   getFeedback: vi.fn(),
   getLearnings: vi.fn(),
+  getLearningSignals: vi.fn(),
   getPerformanceHistory: vi.fn(),
   getProtocolSettings: vi.fn().mockResolvedValue({}),
   getResearchAgenda: vi.fn(),
@@ -39,6 +40,7 @@ vi.mock('@/lib/kv-storage', () => ({
   replaceLegacySemanticBackfillBlocks: mocks.replaceLegacySemanticBackfillBlocks,
   getFeedback: mocks.getFeedback,
   getLearnings: mocks.getLearnings,
+  getLearningSignals: mocks.getLearningSignals,
   getPerformanceHistory: mocks.getPerformanceHistory,
   getProtocolSettings: mocks.getProtocolSettings,
   getResearchAgenda: mocks.getResearchAgenda,
@@ -122,6 +124,7 @@ describe('research refresh orchestration', () => {
     mocks.getResearchRefreshState.mockResolvedValue(null);
     mocks.getResearchAgenda.mockResolvedValue(agenda);
     mocks.getLearnings.mockResolvedValue(null);
+    mocks.getLearningSignals.mockResolvedValue([]);
     mocks.getPerformanceHistory.mockResolvedValue([]);
     mocks.getFeedback.mockResolvedValue([]);
     mocks.getTweets.mockResolvedValue([]);

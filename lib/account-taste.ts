@@ -61,12 +61,12 @@ export interface AutonomousQueueTasteOptions {
   technicalLane?: boolean;
 }
 
+import { isPrimaryOwnerHandle } from './primary-account';
 type DomainDictionary = {
   label: string;
   terms: string[];
 };
 
-const GEOFFREY_HANDLES = new Set(['geoffwoo', 'geoffreywoo']);
 export const GEOFFREY_MAX_ORIGINAL_POSTS_PER_DAY = 5;
 
 const DOMAIN_TERMS: DomainDictionary[] = [
@@ -554,36 +554,45 @@ function rejectedDraftSimilarity(
 }
 
 function nativeStyleVector(content: string): number[] {
-  const lines = nonEmptyLines(content);
-  const words = normalizeText(content).match(/[a-z0-9]+(?:'[a-z0-9]+)?/g) || [];
+  // Normalize smart typography, URLs, and @handles so clean drafts are scored
+  // on prose cadence/diction rather than missing links, mentions, or ASCII quotes.
+  const prose = content
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/(?:^|\s)@\w+/g, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+  const lines = nonEmptyLines(prose);
+  const words = normalizeText(prose).match(/[a-z0-9]+(?:'[a-z0-9]+)?/g) || [];
   const avgLineLength = lines.length > 0 ? lines.reduce((sum, line) => sum + line.length, 0) / lines.length : 0;
   const shortLineRatio = lines.length > 0 ? lines.filter((line) => line.length <= 42).length / lines.length : 0;
-  const contractions = (content.match(/\b(?:ain'?t|can'?t|don'?t|doesn'?t|isn'?t|you'?re|we'?re|i'?m|i'?ve|won'?t|cuz|just cuz)\b/gi) || []).length;
-  const slang = (content.match(/\b(?:bro|lol|insane|savage|bullshit(?:ter)?|autists?|peons?|uncouth|ain'?t|cuz)\b/gi) || []).length;
-  const informalMarkers = (content.match(/\b(?:def|jus|y'?all|cuz|ppl|obv|gonna|wanna|kinda|co cooking|come on)\b/gi) || []).length;
-  const intensifiers = (content.match(/\b(?:actually|super|obviously|really|way|best in the world|hard)\b/gi) || []).length;
-  const modalClaims = (content.match(/\b(?:should|will|can|must|might|would)\b/gi) || []).length;
+  const contractions = (prose.match(/\b(?:ain'?t|can'?t|don'?t|doesn'?t|isn'?t|you'?re|we'?re|i'?m|i'?ve|won'?t|cuz|just cuz)\b/gi) || []).length;
+  const slang = (prose.match(/\b(?:bro|lol|insane|savage|bullshit(?:ter)?|autists?|peons?|uncouth|ain'?t|cuz)\b/gi) || []).length;
+  const informalMarkers = (prose.match(/\b(?:def|jus|y'?all|cuz|ppl|obv|gonna|wanna|kinda|co cooking|come on)\b/gi) || []).length;
+  const intensifiers = (prose.match(/\b(?:actually|super|obviously|really|way|best in the world|hard)\b/gi) || []).length;
+  const modalClaims = (prose.match(/\b(?:should|will|can|must|might|would)\b/gi) || []).length;
   const listLines = lines.filter((line) => /^[-*]\s+/.test(line)).length;
 
   return [
     clamp(avgLineLength / 180),
     clamp(lines.length / 8),
     shortLineRatio,
-    /^[a-z]/.test(firstLine(content)) ? 1 : 0,
-    clamp((content.match(/@\w+/g) || []).length / 3),
-    /https?:\/\//i.test(content) ? 1 : 0,
-    /[^\u0000-\u007f]/.test(content) ? 1 : 0,
+    /^[a-z]/.test(firstLine(prose)) ? 1 : 0,
+    0,
+    0,
+    /[^\u0000-\u007f]/.test(prose) ? 1 : 0,
     clamp((contractions + slang) / 3),
     clamp((words.filter((word) => ['i', 'we', 'my', 'our'].includes(word)).length) / 4),
     clamp((words.filter((word) => ['you', 'your', 'youre'].includes(word)).length) / 4),
     clamp(listLines / 4),
-    content.includes('?') ? 1 : 0,
-    content.includes('!') ? 1 : 0,
-    content.includes(':') ? 1 : 0,
+    prose.includes('?') ? 1 : 0,
+    prose.includes('!') ? 1 : 0,
+    prose.includes(':') ? 1 : 0,
     clamp(informalMarkers / 3),
     clamp(intensifiers / 3),
     clamp(modalClaims / 3),
-    /\([^)]{2,80}\)/.test(content) ? 1 : 0,
+    /\([^)]{2,80}\)/.test(prose) ? 1 : 0,
   ];
 }
 
@@ -855,7 +864,7 @@ function assessCasualStartupRegister(
 }
 
 export function isGeoffreyAccount(handle?: string | null): boolean {
-  return GEOFFREY_HANDLES.has(normalizeHandle(handle));
+  return isPrimaryOwnerHandle(handle);
 }
 
 export function isGeoffreyVoiceProfile(voiceProfile?: VoiceProfile | null): boolean {
@@ -1110,33 +1119,6 @@ export function getAutonomousQueueTasteIssue({
 
 export const GEOFFREY_AI_HORIZON_POLICY_VERSION = 'geoffrey-ai-horizon-9';
 
-export function buildGeoffreyNativeGenerationBrief(): string {
-  return `## GEOFFREY-NATIVE WRITING BRIEF
-Write the thought Geoffrey would send to one smart founder or investor, then stop.
-- Start with the reaction, bet, or question. Do not introduce the industry or teach the reader the topic.
-- The subject can be a company, product, founder, market, person, institution, cultural behavior, competition, or frontier technology. Do not force every subject into manufacturing or supply-chain language.
-- Privately identify the concrete object and tension: who is doing what, what changed, or what revealed preference matters. The final post may leave the consequence implicit when a smart reader will get it.
-- For a technical subject, use at most one technical fact. For culture, markets, or founder behavior, use one specific event, incentive, behavior, or contradiction instead.
-- Random sports and competitive-sports subjects are outside @geoffwoo's current topic policy. Betr and Kings League are the only exception, and only when portfolioCompanyContext is present and the post is about the company, product, format, distribution, audience, economics, brand, or growth. Never write about games, athletes, players, scores, matchups, or picks.
-- For AI and robotics, begin from what frontier builders already believe and deploy, then make a judgment whose substance is 6-12 months ahead. Never present a current frontier behavior, shipped capability, consensus valuation, or industrial pilot as a future milestone.
-- Geoffrey's current baseline treats OpenAI at trillion scale, coding agents on frontier work, robots in factories, one agent-built unicorn, and one AI model obviating one startup team as unsurprising. The post needs a materially more aggressive scale, speed, or organizational, economic, capital, labor, software, power, or cultural consequence.
-- AI spice must live in the belief itself. A larger valuation number, loud adjective, or trailing "i'd put my own money on it" does not make a baseline take aggressive.
-- Across a batch, mix direct present-tense conviction, real questions, company or product calls, and occasional aggressive forecasts. Being ahead is the idea, not a requirement to print "within N months" in every post.
-- When a post is explicitly timed, ground it in a named actor, threshold behavior, observable curve, sourced mechanism, or explicitly subjective number. A forecast horizon does not license an invented headcount, multiplier, rate, market size, or benchmark.
-- Think in nonlinear capability, cost, reliability, fleet-data, and adoption curves privately. Put a mechanism or second-order consequence in the post only when it makes the actual judgment sharper.
-- Never expose the planning rubric as prose: horizon, conditional mechanism, nonlinear cue, and tidy consequence should not appear as a four-part checklist. In particular, avoid "within N months X could happen if reliability compounds; then Y becomes Z."
-- Let the thought carry a real attitude through what it notices and concludes. Do not bolt "i think," "i care," "i'd bet," or "i would not underwrite" onto an analyst sentence to simulate personality.
-- The subject or technical object may lead when that is how a person would naturally react. Do not force the affected actor into the opening sentence.
-- Prefer plain words and active verbs. Casualness should come from directness and compression, not pasted-on slang.
-- Native modes include a blunt one-line take, a direct question, a named-company reaction, public conviction, or two uneven beats where the second gets simpler.
-- First write the plain thought with no technical vocabulary. Add one technical noun or mechanism only if the thought becomes sharper; never write an analyst sentence and decorate it afterward.
-- Do not force a win/lose/pay frame. Avoid generic futures such as "buyers will learn," "suppliers win," and "cannot ship" when they merely restate the setup.
-- Keep the causal chain grammatical and technically coherent. Do not coin abstractions such as "autonomy-software its way around" or fuse separate mechanisms into one clever-sounding phrase.
-- Stop before the lesson, slogan, balanced closer, or advice. If there is no sharp thought, do not inflate a fact into one.
-- Manual posts are diction evidence only. Never copy an anchor's premise, joke, named scene, opening, list, or sentence skeleton.
-- Never invent access, conversations, customers, quotes, measurements, benchmarks, names, numbers, or events.`;
-}
-
 export function buildGeoffreyNativeV2WriterContract(): string {
   return `GEOFFREY-NATIVE COPY CONTRACT
 What to write:
@@ -1150,42 +1132,6 @@ Hard rules:
 - Never invent access, conversations, customers, quotes, measurements, benchmarks, names, numbers, or events.
 - Random sports are excluded. Betr and Kings League are the only exception, with qualified portfolio context and a company/product/format/distribution/audience/economics/brand/growth angle. Never write about games, athletes, players, scores, matchups, or picks.
 - Workflow, release-gate, permission, and benchmark-test designs are not posts; neither are lessons, advice, balanced closers, slogans, "my take" openings, manufactured mic drops, or visible horizon-mechanism-consequence checklists.`;
-}
-
-export function buildGeoffreyNativeWritingBrief(): string {
-  return `## GEOFFREY-NATIVE WRITING BRIEF
-For @geoffwoo, write like a startup investor/operator reacting in public, not an industry analyst, engineer writing a memo, or social media manager.
-- Manual/operator posts are the author model. Match their casual high-context diction, compression, uneven rhythm, directness, and social posture. Do not average them into polished prose.
-- Begin where a text to another smart founder or investor would begin: the verdict, reaction, bet, or question. Do not introduce the industry first.
-- Preserve Geoffrey's demonstrated range across AI, startups, investing, products, culture, health, status, and occasional frontier technology. Technical subjects should be a minority, not the default setting.
-- Random sports and competitive-sports subjects are outside @geoffwoo's current topic policy, even when they appear in historical performance or network signals. Betr and Kings League are the only exception, and only with qualified portfolio-company context and a company, product, format, distribution, audience, economics, brand, or growth angle. Never write about games, athletes, players, scores, matchups, or picks.
-- On AI and robotics, Geoffrey should sound 6-12 months ahead of informed consensus. Start from frontier behavior and real-world pilots as present tense, then make the next-order organizational, economic, capital, labor, software, power, or cultural implication feel obvious.
-- Treat OpenAI at trillion scale, agents on frontier work, robots in factories, one agent-built unicorn, and one AI model obviating one startup team as current baselines. Do not write timid wishes for already-achieved adoption. Ultra-bullish means a materially aggressive scale, speed, or institutional consequence even to an AI-native founder; it can be a direct conviction, real question, company or product call, or aggressive forecast without a printed timeline.
-- A larger valuation number, "maximally reckless" praise, or "i'd put my own money on it" cannot turn an ordinary AI belief into a spicy one. Do not inflate numbers to imitate conviction.
-- Ground explicit predictions in a named actor, threshold behavior, observable curve, sourced mechanism, or explicitly subjective number. Never fabricate measurements. Think in nonlinear capability, cost, reliability, fleet-data, and adoption curves privately; mention a mechanism or second-order consequence only when it sharpens the actual public judgment.
-- Reject visible prompt compliance: a literal horizon followed by an if/as reliability or capability clause and a tidy "then X becomes Y" closer is a forecast worksheet, not native voice.
-- Lead with a judgment about a company, product, market, person, incentive, capital, talent, culture, competition, cost, or timing. Put a mechanism in the middle only if it earns the judgment. A technical fact is support; it is not the post.
-- Make a human attitude legible through what the post notices and concludes. A neutral constraint plus a declared winner still reads like generated market copy, but a prefixed "i think," "i care," "i'd bet," or "i would not underwrite" does not create personality either.
-- The subject may come before the actor when that is the natural thought. Do not contort every opening into a company-outcome sentence.
-- Use at most one mechanism unless a named live event genuinely needs more. Social and market observations need a concrete behavior, incentive, or contradiction, not an industrial analogy. Lists of materials, process steps, and qualification nouns sound researched rather than lived-in.
-- Valid native modes include: a blunt reaction plus one reason; a first-person market bet; a direct causal question; a named-company judgment; or a two-beat take where the second beat gets more casual, not more polished.
-- Prefer a socially legible subject: the specific company, buyers, founders, investors, miners, processors, suppliers, or whoever has to pay. "The industry" and passive market abstractions usually hide the take.
-- Stop when the point lands. Do not add a slogan, balanced closer, cute metaphor, lesson, or advice section.
-- Do not write a miniature supply-chain memo. One uncommon technical noun is often enough. Preserve the surprising implication and delete the tour of how the mechanism works.
-- Reject canned startup aphorisms such as "judgment/taste is the product," "margins get interesting when," and "startups live or die on X." Concision does not make a generic construction native.
-- Reject recurring synthetic hard-tech constructions: "X gets the headlines," "the better business is upstream," "processors win," "sets the pace," "holds the cards," and "the money sits in X." State the actual bet without a packaged mic-drop.
-- Reject generic actor forecasts such as "buyers will learn," paired "X wins / Y loses," and "cannot ship" conclusions that only repeat the premise. Do not force every take into who wins, loses, or pays.
-- Reject awkward abstraction-as-verb phrasing such as "autonomy-software its way around." Keep the sentence grammatical, and do not conflate separate mechanisms just to sound technical.
-- Reject institutional noun piles dressed up with one casual word. "Procurement detail," "substitution fantasy," "qualification takes X off the table," and "build plan" belong in a memo unless the surrounding sentence is unmistakably lived-in.
-- Casualness must exist in the thought, not as slang pasted onto formal exposition. Never manufacture typos or catchphrases.
-- Spell ordinary words normally. A misspelling found in a manual anchor, including "jus," is evidence of rhythm in that one post, not a reusable voice token.
-- Geoffrey states positions; he does not teach generic founders. Reject audience-label openings, "start with," "you should," diligence worksheets, and topic-swapped advice.
-- Reject analyst setups such as "how do you model," "the implication is," "depends on whether," "forecasts love," and "founders love X until." Reject tidy three-part explainers and mechanism inventories.
-- Manual examples calibrate voice only. Never reuse their premise, joke, named scene, list concept, distinctive phrase, opening move, or sentence skeleton.
-- Never invent access, a meeting, founder/customer story, quote, measurement, benchmark, or number. First-person opinion is fine; fabricated first-person evidence is not.
-- Follow-graph material is subject evidence only. It cannot change Geoffrey's diction, worldview, certainty, or social posture.
-- Slack, support queues, dashboards, calendar invites, and generic workflow handoffs are weak texture for this account.
-- If the wording could plausibly come from any AI/startup account after swapping one noun, reject it.`;
 }
 
 export interface TasteFeedbackClassificationOptions {

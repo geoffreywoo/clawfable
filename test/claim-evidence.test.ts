@@ -505,4 +505,38 @@ describe('generated writing patterns', () => {
       'rhenium sounds replaceable. qualification takes the substitution fantasy off the table.',
     ).hits).toContain('qualification-off-table');
   });
+
+  it('allows normative proposals and counterfactual scaling examples without relaxing factual claim blocks', () => {
+    expect(assessClaimEvidence(
+      'compute pricing should reward flexibility when a team has no rush.',
+      [],
+      { lockEvidenceConcepts: true },
+    ).issue).toBeNull();
+    expect(assessClaimEvidence(
+      'i want early employees and founders to get the same liquidity terms.',
+      [],
+      { lockEvidenceConcepts: true },
+    ).issue).toBeNull();
+    expect(assessClaimEvidence(
+      'if you build the same reactor 100 times, manufacturing discipline becomes the product.',
+      [],
+      { lockEvidenceConcepts: true },
+    ).issue).toBeNull();
+
+    expect(assessClaimEvidence(
+      'the vendor charged $100 pricing and raised revenue 40%.',
+      [],
+      { lockEvidenceConcepts: true },
+    ).issue).not.toBeNull();
+    expect(assessClaimEvidence(
+      'most private fund LPs wait for the next redemption window.',
+      [],
+      { lockEvidenceConcepts: true },
+    ).unsupportedEvidenceConcepts).toContain('capital-market mechanism');
+    expect(assessClaimEvidence(
+      'our plant failed 100 times before shipping.',
+      [],
+      { lockEvidenceConcepts: true },
+    ).unsupportedNumbers).toContain('100');
+  });
 });

@@ -1,17 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createAgent, createTweet } from '@/lib/kv-storage';
+import { addAgentToUser, createAgent, createTweet } from '@/lib/kv-storage';
 
 vi.mock('@/lib/auth', () => ({
   requireAgentAccess: vi.fn(async (id: string) => ({
-    user: { id: 'user-1' },
-    agent: { id, name: `Agent ${id}`, soulMd: '# soul' },
+    user: { id: 'user-1', username: 'geoffwoo', name: 'Geoffrey Woo' },
+    agent: { id, handle: 'geoffwoo', name: `Agent ${id}`, soulMd: '# soul' },
   })),
   handleAuthError: vi.fn((err: unknown) => {
     throw err;
   }),
 }));
 
-import { GET } from '@/app/api/agents/[id]/queue/route';
+import { GET, POST } from '@/app/api/agents/[id]/queue/route';
 
 describe('queue route', () => {
   it('returns queued items plus unresolved deleted-from-X feedback cards, but not posted tweets', async () => {
@@ -82,5 +82,27 @@ describe('queue route', () => {
       decisionSummary: 'Local prior 12 · shared prior 8 · judge 34 · predicted reward 21. Learning adjustments: operator-anchor fallback memory +3.',
       learningAdjustmentSummary: 'operator-anchor fallback memory +3',
     });
+  });
+
+  it('rejects malformed or non-object JSON bodies on POST with 400', async () => {
+    const agent = await createAgent({
+      handle: 'geoffwoo',
+      name: 'Geoffrey Woo',
+      soulMd: '# soul',
+    } as any);
+    await addAgentToUser('user-1', agent.id);
+
+    for (const raw of ['{', '[1,2,3]', '"just a string"']) {
+      const response = await POST(
+        new Request('http://localhost/api/queue', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: raw,
+        }) as any,
+        { params: Promise.resolve({ id: agent.id }) },
+      );
+      expect(response.status).toBe(400);
+      expect((await response.json()).error).toBe('Invalid JSON body');
+    }
   });
 });

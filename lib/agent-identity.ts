@@ -4,9 +4,8 @@ import {
   getAgentByHandle,
   updateAgent,
 } from './kv-storage';
-import { normalizeUsername } from './internal-accounts';
+import { normalizeHandle as normalizeUsername } from './primary-account';
 import { decodeKeys, getMe } from './twitter-client';
-import { findExistingConnectedAgentByXUserId } from './x-account-conflicts';
 
 export type AgentIdentityAuditStatus =
   | 'verified'
@@ -124,15 +123,6 @@ export async function reconcileAgentXIdentity(agent: Agent, now = new Date()) {
     throw new AgentIdentityReconciliationError(
       'x_user_id_mismatch',
       `Stored X user id ${storedUserId} does not match the connected account.`,
-      409,
-    );
-  }
-
-  const duplicateByUserId = await findExistingConnectedAgentByXUserId(officialUserId, agent.id);
-  if (duplicateByUserId) {
-    throw new AgentIdentityReconciliationError(
-      'x_user_id_conflict',
-      `The connected X account is already mapped to agent ${duplicateByUserId.id}.`,
       409,
     );
   }

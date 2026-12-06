@@ -1,87 +1,20 @@
-import type { SetupStep } from './setup-state';
+import type { FrontierIdeaSeed } from './frontier-idea-seeds';
 
 // ─── User types ──────────────────────────────────────────────────────────────
 
-export type BillingPlan = 'free' | 'pro' | 'scale';
-export type BillingStatus =
-  | 'free'
-  | 'trialing'
-  | 'active'
-  | 'past_due'
-  | 'canceled'
-  | 'incomplete'
-  | 'incomplete_expired'
-  | 'unpaid'
-  | 'paused';
-
-export interface BillingEntitlements {
-  maxAgents: number;
-  autopilot: boolean;
-  advancedLearning: boolean;
-  prioritySupport: boolean;
-}
-
-export type AutomationEntitlementSource = 'agent_exemption' | 'stripe_paid' | 'none';
+export type AutomationEntitlementSource = 'primary_account' | 'none';
 
 export interface AutomationEntitlement {
   source: AutomationEntitlementSource;
   eligible: boolean;
   reason: string;
   verifiedAt: string | null;
-  paidThrough: string | null;
-  paidInvoiceId: string | null;
-  paidInvoiceSubscriptionId?: string | null;
-  paidAmountCents: number | null;
-  paidCurrency: string | null;
-}
-
-export interface BillingSummary {
-  configured: boolean;
-  checkoutReady: boolean;
-  portalReady: boolean;
-  plan: BillingPlan;
-  status: BillingStatus;
-  label: string;
-  isPaid: boolean;
-  grandfathered: boolean;
-  agentCount: number;
-  maxAgents: number;
-  agentsRemaining: number;
-  canCreateAgent: boolean;
-  canUseAutopilot: boolean;
-  stripeCustomerId: string | null;
-  stripeSubscriptionId: string | null;
-  billingEmail: string | null;
-  currentPeriodEnd: string | null;
-  billingVerifiedAt: string | null;
-  paidThrough: string | null;
-  lastPaidInvoiceId: string | null;
-  lastPaidInvoiceSubscriptionId?: string | null;
-  lastPaidInvoiceAt: string | null;
-  lastPaidAmountCents: number | null;
-  lastPaidCurrency: string | null;
-  entitlements: BillingEntitlements;
 }
 
 export interface User {
   id: string;          // X user ID
   username: string;    // X screen name
   name: string;        // X display name
-  stripeCustomerId: string | null;
-  stripeSubscriptionId: string | null;
-  billingEmail: string | null;
-  billingStatus: BillingStatus;
-  plan: BillingPlan;
-  currentPeriodEnd: string | null;
-  billingVerifiedAt: string | null;
-  paidThrough: string | null;
-  lastPaidInvoiceId: string | null;
-  lastPaidInvoiceSubscriptionId?: string | null;
-  lastPaidInvoiceAt: string | null;
-  lastPaidAmountCents: number | null;
-  lastPaidCurrency: string | null;
-  lastRefundedInvoiceId?: string | null;
-  lastRefundedAt?: string | null;
   createdAt: string;
 }
 
@@ -108,23 +41,7 @@ export interface Agent {
   xIdentityVerifiedHandle?: string | null;
   xIdentityVerifiedUserId?: string | null;
   xIdentityVerificationSource?: 'oauth_exchange' | 'x_api_v2_me' | null;
-  soulPublic: number; // 0 | 1, default 1 (open source)
-  setupStep: SetupStep;
   createdAt: string;
-}
-
-export interface AgentSummary {
-  id: string;
-  handle: string;
-  name: string;
-  soulSummary: string | null;
-  soulMdPreview: string;
-  isConnected: number;
-  xUserId: string | null;
-  setupStep: SetupStep;
-  createdAt: string;
-  tweetCount: number;
-  mentionCount: number;
 }
 
 export interface AgentDetail {
@@ -135,8 +52,6 @@ export interface AgentDetail {
   soulSummary: string | null;
   isConnected: number;
   xUserId: string | null;
-  soulPublic: number;
-  setupStep: SetupStep;
   createdAt: string;
   hasKeys: boolean;
   connectionStatusNote?: {
@@ -458,10 +373,10 @@ export type GenerationSurface =
   | 'reply'
   | 'followup'
   | 'remix'
-  | 'marketing'
   | 'relationship';
 
 export type PublishingContentProvenance = 'operator_written' | 'generated_v2' | 'historical_v1';
+export type TweetAuthorshipOrigin = 'owner' | 'codex_assisted';
 
 export interface PortfolioCompanyGenerationContext {
   policyVersion: string;
@@ -556,6 +471,7 @@ export interface Tweet {
   generationTriggerId?: string | null;
   generationIdempotencyKey?: string | null;
   contentProvenance?: PublishingContentProvenance | null;
+  authorshipOrigin?: TweetAuthorshipOrigin | null;
   generationRunId?: string | null;
   storyClusterId?: string | null;
   ideaId?: string | null;
@@ -979,7 +895,6 @@ export type GenerationEvidenceKind =
   | 'thread_context'
   | 'original_post'
   | 'performance_snapshot'
-  | 'product_fact'
   | 'portfolio_company'
   | 'remix_parent';
 
@@ -997,28 +912,11 @@ export interface GenerationEvidenceReference {
   trustTier: SourceTrustTier | null;
 }
 
-export interface ProductFact {
-  schemaVersion: 2;
-  id: string;
-  familyId: string;
-  statement: string;
-  provenanceUrl: string;
-  provenanceLabel: string;
-  verifiedByUserId: string;
-  verifiedAt: string;
-  expiresAt: string;
-  version: number;
-  active: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
 export type PublishingGenerationRequest =
   | { surface: 'original'; triggerId?: string | null; requestedTopic?: string | null }
   | { surface: 'reply'; triggerId: string; targetPost: GenerationEvidenceReference; threadContext?: GenerationEvidenceReference[] }
   | { surface: 'followup'; triggerId: string; originalPost: GenerationEvidenceReference; performance: GenerationEvidenceReference }
   | { surface: 'remix'; triggerId: string; parentTweetId: string; parentIdeaId: string | null; parentDraftId: string | null; direction: string; changesClaim: boolean; inheritedEvidence: GenerationEvidenceReference[] }
-  | { surface: 'marketing'; triggerId: string; productFacts: GenerationEvidenceReference[] }
   | { surface: 'relationship'; triggerId: string; targetPost: GenerationEvidenceReference; targetHandle: string };
 
 export type GenerationOutcomeCode =
@@ -1038,6 +936,7 @@ export type GenerationOutcomeCode =
   | 'payment_required'
   | 'prompt_injection'
   | 'malformed_output'
+  | 'editorial_context_invalid'
   | 'provider_failure';
 
 export interface GenerationOutcomeEvent {
@@ -1182,7 +1081,7 @@ export interface ValidationResult<T> {
 
 // ─── Create / update input types ─────────────────────────────────────────────
 
-export type CreateAgentInput = Omit<Agent, 'id' | 'createdAt' | 'soulPublic'> & { soulPublic?: number };
+export type CreateAgentInput = Omit<Agent, 'id' | 'createdAt'>;
 export type UpdateAgentInput = Partial<Omit<Agent, 'id' | 'createdAt'>>;
 
 export type CreateTweetInput = Omit<Tweet, 'id' | 'createdAt' | 'format' | 'deletionReason'> & { format?: string | null; deletionReason?: string | null };
@@ -1234,25 +1133,10 @@ export interface ProtocolSettings {
   durableGenerationEnabled?: boolean;
   enabled: boolean;
   postsPerDay: number;        // 1-24
-  activeHoursStart: number;   // legacy, unused
-  activeHoursEnd: number;     // legacy, unused
   minQueueSize: number;       // auto-generate when queue drops below this
-  autoReply: boolean;         // auto-reply to new mentions
-  highValueReplyMode?: boolean; // only reply when a mention gives the agent something valuable to add
-  minReplyValueScore?: number;  // 0-1 threshold for high-value reply mode
-  earlyVelocityFollowups?: boolean; // create supervised follow-up drafts when a post is taking off
-  supervisedTrendDesk?: boolean;    // collect trend opportunities without auto-posting unsafe trend spam
-  relationshipQueueEnabled?: boolean; // surface high-value accounts to reply to or study
-  portfolioOptimizerEnabled?: boolean; // balance proof, story, contrarian, trend, media, and reply-bait roles
-  mediaExperimentRate?: number; // 0-100, target share of drafts that carry a visual/media brief
-  maxRepliesPerRun: number;   // max replies per cron run (1-10)
-  replyIntervalMins: number;  // minimum minutes between reply runs
   lastPostedAt: string | null;
   postCooldownUntil?: string | null;
-  lastRepliedAt: string | null;
-  lastReplyCheckedAt?: string | null;
   totalAutoPosted: number;
-  totalAutoReplied: number;
   // Content style controls
   lengthMix: {
     short: number;   // 0-100, percentage for <200 chars
@@ -1265,19 +1149,9 @@ export interface ProtocolSettings {
   trendTolerance?: TrendTolerance; // how far from core voice trend exploration may go
   shitpoastEnabled?: boolean;  // capped high-chaos style experiments
   enabledFormats: string[];  // which formats to use, empty = all
-  qtRatio: number;           // legacy, currently ignored; standalone originals are the default
-  // Marketing track
-  marketingEnabled: boolean;   // generate promotional tweets for clawfable.com
-  marketingMix: number;        // 0-100, percentage of tweets that are promotional
-  marketingRole: string;       // e.g. "ceo", "product", "service"
   // Soul evolution
   soulEvolutionMode: 'auto' | 'approval' | 'off';
   lastEvolvedAt: string | null;
-  // Proactive engagement
-  proactiveReplies: boolean;     // disabled: X blocks arbitrary API replies; use supervised Engage flow
-  proactiveLikes: boolean;       // legacy disabled; X API like endpoint is blocked
-  autoFollow: boolean;           // follow relevant accounts to expand network
-  agentShoutouts: boolean;       // cross-promote other Clawfable agents
   // Posting schedule
   peakHours: number[];           // hours of day with best engagement (auto-detected)
   contentCalendar: Record<string, string>; // day-of-week -> topic focus (e.g. "monday": "analysis")
@@ -1299,7 +1173,7 @@ export interface AutopilotHealthSnapshot {
   postableQueueDepth: number;
   staleLowConfidenceDepth: number;
   maxConfidence: number | null;
-  externalBlocker: 'x_auth' | 'x_api' | 'billing' | 'queue' | 'cooldown' | null;
+  externalBlocker: 'x_auth' | 'x_api' | 'entitlement' | 'queue' | 'cooldown' | null;
   selfHealAttemptedAt: string | null;
   selfHealAction: string | null;
 }
@@ -1435,6 +1309,7 @@ export interface TweetPerformance {
 export type VoiceCorpusAuthorshipProvenance =
   | 'known_clawfable_generated'
   | 'operator_composed'
+  | 'codex_assisted'
   | 'timeline_unmatched'
   | 'unknown';
 
@@ -1501,6 +1376,9 @@ export interface ManualTopicCluster {
   weight: number;
   sampleCount: number;
   avgEngagement: number;
+  avgLikes?: number;
+  avgRetweets?: number;
+  avgImpressions?: number;
   topTweets: TweetPerformance[];
 }
 
@@ -1513,6 +1391,12 @@ export interface StyleFingerprint {
   usesLineBreaks: boolean;
   usesEmojis: boolean;
   usesNumbers: boolean;    // data-driven style
+  lowercaseStartPct?: number;      // % of top manual posts opening lowercase
+  firstPersonPct?: number;         // % using direct first-person voice ("i"/"i'm"/"we"/"my")
+  avgWordsPerSentence?: number;    // average words per sentence for compression/punchiness
+  avoidsEmDashes?: boolean;        // true when <15% of manual posts use em-dashes
+  avoidsHashtags?: boolean;        // true when <10% of manual posts use hashtags
+  punctuationSignature?: string;   // concise punctuation habit
   topHooks: string[];      // most common opening hook types
   topTones: string[];      // most common tone types
   antiPatterns: string[];  // patterns that consistently underperform
@@ -1527,6 +1411,37 @@ export interface OperatorVoiceReference {
   startupRegisterExamples?: TweetPerformance[]; // topic-relevant human diction, not only broad engagement winners
   blockedXTweetIds?: string[];
   corpusVersion?: string;
+}
+
+export interface BlogEssayReference {
+  title: string;
+  url: string;
+  publishedAt: string;
+  excerpt: string;
+  wordCount: number;
+  lowercaseLeadRatio: number;
+  avgSentenceWords: number;
+  questionCount: number;
+}
+
+export interface BlogWritingGuide {
+  sourceUrl: string;
+  siteUrl: string;
+  fetchedAt: string;
+  source: 'live_rss' | 'curated_baseline';
+  essayCount: number;
+  essays: BlogEssayReference[];
+  styleSignature: {
+    avgSentenceWords: number;
+    lowercaseLeadPct: number;
+    directQuestionRate: number;
+    usesNumberedFrameworks: boolean;
+    usesFirstPersonPlural: boolean;
+    avoidsCorporateFiller: boolean;
+  };
+  craftPrinciples: string[];
+  worldviewFrames: string[];
+  cadenceNotes: string[];
 }
 
 export interface SourceLanePerformance {
@@ -1647,6 +1562,7 @@ export interface AgentLearnings {
   topRelationshipHandles?: Array<{ handle: string; interactions: number; avgEngagement: number; lastSeenAt: string }>;
   viralityPostmortems?: ViralityPostmortem[];
   frontierForecastProfile?: FrontierForecastLearningProfile;
+  blogWritingGuide?: BlogWritingGuide;
 }
 
 export interface DraftExperiment {
@@ -1718,41 +1634,6 @@ export interface AccountAnalysis {
 
 // ─── Growth opportunity types ────────────────────────────────────────────────
 
-export interface TrendOpportunity {
-  id: string;
-  agentId: string;
-  topicId: string;
-  headline: string;
-  category: string;
-  source: string;
-  topTweetId: string | null;
-  topTweetAuthor: string | null;
-  topTweetText: string | null;
-  topTweetLikes: number;
-  fitScore: number;
-  sourceLane: ContentSourceLane | 'reject';
-  suggestedAngle: string;
-  status: 'new' | 'drafted' | 'dismissed';
-  createdAt: string;
-}
-
-export interface RelationshipOpportunity {
-  id: string;
-  agentId: string;
-  handle: string;
-  name: string | null;
-  tweetId: string | null;
-  tweetUrl: string | null;
-  contentSample: string | null;
-  networkCluster: AudienceSegment | null;
-  score: number;
-  reason: string;
-  suggestedAction: 'reply' | 'follow' | 'list' | 'quote' | 'study';
-  status: 'new' | 'acted' | 'dismissed';
-  lastSeenAt: string;
-  createdAt: string;
-}
-
 export interface ReplyMiningInsight {
   id: string;
   authorHandle: string;
@@ -1786,153 +1667,11 @@ export interface ViralityPostmortem {
   promptStrategy?: PromptStrategy | null;
 }
 
-// ─── Engagement types ────────────────────────────────────────────────────────
-
-export type EngagementCandidateSource = 'feed' | 'pasted' | 'trend' | 'relationship' | 'reply_mined';
-export type EngagementActionType = 'like' | 'reply';
-export type EngagementActionStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'aborted';
-export type EngagementSessionState = 'draft' | 'approved' | 'running' | 'succeeded' | 'failed' | 'aborted';
-
-export interface EngagementCandidate {
-  id: string;
-  agentId: string;
-  source: EngagementCandidateSource;
-  tweetId: string;
-  tweetUrl: string;
-  authorId: string | null;
-  authorHandle: string;
-  authorName: string | null;
-  text: string;
-  likes: number;
-  createdAt: string;
-  topic: string | null;
-  networkCluster?: AudienceSegment | null;
-  opportunityType?: 'reply' | 'follow' | 'list' | 'quote' | 'trend';
-  relationshipReason?: string | null;
-  score: number;
-  scoreReason: string;
-}
-
-export interface EngagementDraft {
-  tweetId: string;
-  content: string;
-  originalContent: string;
-  edited: boolean;
-  updatedAt: string;
-}
-
-export interface EngagementProof {
-  type: 'screenshot' | 'dom';
-  localPath?: string | null;
-  note?: string | null;
-  capturedAt: string;
-}
-
-export interface EngagementAction {
-  id: string;
-  type: EngagementActionType;
-  status: EngagementActionStatus;
-  candidate: EngagementCandidate;
-  draft: EngagementDraft | null;
-  resultTweetId: string | null;
-  resultTweetUrl: string | null;
-  proof: EngagementProof | null;
-  failureReason: string | null;
-  startedAt: string | null;
-  completedAt: string | null;
-}
-
-export interface EngagementSession {
-  id: string;
-  agentId: string;
-  state: EngagementSessionState;
-  actions: EngagementAction[];
-  machineLabel: string | null;
-  createdAt: string;
-  updatedAt: string;
-  approvedAt: string | null;
-  startedAt: string | null;
-  completedAt: string | null;
-  abortedAt: string | null;
-  lastError: string | null;
-}
-
-export interface BrowserCompanionPairing {
-  id: string;
-  ownerUserId: string;
-  machineLabel: string;
-  token: string;
-  status: 'pending' | 'active' | 'revoked';
-  currentAgentId: string | null;
-  currentAgentHandle: string | null;
-  createdAt: string;
-  updatedAt: string;
-  lastHeartbeatAt: string | null;
-  expiresAt: string | null;
-}
-
-export interface EngageSnapshot {
-  companion: {
-    latestPairing: BrowserCompanionPairing | null;
-    localUrl: string;
-  };
-  candidateFeed: EngagementCandidate[];
-  currentSession: EngagementSession | null;
-  recentSessions: EngagementSession[];
-}
-
-// ─── Tweet job types ────────────────────────────────────────────────────────
-
-export interface TweetJob {
-  id: string;
-  agentId: string;
-  name: string;                // e.g. "Peak Hour Hot Takes"
-  description: string;         // human-readable explanation
-  schedule: string;            // e.g. "every 4h", "3x/day", "daily 14:00"
-  postsPerRun: number;         // 1-5
-  topics: string[];            // filter to these topics, empty = any
-  formats: string[];           // filter to these formats, empty = any
-  enabled: boolean;
-  lastRunAt: string | null;
-  totalPosted: number;
-  createdAt: string;
-  source: 'user' | 'suggested';
-}
-
-export type CreateTweetJobInput = Omit<TweetJob, 'id' | 'createdAt' | 'lastRunAt' | 'totalPosted'>;
-export type UpdateTweetJobInput = Partial<Omit<TweetJob, 'id' | 'agentId' | 'createdAt'>>;
-
-export interface JobSuggestion {
-  name: string;
-  description: string;
-  schedule: string;
-  postsPerRun: number;
-  topics: string[];
-  formats: string[];
-  reason: string;              // why this job is suggested
-}
-
-// ─── Activation funnel types ────────────────────────────────────────────────
-
-export interface WizardData {
-  exampleTweets: string[];     // 0-5 example tweets (optional)
-  archetype: string;           // contrarian | optimist | analyst | provocateur | educator
-  topics: string[];            // 2-3 selected topics
-  frequency: string;           // '1x' | '3x' | '6x'
-  createdAt: string;
-}
-
-export interface StyleSignals {
-  sentenceLength: string;      // short | medium | long | mixed
-  vocabulary: string;          // casual | technical | mixed
-  toneMarkers: string[];       // e.g. ['sarcastic', 'data-driven']
-  topicPreferences: string[];
-  rawExtraction: string;       // Model's full style analysis text
-}
-
 export interface FeedbackEntry {
   tweetId?: string;
   tweetText: string;
+  topic?: string | null;
+  format?: string | null;
   rating: 'up' | 'down';
   generatedAt: string; // when the feedback signal was recorded
   reason?: string;
@@ -2038,8 +1777,8 @@ export interface FallbackShapeOutcomeCounter {
   updatedAt: string;
 }
 
-export interface FunnelEvent {
-  event: string;
-  ts: string;
-  meta?: Record<string, unknown>;
+export interface DynamicIdeaSeed extends FrontierIdeaSeed {
+  synthesizedAt: string;
+  sourceDocumentIds: string[];
+  provenance: 'research_synthesis';
 }

@@ -56,14 +56,10 @@ vi.mock('@/lib/automation-entitlement', async () => {
   return {
     ...actual,
     assertAgentAutomationEntitlement: vi.fn(async () => ({
-      source: 'agent_exemption',
+      source: 'primary_account',
       eligible: true,
-      reason: 'test exemption',
+      reason: 'primary account',
       verifiedAt: new Date().toISOString(),
-      paidThrough: null,
-      paidInvoiceId: null,
-      paidAmountCents: null,
-      paidCurrency: null,
     })),
   };
 });
@@ -562,7 +558,15 @@ describe('twitter post route', () => {
         expect(mocks.resolveQueuedTweetFailure).not.toHaveBeenCalled();
       }
       const store = (globalThis as any)[Symbol.for('clawfable.localKvFallback')].memStore as Map<string, unknown>;
-      expect(store.get('agent:13:ai:original-post-dispatch')).toEqual(journal);
+      if (outcome === 'write') {
+        expect(store.get('agent:13:ai:original-post-dispatch')).toMatchObject({
+          tweetId: draft.id,
+          source: 'manual',
+          state: 'confirmed',
+        });
+      } else {
+        expect(store.get('agent:13:ai:original-post-dispatch')).toEqual(journal);
+      }
     } finally {
       await mutateAiOperationalState(agent.id, 'original-post-dispatch', () => ({ value: null, result: undefined }));
     }

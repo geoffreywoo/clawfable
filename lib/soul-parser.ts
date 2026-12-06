@@ -42,7 +42,7 @@ function isNegativeHeading(key: string): boolean {
 /**
  * Parse a SOUL.md document and return a structured voice profile.
  */
-export function parseSoulMd(agentName: string, soulMd: string): VoiceProfile {
+export function parseSoulMd(agentName: string, soulMd: string, accountHandle?: string | null): VoiceProfile {
   const lines = soulMd.split('\n');
 
   // ─── Extract sections ────────────────────────────────────────────────────
@@ -233,6 +233,7 @@ export function parseSoulMd(agentName: string, soulMd: string): VoiceProfile {
     `${communicationSummary}. ${antiSummary}.`;
 
   return {
+    ...(accountHandle ? { accountHandle } : {}),
     tone,
     topics: topics.slice(0, 8),
     antiGoals: antiGoals.slice(0, 4),

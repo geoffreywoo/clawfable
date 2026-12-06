@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createTweet } from '@/lib/kv-storage';
 import { requireAgentAccess, handleAuthError } from '@/lib/auth';
 import { getAgentQueueFeed } from '@/lib/dashboard-data';
-import { validateQueueCreateRequest } from '@/lib/request-validation';
-import { AutomationEntitlementError, assertAgentAutomationEntitlement, entitlementErrorResponse } from '@/lib/automation-entitlement';
+import { enqueueOperatorTweet, QueueMutationError } from '@/lib/queue-mutations';
+import { readJsonObjectBody, validateQueueCreateRequest } from '@/lib/request-validation';
+import { AutomationEntitlementError, entitlementErrorResponse } from '@/lib/automation-entitlement';
 
 // GET /api/agents/[id]/queue
 export async function GET(
@@ -28,28 +28,20 @@ export async function POST(
   const { id } = await params;
   try {
     const { agent, user } = await requireAgentAccess(id);
-    await assertAgentAutomationEntitlement(id, { agent, user });
-    const body = await request.json();
-    const parsed = validateQueueCreateRequest(body);
+    const rawBody = await readJsonObjectBody(request);
+    if (!rawBody.ok || !rawBody.value) {
+      return NextResponse.json({ error: rawBody.error || 'Invalid JSON body' }, { status: 400 });
+    }
+    const parsed = validateQueueCreateRequest(rawBody.value);
     if (!parsed.ok || !parsed.value) {
       return NextResponse.json({ error: parsed.error || 'Invalid queue request' }, { status: 400 });
     }
-    const { content, topic, type, quoteTweetId, quoteTweetAuthor } = parsed.value;
-
-    const tweet = await createTweet({
-      agentId: id,
-      content,
-      type: type || 'original',
-      status: 'queued',
-      topic: topic || null,
-      xTweetId: null,
-      quoteTweetId: quoteTweetId || null,
-      quoteTweetAuthor: quoteTweetAuthor || null,
-      scheduledAt: null,
-      contentProvenance: 'operator_written',
-    });
+    const tweet = await enqueueOperatorTweet({ agent, user }, parsed.value);
     return NextResponse.json(tweet);
   } catch (err) {
+    if (err instanceof QueueMutationError) {
+      return NextResponse.json({ error: err.message, ...(err.code ? { code: err.code } : {}) }, { status: err.status });
+    }
     if (err instanceof AutomationEntitlementError) {
       return NextResponse.json(entitlementErrorResponse(err), { status: err.status });
     }

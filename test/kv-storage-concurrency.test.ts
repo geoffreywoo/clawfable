@@ -34,7 +34,6 @@ import {
   getPerformanceHistory,
   getPostLog,
   getQueuedTweets,
-  getRelationshipProfiles,
   getRemixMemory,
   getSession,
   getSoulVersions,
@@ -47,7 +46,7 @@ import {
   updateIdeaCandidate,
   updateTweet,
   upsertIdeaCandidates,
-  upsertRelationshipProfile,
+  withRequestReadCache,
 } from '@/lib/kv-storage';
 
 // Tests run against the in-memory fallback (no KV env vars set) unless a test
@@ -291,7 +290,6 @@ describe('kv-storage concurrency', () => {
         sourceDocumentIds: [],
         metadata: {},
       } as any);
-      await upsertRelationshipProfile(agent.id, { handle: 'friend', replied: true });
       await saveMetricAvailability(agent.id, [{ metricName: 'impressions', status: 'available', reason: 'ok', checkedAt: now }]);
       await pushSoulVersion(agent.id, '# v1', 'initial');
       await addRemixEntry(agent.id, { direction: 'shorter', originalContent: 'long', remixedContent: 'short', ts: now });
@@ -322,7 +320,6 @@ describe('kv-storage concurrency', () => {
       expect(await getOutcomeEvents(agent.id)).toEqual([]);
       expect(await getCriticVerdicts(agent.id)).toEqual([]);
       expect(await getGenerationOutcomeEvents(agent.id)).toEqual([]);
-      expect(await getRelationshipProfiles(agent.id)).toEqual([]);
       expect(await getMetricAvailability(agent.id)).toEqual([]);
       expect(await getSoulVersions(agent.id)).toEqual([]);
       expect(await getRemixMemory(agent.id)).toEqual([]);
@@ -396,7 +393,7 @@ describe('kv-storage concurrency', () => {
 
     it('caps the cron log at 2000 entries', async () => {
       for (let index = 0; index < 2050; index += 1) {
-        await addCronLogEntry({ timestamp: `t-${index}`, mentionsRefreshed: 0, autopilotProcessed: 0, results: [] });
+        await addCronLogEntry({ timestamp: `t-${index}`, autopilotProcessed: 0, results: [] });
       }
       expect(await getCronLog(10000)).toHaveLength(2000);
     });
@@ -439,6 +436,40 @@ describe('kv-storage concurrency', () => {
 
       vi.advanceTimersByTime(2100);
       expect((await getAgent(agent.id))?.name).toBe('renamed elsewhere');
+    });
+
+    it('isolates request-scoped read caches across concurrent interleaved executions', async () => {
+      const agent = await makeAgent('cache-isolation');
+      let releaseFirstRead!: () => void;
+      const firstReadParked = new Promise<void>((resolve) => {
+        releaseFirstRead = resolve;
+      });
+      let firstCachedFirst!: () => void;
+      const waitForFirstCached = new Promise<void>((resolve) => {
+        firstCachedFirst = resolve;
+      });
+
+      const reqA = withRequestReadCache(async () => {
+        expect((await getAgent(agent.id))?.name).toBe('cache-isolation');
+        firstCachedFirst();
+        await firstReadParked;
+        // Request A's isolated cache was seeded before Request B's write; Request A keeps its request snapshot.
+        return (await getAgent(agent.id))?.name;
+      });
+
+      const reqB = withRequestReadCache(async () => {
+        await waitForFirstCached;
+        // Simulate another request seeing a fresh DB mutation without polluting Request A's cache.
+        const stored = memStore().get(`agent:${agent.id}`) as Record<string, unknown>;
+        memStore().set(`agent:${agent.id}`, { ...stored, name: 'updated-by-b' });
+        const seenByB = (await getAgent(agent.id))?.name;
+        releaseFirstRead();
+        return seenByB;
+      });
+
+      const [seenA, seenB] = await Promise.all([reqA, reqB]);
+      expect(seenA).toBe('cache-isolation');
+      expect(seenB).toBe('updated-by-b');
     });
   });
 });

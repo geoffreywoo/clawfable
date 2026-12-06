@@ -7,11 +7,17 @@ import {jobFingerprint} from './generation-job';
 
 export interface OriginalPostDispatch {
   id:string;tweetId:string;authorId:string;content:string;contentHash:string;
+  source?:'autopilot'|'manual';
   state:'dispatched'|'confirmed'|'rejected';startedAt:string;nextReconcileAt:number;
   receipt?:Awaited<ReturnType<typeof postTweet>>;confirmedAt?:string;
 }
 const NAMESPACE='original-post-dispatch';
 export const getOriginalPostDispatch=(agentId:string)=>getAiOperationalState<OriginalPostDispatch>(agentId,NAMESPACE);
+async function readLiveOriginalPostDispatch(agentId:string):Promise<OriginalPostDispatch|null>{
+  return mutateAiOperationalState<OriginalPostDispatch|null,OriginalPostDispatch|null>(
+    agentId,NAMESPACE,current=>({value:current,result:current,skip:true}),
+  );
+}
 export class OriginalDispatchPendingError extends Error {
   constructor(){super('X publication outcome is unresolved. Reconcile the official receipt before another original write.');}
 }
@@ -48,7 +54,7 @@ async function confirm(agentId:string,attempt:OriginalPostDispatch,receipt:NonNu
 
 /** Timeline absence is not proof that a timed-out write failed. Never repost it. */
 export async function reconcileOriginalPostDispatch(agent:Agent,keys:TwitterKeys):Promise<string|null> {
-  let current=await getOriginalPostDispatch(agent.id);
+  let current=await readLiveOriginalPostDispatch(agent.id);
   if(!current || current.state==='rejected') return null;
   if(current.state==='dispatched') {
     if(Date.now()<current.nextReconcileAt) return new OriginalDispatchPendingError().message;
@@ -66,7 +72,7 @@ export async function reconcileOriginalPostDispatch(agent:Agent,keys:TwitterKeys
     } catch { return new OriginalDispatchPendingError().message; }
   }
   if(!current.receipt) return new OriginalDispatchPendingError().message;
-  const tweet=await getTweet(current.tweetId);
+  const tweet=await getTweet(current.tweetId,{fresh:true});
   if(!tweet || tweet.agentId!==agent.id) return 'A confirmed X receipt has no matching local draft. Restore its persisted state before posting again.';
   if(tweet.xTweetId && tweet.xTweetId!==current.receipt.tweetId) return 'Conflicting X receipts require reconciliation before another original write.';
   const postedAt=current.confirmedAt || current.startedAt;
@@ -75,21 +81,30 @@ export async function reconcileOriginalPostDispatch(agent:Agent,keys:TwitterKeys
   if(!settings.lastPostedAt || Date.parse(settings.lastPostedAt)<Date.parse(postedAt)) await updateProtocolSettings(agent.id,{lastPostedAt:postedAt,postCooldownUntil:null});
   const logs=await getPostLog(agent.id,500);
   if(!logs.some(log=>log.xTweetId===current!.receipt!.tweetId && log.action!=='error')) await addPostLogEntry(agent.id,{
-    agentId:agent.id,tweetId:tweet.id,xTweetId:current.receipt.tweetId,content:current.content,format:tweet.format || 'original',topic:tweet.topic || 'general',postedAt,source:'autopilot',action:'posted',reason:'Recovered official X publication receipt; no replacement write was sent.',
+    agentId:agent.id,tweetId:tweet.id,xTweetId:current.receipt.tweetId,content:current.content,format:tweet.format || 'original',topic:tweet.topic || 'general',postedAt,source:current.source || 'autopilot',action:'posted',reason:'Recovered official X publication receipt; no replacement write was sent.',
   });
   return null;
 }
 
-export async function dispatchOriginalPost(agent:Agent,tweet:Tweet,keys:TwitterKeys):Promise<Awaited<ReturnType<typeof postTweet>>> {
-  const pending=await reconcileOriginalPostDispatch(agent,keys);
-  if(pending) throw new OriginalDispatchPendingError();
-  const existing=await getOriginalPostDispatch(agent.id);
-  if(existing?.tweetId===tweet.id && existing.state==='confirmed' && existing.receipt) return existing.receipt;
+export async function dispatchOriginalPost(agent:Agent,tweet:Tweet,keys:TwitterKeys,options:{source?:'autopilot'|'manual'}={}):Promise<Awaited<ReturnType<typeof postTweet>>> {
+  const existing=await readLiveOriginalPostDispatch(agent.id);
+  if(existing?.state==='dispatched') {
+    const pending=await reconcileOriginalPostDispatch(agent,keys);
+    if(pending) throw new OriginalDispatchPendingError();
+  } else if(existing?.state==='confirmed' && existing.receipt) {
+    const priorTweet=await getTweet(existing.tweetId,{fresh:true});
+    if(priorTweet && priorTweet.agentId===agent.id && ((priorTweet.status!=='posted' && priorTweet.status!=='deleted_from_x') || !priorTweet.xTweetId)) {
+      const pending=await reconcileOriginalPostDispatch(agent,keys);
+      if(pending) throw new OriginalDispatchPendingError();
+    }
+  }
+  const currentAfterReconcile=await readLiveOriginalPostDispatch(agent.id);
+  if(currentAfterReconcile?.tweetId===tweet.id && currentAfterReconcile.state==='confirmed' && currentAfterReconcile.receipt) return currentAfterReconcile.receipt;
   if(!agent.xUserId) throw new Error('Original publication requires a verified account identity.');
   const content=sanitizeTweetText(tweet.content);
-  const attempt:OriginalPostDispatch={id:randomUUID(),tweetId:tweet.id,authorId:String(agent.xUserId),content,contentHash:jobFingerprint(content),state:'dispatched',startedAt:new Date().toISOString(),nextReconcileAt:Date.now()+120_000};
+  const attempt:OriginalPostDispatch={id:randomUUID(),tweetId:tweet.id,authorId:String(agent.xUserId),content,contentHash:jobFingerprint(content),source:options.source || 'autopilot',state:'dispatched',startedAt:new Date().toISOString(),nextReconcileAt:Date.now()+120_000};
   const claimed=await mutateAiOperationalState<OriginalPostDispatch,boolean>(agent.id,NAMESPACE,current=>{
-    if(current?.state==='dispatched' || current?.id!==existing?.id) return {value:current!,result:false,skip:true};
+    if(current?.state==='dispatched' || current?.id!==currentAfterReconcile?.id) return {value:current!,result:false,skip:true};
     return {value:attempt,result:true};
   });
   if(!claimed) throw new OriginalDispatchPendingError();

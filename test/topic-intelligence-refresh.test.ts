@@ -44,8 +44,6 @@ const agent = {
   accessToken: 'encoded-token',
   accessSecret: 'encoded-access-secret',
   xUserId: 'x-user-1',
-  soulPublic: 1,
-  setupStep: 'ready',
   createdAt: '2026-07-14T00:00:00.000Z',
 } satisfies Agent;
 

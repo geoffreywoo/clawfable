@@ -51,10 +51,3 @@ export async function findPostedReplyForConversation(
 
   return null;
 }
-
-export async function hasPostedReplyForConversation(
-  agentId: string,
-  conversationId: string | null,
-): Promise<boolean> {
-  return Boolean(await findPostedReplyForConversation(agentId, conversationId));
-}

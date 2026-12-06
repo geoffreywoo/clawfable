@@ -108,12 +108,13 @@ describe('editorial learning evidence projection', () => {
     const oldJob = job(undefined, { editorial_steering: [{ id: 'old' }],
       subjects_ready: [subject('frozen', ['old'])], editorialSteeringUse: { contextIds: ['old'], omittedIds: [] } });
     const original = structuredClone(oldJob);
-    const rows = Array.from({ length: 6 }, (_, index) => ({ ...direction(`s-${index}`),
+    const rows = Array.from({ length: 17 }, (_, index) => ({ ...direction(`s-${index}`),
       createdAt: new Date(now - 100 + index).toISOString() }));
     const report = project({ jobs: [oldJob], steering: rows });
     expect(report.currentResolverPreview).toMatchObject({ scope: 'next_unfrozen_job',
-      selectedIds: ['s-5', 's-4', 's-3', 's-2', 's-1'], omitted: [{ id: 's-0', reason: 'count_limit' }],
-      maximumDirections: 5, maximumCharacters: 3200, isHistoricalJobApplication: false,
+      selectedIds: Array.from({ length: 16 }, (_, index) => `s-${16 - index}`),
+      omitted: [{ id: 's-0', reason: 'count_limit' }],
+      maximumDirections: 16, maximumCharacters: 3200, isHistoricalJobApplication: false,
       historicalResolverOmissionsAvailable: false });
     expect(report.activeContext.contextSteeringIds).toEqual(['old']);
     expect(report.activeContext.use?.omittedIds).toEqual([]);

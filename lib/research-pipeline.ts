@@ -26,6 +26,7 @@ import {
   acquireResearchRefreshLock,
   getFeedback,
   getLearnings,
+  getLearningSignals,
   getPerformanceHistory,
   getResearchAgenda,
   getProtocolSettings,
@@ -41,6 +42,8 @@ import {
   upsertSourceDocuments,
   upsertStoryClusters,
 } from './kv-storage';
+import { buildBanditPolicy } from './bandit';
+import { ALL_FORMATS } from './content-style';
 import {
   buildLegacyFeedbackSemanticBlocks,
   GENERATION_V2_SEMANTIC_BACKFILL_VERSION,
@@ -278,7 +281,7 @@ export function buildResearchAgenda({
   current?: ResearchAgenda | null;
   operatorTopicSignals?: string[];
 }): ResearchAgenda {
-  const profile = voiceProfile || parseSoulMd(agent.name || agent.handle, agent.soulMd || '');
+  const profile = voiceProfile || parseSoulMd(agent.name || agent.handle, agent.soulMd || '', agent.handle);
   const historicalTopics = operatorTopics(performance);
   // Successful post premises are semantic memory, not search queries. Feeding raw
   // theses or learned angles back into sourcing creates noisy, self-referential research.
@@ -971,25 +974,39 @@ export async function refreshAgentResearch(
   }
 
   const now = new Date();
-  const previousState = await getResearchRefreshState(agent.id);
   const sourceModelCalls: GenerationModelCallTrace[] = [];
-  const runningState: ResearchRefreshState = {
+  let runningState: ResearchRefreshState = {
     schemaVersion: 2,
     agentId: agent.id,
     lastStartedAt: now.toISOString(),
-    lastCompletedAt: previousState?.lastCompletedAt || null,
-    adapterRefreshedAt: { ...(previousState?.adapterRefreshedAt || {}) },
-    documentsFetched: previousState?.documentsFetched || 0,
-    storiesQualified: previousState?.storiesQualified || 0,
+    lastCompletedAt: null,
+    adapterRefreshedAt: {},
+    documentsFetched: 0,
+    storiesQualified: 0,
     partialFailures: [],
-    modelCalls: previousState?.modelCalls || [],
+    modelCalls: [],
   };
-  await saveResearchRefreshState(agent.id, runningState);
+  let previousState: ResearchRefreshState | null = null;
 
   try {
-    const [currentAgenda, learnings, performance, feedback, tweets, semanticBlocks, existingClusters, trendSnapshot, settings] = await Promise.all([
+    previousState = await getResearchRefreshState(agent.id);
+    runningState = {
+      schemaVersion: 2,
+      agentId: agent.id,
+      lastStartedAt: now.toISOString(),
+      lastCompletedAt: previousState?.lastCompletedAt || null,
+      adapterRefreshedAt: { ...(previousState?.adapterRefreshedAt || {}) },
+      documentsFetched: previousState?.documentsFetched || 0,
+      storiesQualified: previousState?.storiesQualified || 0,
+      partialFailures: [],
+      modelCalls: previousState?.modelCalls || [],
+    };
+    await saveResearchRefreshState(agent.id, runningState);
+
+    const [currentAgenda, learnings, learningSignals, performance, feedback, tweets, semanticBlocks, existingClusters, trendSnapshot, settings] = await Promise.all([
       getResearchAgenda(agent.id),
       getLearnings(agent.id),
+      getLearningSignals(agent.id),
       getPerformanceHistory(agent.id, 250),
       getFeedback(agent.id),
       getTweets(agent.id),
@@ -998,7 +1015,21 @@ export async function refreshAgentResearch(
       getTrendingCacheSnapshot(agent.id),
       getProtocolSettings(agent.id),
     ]);
-    const voiceProfile = parseSoulMd(agent.name || agent.handle, agent.soulMd || '');
+    const voiceProfile = parseSoulMd(agent.name || agent.handle, agent.soulMd || '', agent.handle);
+    const banditPolicy = buildBanditPolicy({
+      performanceHistory: performance,
+      feedback,
+      signals: learningSignals,
+      allTweets: tweets,
+      allowedFormats: settings?.enabledFormats?.length ? settings.enabledFormats : ALL_FORMATS,
+      candidateTopics: [...new Set([
+        ...voiceProfile.topics,
+        ...(learnings?.topicRankings?.map((entry) => entry.topic) || []),
+        ...tweets.map((tweet) => tweet.topic).filter((topic): topic is string => Boolean(topic)),
+      ])],
+      baseline: null,
+      globalPrior: null,
+    });
     const needsSemanticBackfill = (previousState?.semanticBackfillVersion || 0) < GENERATION_V2_SEMANTIC_BACKFILL_VERSION;
     const backfilledBlocks = needsSemanticBackfill
       ? buildLegacyFeedbackSemanticBlocks({ agentId: agent.id, feedback, tweets, now })
@@ -1027,6 +1058,8 @@ export async function refreshAgentResearch(
       learnings,
       'moderate',
       8,
+      now.getTime(),
+      banditPolicy,
     ).map((signal) => signal.subject);
     const agenda = buildResearchAgenda({
       agent,

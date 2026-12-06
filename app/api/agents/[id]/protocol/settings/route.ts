@@ -1,8 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getProtocolSettings, updateProtocolSettings, getPostLog, getAnalysis, saveBaseline } from '@/lib/kv-storage';
-import { getAccessibleAgentCount } from '@/lib/account-access';
 import { requireAgentAccess, handleAuthError } from '@/lib/auth';
-import { getBillingSummary } from '@/lib/billing';
 import { AutomationEntitlementError, assertAgentAutomationEntitlement, entitlementErrorResponse, getAgentAutomationEntitlement } from '@/lib/automation-entitlement';
 import { readJsonObjectBody, validateProtocolSettingsPatch } from '@/lib/request-validation';
 
@@ -14,11 +12,12 @@ export async function GET(
   const { id } = await params;
   try {
     const { user, agent } = await requireAgentAccess(id);
-    const settings = await getProtocolSettings(id);
-    const postLog = await getPostLog(id, 10);
-    const agentCount = await getAccessibleAgentCount(user);
-    const automationEntitlement = await getAgentAutomationEntitlement(id, { agent, user });
-    return NextResponse.json({ settings, postLog, billing: getBillingSummary(user, agentCount), automationEntitlement });
+    const [settings, postLog, automationEntitlement] = await Promise.all([
+      getProtocolSettings(id),
+      getPostLog(id, 10),
+      getAgentAutomationEntitlement(id, { agent, user }),
+    ]);
+    return NextResponse.json({ settings, postLog, automationEntitlement });
   } catch (err) {
     try { return handleAuthError(err); } catch {}
     return NextResponse.json({ error: 'Failed to fetch settings' }, { status: 500 });
@@ -38,25 +37,13 @@ export async function PATCH(
       return NextResponse.json({ error: parsedBody.error || 'Invalid JSON body' }, { status: 400 });
     }
     const body = parsedBody.value;
-    const agentCount = await getAccessibleAgentCount(user);
     const parsed = validateProtocolSettingsPatch(body);
     if (!parsed.ok || !parsed.value) {
       return NextResponse.json({ error: parsed.error || 'Invalid settings update' }, { status: 400 });
     }
     const updates = parsed.value;
 
-    const isTryingToEnableAutomation = (
-      updates.enabled === true
-      || updates.autoReply === true
-      || updates.proactiveReplies === true
-      || updates.autoFollow === true
-      || updates.agentShoutouts === true
-      || updates.earlyVelocityFollowups === true
-      || updates.supervisedTrendDesk === true
-      || updates.relationshipQueueEnabled === true
-      || updates.portfolioOptimizerEnabled === true
-      || updates.marketingEnabled === true
-    );
+    const isTryingToEnableAutomation = updates.enabled === true;
     if (isTryingToEnableAutomation) {
       await assertAgentAutomationEntitlement(id, { agent, user });
     }

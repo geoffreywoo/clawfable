@@ -19,9 +19,6 @@ export interface ContentStyleConfig {
   };
   banditPolicy?: BanditPolicy | null;
   sourcePlan?: SourcePlannerPlan | null;
-  mediaExperimentRate?: number;
-  portfolioOptimizerEnabled?: boolean;
-  relationshipQueueEnabled?: boolean;
 }
 
 export const DEFAULT_CONTENT_STYLE: ContentStyleConfig = {
@@ -41,9 +38,6 @@ export const DEFAULT_CONTENT_STYLE: ContentStyleConfig = {
     momentumTopic: null,
   },
   banditPolicy: null,
-  mediaExperimentRate: 15,
-  portfolioOptimizerEnabled: true,
-  relationshipQueueEnabled: true,
 };
 
 export const ALL_FORMATS = [

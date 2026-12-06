@@ -1,5 +1,6 @@
 import { normalizeSourceBrief } from '@/lib/source-brief';
 import { normalizeCandidateDisposition } from '@/lib/candidate-disposition';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
@@ -9,7 +10,7 @@ import { mutateRemoteValue } from '@/lib/kv-atomic';
 import { isMaturePerformance } from '@/lib/performance-signals';
 import { deriveMaturePerformanceRewards } from '@/lib/performance-rewards';
 import { computeActionRewards, computeEarlyVelocityScore } from '@/lib/virality-signals';
-import { normalizeUsername } from '@/lib/internal-accounts';
+import { normalizeHandle } from '@/lib/primary-account';
 import { getGeneratedPublishIssue } from '@/lib/generation-origin';
 import { hasCurrentProductionEditorialReceipt } from '@/lib/original-assessment-receipt';
 import { editorialTweet } from './fixtures/original-editorial-receipt';
@@ -86,15 +87,6 @@ function redisServer() {
         strings.set(keys[1], String(Number(strings.get(keys[1]) || 0) + 1));
         strings.set(keys[2], '1'); expiry.set(keys[2], Date.now() + 3_600_000);
         result = 1;
-      } else if (script.includes('clawfable:stripe-claim:v2')) {
-        if (strings.has(keys[0])) return 2;
-        if (strings.has(keys[1])) return decode(strings.get(keys[1])).owner === args[0] ? 1 : 0;
-        strings.set(keys[1], args[1]); expiry.set(keys[1], Date.now() + Number(args[2]) * 1000); result = 1;
-      } else if (script.includes('clawfable:stripe-complete:v2')) {
-        if (strings.has(keys[0])) return 1;
-        if (decode(strings.get(keys[1]))?.owner !== args[0]) return 0;
-        strings.set(keys[0], args[1]); expiry.set(keys[0], Date.now() + Number(args[2]) * 1000);
-        strings.delete(keys[1]); expiry.delete(keys[1]); result = 1;
       } else if (script.includes('COMPARE') || script.includes('local ok, value = pcall')) {
         if (String(decode(strings.get(keys[0]))?.[args[0]] || '') !== args[1]) return 0;
         strings.delete(keys[0]); result = 1;
@@ -113,10 +105,11 @@ function independentStorage(server: ReturnType<typeof redisServer>): typeof impo
   const module = { exports: {} };
   const dependencies: Record<string, unknown> = {
     '@vercel/kv': { kv: server }, './kv-atomic': { mutateRemoteValue },
+    'node:async_hooks': { AsyncLocalStorage },
     './performance-signals': { isMaturePerformance },
     './performance-rewards': { deriveMaturePerformanceRewards },
     './virality-signals': { computeActionRewards, computeEarlyVelocityScore },
-    './internal-accounts': { normalizeUsername },
+    './primary-account': { normalizeHandle },
     './source-brief': { normalizeSourceBrief },
     './candidate-disposition': { normalizeCandidateDisposition },
   };
@@ -136,19 +129,18 @@ async function seedExperiment(server: ReturnType<typeof redisServer>, storage: R
 describe('storage across independent server instances', () => {
   afterEach(() => vi.useRealTimers());
 
-  it('preserves a full X user ID and username index when an atomic user patch rewrites its hash', async () => {
+  it('preserves a full X user ID when normalizing legacy user hashes', async () => {
     const server = redisServer();
     const userId = '1777777777777777777';
     await server.hset(`user:${userId}`, { id: userId, username: 'exactidowner', name: 'Owner',
       createdAt: '2026-09-01T00:00:00.000Z', billingStatus: 'active', lastPaidAmountCents: 4900 });
     const storage = independentStorage(server);
-    expect((await storage.getUser(userId))?.id).toBe(userId);
-    const updated = await storage.updateUser(userId, { billingEmail: 'owner@example.invalid' });
-    expect(updated.id).toBe(userId);
-    expect(updated.lastPaidAmountCents).toBe(4900);
-    expect(server.hashes.get(`user:${userId}`)?.id).toBe(userId);
-    expect(await server.get('user:username:exactidowner')).toBe(userId);
-    expect((await independentStorage(server).getUserByUsername('exactidowner'))?.id).toBe(userId);
+    expect(await storage.getUser(userId)).toEqual({
+      id: userId,
+      username: 'exactidowner',
+      name: 'Owner',
+      createdAt: '2026-09-01T00:00:00.000Z',
+    });
   });
 
   it('normalizes numeric account IDs from KV without invalidating the bound editorial receipt', async () => {
@@ -172,29 +164,6 @@ describe('storage across independent server instances', () => {
     const differentAccount = await storage.getTweet('12409', { fresh: true });
     expect(differentAccount.agentId).toBe('14');
     expect(hasCurrentProductionEditorialReceipt(differentAccount)).toBe(false);
-  });
-
-  it('preserves a refund when another server updates the customer email from an older cached user', async () => {
-    const server = redisServer(), left = independentStorage(server), right = independentStorage(server);
-    await server.hset('user:owner-1', {
-      id: 'owner-1', username: 'owner', name: 'Owner', billingStatus: 'active', plan: 'pro',
-      paidThrough: '2026-10-01T00:00:00.000Z', lastPaidInvoiceId: 'invoice-1', lastPaidAmountCents: 4900,
-      billingEmail: 'old@example.invalid', createdAt: '2026-09-01T00:00:00.000Z',
-    });
-    await Promise.all([left.getUser('owner-1'), right.getUser('owner-1')]);
-    server.race('user:owner-1');
-    await Promise.all([
-      left.updateUser('owner-1', {
-        billingStatus: 'unpaid', paidThrough: null, lastPaidAmountCents: 0, lastRefundedInvoiceId: 'invoice-1',
-      }),
-      right.updateUser('owner-1', { billingEmail: 'new@example.invalid' }),
-    ]);
-    expect(await independentStorage(server).getUser('owner-1')).toMatchObject({
-      billingStatus: 'unpaid', paidThrough: null, lastPaidAmountCents: 0, lastRefundedInvoiceId: 'invoice-1',
-      billingEmail: 'new@example.invalid', lastPaidInvoiceId: 'invoice-1', username: 'owner',
-    });
-    expect(server.conflicts()).toBeGreaterThan(0);
-    expect(await server.get('user:username:owner')).toBe('owner-1');
   });
 
   it('bypasses a warmed queue hash when a different server changes the draft before version capture', async () => {
@@ -426,18 +395,20 @@ describe('storage across independent server instances', () => {
     expect(await replay.getDraftExperiment('exp-1')).toMatchObject({ finalReward: 0.6, status: 'measured' });
   });
 
-  it('retries ambiguous Stripe claims/completion and recovers a terminated worker after lease expiry', async () => {
-    vi.useFakeTimers();
-    const server = redisServer(), left = independentStorage(server), right = independentStorage(server);
-    server.loseNextResponse('clawfable:stripe-claim:v2');
-    expect(await left.claimStripeWebhookEvent('evt-1', 'owner-a')).toMatchObject({ status: 'claimed' });
-    expect(await right.claimStripeWebhookEvent('evt-1', 'owner-b')).toMatchObject({ status: 'busy' });
-    vi.advanceTimersByTime(331_000);
-    expect(await right.claimStripeWebhookEvent('evt-1', 'owner-b')).toMatchObject({ status: 'claimed' });
-    expect(await left.releaseStripeWebhookEvent('evt-1', 'owner-a')).toBe(false);
-    expect(await left.completeStripeWebhookEvent('evt-1', 'owner-a')).toBe(false);
-    server.loseNextResponse('clawfable:stripe-complete:v2');
-    expect(await right.completeStripeWebhookEvent('evt-1', 'owner-b')).toBe(true);
-    expect(await left.claimStripeWebhookEvent('evt-1', 'owner-c')).toMatchObject({ status: 'completed' });
+  it('preserves concurrent protocol updates across independent instances without clobbering enabled or lastPostedAt', async () => {
+    const server = redisServer(), pauser = independentStorage(server), cron = independentStorage(server);
+    await pauser.updateProtocolSettings('13', { enabled: true, postsPerDay: 4, lastPostedAt: null });
+    server.race('agent:13:protocol');
+    const [paused, stamped] = await Promise.all([
+      pauser.updateProtocolSettings('13', { enabled: false }),
+      cron.updateProtocolSettings('13', { lastPostedAt: '2026-12-01T12:00:00.000Z' }),
+    ]);
+    const final = await pauser.getProtocolSettings('13');
+    expect(final.enabled).toBe(false);
+    expect(final.postsPerDay).toBe(4);
+    expect(final.lastPostedAt).toBe('2026-12-01T12:00:00.000Z');
+    expect(paused.enabled).toBe(false);
+    expect(stamped.lastPostedAt).toBe('2026-12-01T12:00:00.000Z');
+    expect(server.conflicts()).toBeGreaterThanOrEqual(1);
   });
 });

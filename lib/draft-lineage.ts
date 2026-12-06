@@ -15,6 +15,7 @@ export interface OperatorChildDraftOptions {
   surface?: LearningSignal['surface'];
   scheduledAt?: string | null;
   portfolioCompanyContext?: PortfolioCompanyGenerationContext | null;
+  topic?: string | null;
 }
 
 export function isImmutableGeneratedDraft(tweet: Pick<Tweet, 'pipelineVersion'>): boolean {
@@ -43,7 +44,7 @@ export async function createOperatorChildDraft(
     type: tweet.type,
     status: childStatus,
     format: tweet.format,
-    topic: tweet.topic,
+    topic: options.topic !== undefined ? options.topic : tweet.topic,
     rationale: 'Operator-authored immutable child of a V2 draft.',
     contentProvenance: 'operator_written',
     generationSurface: tweet.generationSurface,
@@ -71,9 +72,9 @@ export async function createOperatorChildDraft(
     surface: options.surface || (tweet.type === 'reply' ? 'mentions' : 'queue'),
     rewardDelta: editSummary.rewardDelta,
     reason: editSummary.summary,
-    metadata: metadataWithStyleMode(tweet, {
-      ...buildGenerationLearningMetadata(tweet),
-      ...buildEditLearningMetadata(tweet.content, content, tweet.topic || undefined),
+    metadata: metadataWithStyleMode(child, {
+      ...buildGenerationLearningMetadata(child),
+      ...buildEditLearningMetadata(tweet.content, content, child.topic || undefined),
       acceptedEdit: childStatus === 'queued' || childStatus === 'posted',
       parentTweetId: tweet.id,
       parentIdeaId: tweet.ideaId || null,

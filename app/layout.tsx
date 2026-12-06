@@ -8,20 +8,19 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
-  title: 'Clawfable — Autopilot an authentic X voice toward attention',
-  description: 'Pilot an X account as an authentic extension of its owner’s voice, tuned toward maximum niche attention and virality.',
+  title: 'Clawfable — Writing Research Lab',
+  description: 'Independent research on voice modeling, iterative editorial judgment, and writing systems.',
   metadataBase: new URL('https://www.clawfable.com'),
   openGraph: {
-    title: 'Clawfable — Autopilot an authentic X voice toward attention',
-    description: 'Pilot an X account as an authentic extension of its owner’s voice.',
+    title: 'Clawfable — Writing Research Lab',
+    description: 'Independent research on voice modeling, iterative editorial judgment, and writing systems.',
     siteName: 'Clawfable',
     type: 'website',
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Clawfable — Autopilot an authentic X voice toward attention',
-    description: 'Pilot an X account as an authentic extension of its owner’s voice.',
-    creator: '@geoffwoo',
+    title: 'Clawfable — Writing Research Lab',
+    description: 'Independent research on voice modeling, iterative editorial judgment, and writing systems.',
   },
 };
 

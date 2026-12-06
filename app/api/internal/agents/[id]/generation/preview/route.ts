@@ -12,7 +12,6 @@ import {
   acquireAutopilotLock,
   getAgent,
   getAnalysis,
-  getProductFacts,
   getTrendingCache,
   releaseAutopilotLock,
   resetReadCache,
@@ -29,7 +28,7 @@ import type {
   PublishingGenerationRequest,
 } from '@/lib/types';
 const MAX_PREVIEW_COUNT = 5;
-const GENERATION_SURFACES = new Set<GenerationSurface>(['original', 'reply', 'followup', 'remix', 'marketing', 'relationship']);
+const GENERATION_SURFACES = new Set<GenerationSurface>(['original', 'reply', 'followup', 'remix', 'relationship']);
 const ALLOWED_MODEL_STACKS = new Set<GenerationModelStackId>([
   PUBLISHING_V2_ASTRA_MODEL_STACK,
   PUBLISHING_V2_MODEL_STACK,
@@ -56,7 +55,7 @@ function evidence(value: unknown): GenerationEvidenceReference | null {
   const content = text(raw.content, 8000);
   const kind = text(raw.kind, 80) as GenerationEvidenceReference['kind'];
   const validKinds = new Set<GenerationEvidenceReference['kind']>([
-    'research_source', 'target_post', 'thread_context', 'original_post', 'performance_snapshot', 'product_fact', 'remix_parent',
+    'research_source', 'target_post', 'thread_context', 'original_post', 'performance_snapshot', 'remix_parent',
   ]);
   if (!id || !content || !validKinds.has(kind)) return null;
   const url = text(raw.url, 2000) || null;
@@ -122,22 +121,6 @@ async function publishingRequest(body: Record<string, unknown>, agentId: string)
       changesClaim: body.changesClaim === true,
       inheritedEvidence,
     };
-  }
-  if (surface === 'marketing') {
-    const productFacts = (await getProductFacts()).map((fact): GenerationEvidenceReference => ({
-      id: fact.id,
-      kind: 'product_fact',
-      sourceDocumentId: null,
-      url: fact.provenanceUrl,
-      title: fact.provenanceLabel,
-      publisher: `owner:${fact.verifiedByUserId}`,
-      content: fact.statement,
-      publishedAt: fact.verifiedAt,
-      verifiedAt: fact.verifiedAt,
-      expiresAt: fact.expiresAt,
-      trustTier: 'primary',
-    }));
-    return { surface, triggerId, productFacts };
   }
   const targetPost = evidence(body.targetPost);
   const targetHandle = text(body.targetHandle, 100).replace(/^@/, '');

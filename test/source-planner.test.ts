@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildBanditSlotPlan, type BanditPolicy, type BanditArmScore } from '@/lib/bandit';
+import type { BanditPolicy, BanditArmScore } from '@/lib/bandit';
 import { buildGenerationBriefsV2 } from '@/lib/generation-v2';
 import {
   buildManualTopicProfile,
@@ -1463,7 +1463,7 @@ describe('source planner', () => {
     expect(plan.laneCounts.trend_adjacent_explore).toBeGreaterThan(0);
   });
 
-  it('preserves source-lane assignments and trend ids in bandit slot planning', () => {
+  it('preserves source-lane assignments and trend ids in source planning', () => {
     const sourcePlan = buildSourcePlannerPlan({
       count: 3,
       autonomyMode: 'balanced',
@@ -1492,21 +1492,9 @@ describe('source planner', () => {
       fallbackTopics: ['inference chip packaging'],
     });
 
-    const slots = buildBanditSlotPlan(buildPolicy(), {
-      count: 3,
-      explorationRate: 35,
-      sourcePlan,
-    });
-
-    expect(slots).toHaveLength(3);
-    expect(slots.some((slot) => slot.sourceLane === 'manual_core_exploit')).toBe(true);
-    expect(slots.some((slot) => slot.trendTopicId === '42')).toBe(true);
-    expect(slots.map((slot) => slot.sourceLane)).toEqual(sourcePlan.slots.map((slot) => slot.sourceLane));
-    expect(slots.map((slot) => slot.trendTopicId)).toEqual(sourcePlan.slots.map((slot) => slot.trendTopicId));
-    const trendTopicIds = slots
-      .map((slot) => slot.trendTopicId)
-      .filter((value): value is string => Boolean(value));
-    expect(new Set(trendTopicIds).size).toBe(trendTopicIds.length);
+    expect(sourcePlan.slots).toHaveLength(3);
+    expect(sourcePlan.slots.some((slot) => slot.sourceLane === 'manual_core_exploit')).toBe(true);
+    expect(sourcePlan.slots.some((slot) => slot.trendTopicId === '42')).toBe(true);
   });
 });
 

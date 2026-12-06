@@ -1,36 +1,8 @@
 # TODOS
 
-## Activation Funnel
+## Focus
 
-No open P1 items.
-
-## Product
-
-### Add analytics UI only after event volume is meaningful
-
-**What:** Build the funnel visualization and retention views after event logging has enough real usage to justify interpretation.
-
-**Why:** Logging is useful immediately, but a dashboard with tiny sample size creates false confidence and scope creep.
-
-**Context:** Funnel instrumentation is now complete (all 5 milestones wired + `computeFunnelSummary` + metrics API). The UI should wait until the data is decision-grade.
-
-**Effort:** M
-**Priority:** P3
-**Depends on:** Real user traffic generating event volume
-
-## Platform
-
-### Revisit broad multi-agent packaging after the one-account wedge is proven
-
-**What:** Delay new multi-agent power-user UX, pricing expansion, and broader control-plane work until the single-account activation funnel proves conversion and retention.
-
-**Why:** The current risk is not missing enterprise surface area. It is failing to prove one account can trust autopilot enough to launch and keep posting.
-
-**Context:** CEO review narrowed the wedge to one paid outcome. Future multi-agent workflow work should be grounded in that proof instead of assumed upfront.
-
-**Effort:** L
-**Priority:** P3
-**Depends on:** Activation funnel metrics and retention evidence
+Clawfable is dedicated to `@geoffwoo` (Agent `13`) as a learning, iterative, viral X writer behind a generic static Writing Research Lab homepage (`/`). Multi-tenant SaaS pages, Stripe billing, `@AntiHunterAI` probation scripts, and browser-companion/Engage bloat are shut down.
 
 ## Learning and Growth (data-gated)
 
@@ -83,9 +55,8 @@ The full-repo audit (16 dimensions, 3-lens verification) shipped its confirmed f
 
 ## Completed
 
-- **Audit follow-ups (2026-09-02)** — measured outcomes now order gate-passing drafts (`scoreLearnedArmPrior` + `V2_LEARNED_PRIOR_SELECTION_WEIGHT`); a queue version counter cancels an autopost when the operator mutates the queue mid-tick; the pending SOUL.md proposal has an approve/dismiss route and panel; malformed bodies return 400 across fifteen mutation routes; the dead `tier` option is gone.
+- **Single-account `@geoffwoo` streamlining & Nov 28 audit fixes (2026-12-05)** — shut down multi-tenant SaaS pricing/souls, Stripe billing, `@AntiHunterAI`/probation sidecars, and browser-companion/Engage; converted `/` to a static generic Writing Research Lab page; locked access and crons down to `@geoffwoo` via `lib/primary-account.ts` and `getPrimaryAgent()`; replaced `updateProtocolSettings` lock with distributed CAS and global `readCache` with `AsyncLocalStorage`; guarded `/api/agents/[id]/queue` POST JSON parsing; raised editorial steering cap to 16; gated expired Anti Fund portfolio snapshot; fixed counterfactual/proposal false positives in `lib/claim-evidence.ts`; expanded `checkPerformance` ledger window to 5000 with inferred checkpoint rank; added `EditorialContextError` traceability; eliminated duplicate KV reads, `O(M*H log H)` reward recomputation, and cycle imports; reduced background UI polling.
+- **Audit follow-ups (2026-09-02)** — measured outcomes now order gate-passing drafts (`scoreLearnedArmPrior` + `V2_LEARNED_PRIOR_SELECTION_WEIGHT`); a queue version counter cancels an autopost when the operator mutates the queue mid-tick; the pending SOUL.md proposal has an approve/dismiss route and panel; malformed bodies return 400 across mutation routes; the dead `tier` option is gone.
 - **Full-repo audit remediation (2026-09-02)** — eight fix clusters on main: auth token capture and secret exposure, storage lost-write race and silent KV fallback, bandit reward saturation and double observation, Geoffrey-only judging and floors for every account, preflight cringe veto, checkpoint ladder, quote/bookmark baselines, Anthropic schema transform, ranking inversion on first autopost, operator-draft quarantine, cadence cap drift, seed eligibility, soul-parser topic pollution, approval-mode soul evolution, route hardening, and iPhone rendering.
-- **Launch orchestration** — Already server-side in `lib/setup-launch.ts` (single atomic endpoint)
-- **Survivability guardrails** — `lib/survivability.ts`: posting jitter ±15%, original-post daily hard cap (12), proactive engagement excluded from original-post cap, content diversity gate, near-duplicate detection (bigram), postsPerDay clamped to 12 max. Wired into autopilot + protocol settings + launch.
-- **Funnel instrumentation** — All 5 milestones wired (`wizard_start`, `wizard_soul_complete`, `preview_approve`, `first_post`, `tenth_post`). `getFunnelEvents` + `computeFunnelSummary` reader. Funnel summary exposed on metrics API.
+- **Survivability guardrails** — `lib/survivability.ts`: posting jitter ±15%, original-post daily hard cap, content diversity gate, near-duplicate detection (bigram), postsPerDay clamped to cap. Wired into autopilot + protocol settings.
 - All earlier ad hoc TODOs were resolved before this review cycle.

@@ -4,6 +4,7 @@ import { EFFICIENT_GENERATION_POLICY } from './generation-efficiency';
 import { EXPIRED_ORIGINAL_RECEIPT_MESSAGE } from './source-validity';
 import { captureOriginalPaidRecovery, ORIGINAL_PAID_RECOVERY_KEY } from './original-paid-recovery';
 import { committedAiSpend, nextAiBudgetDayAt, type AiBudgetExhaustionScope, type AiSpendAttempt, type AiSpendLedger } from './ai-budget';
+import { isPrimaryAgentId } from './primary-account';
 
 export const GENERATION_JOB_VERSION = 'durable-original-2';
 export const GENERATION_JOB_NAMESPACE = 'generation-job';
@@ -26,7 +27,7 @@ export interface GenerationJob {
   result?: unknown[];
 }
 export function durableGenerationEnabled(agentId: string, settings: { durableGenerationEnabled?: boolean }): boolean {
-  return agentId === '13' && settings.durableGenerationEnabled === true;
+  return isPrimaryAgentId(agentId) && settings.durableGenerationEnabled === true;
 }
 export const getGenerationJob = (agentId: string) => getAiOperationalState<GenerationJob>(agentId, GENERATION_JOB_NAMESPACE);
 export const getGenerationJobRecord = (agentId:string, id:string) => getAiOperationalState<GenerationJob>(agentId, `generation-job:${id}`);
@@ -157,7 +158,7 @@ export async function acknowledgeGenerationQueue(agentId: string, runId: string,
   await mutateAiOperationalState<GenerationJob,void>(agentId,GENERATION_JOB_NAMESPACE,current=>{
     if (!current || current.id !== runId) return {value:current!,result:undefined,skip:true};
     const attemptedIdeas=[...new Set([...current.checkpoints.attemptedIdeas as string[] || [],...current.checkpoints.selectedIdeas as string[] || []])];
-    const continuous = agentId === '13' && (current.input as { durableGeneration?: boolean } | null)?.durableGeneration === true;
+    const continuous = isPrimaryAgentId(agentId) && (current.input as { durableGeneration?: boolean } | null)?.durableGeneration === true;
     const used = new Set([...attemptedIdeas,...current.checkpoints.queuedIdeas as string[] || []]);
     const reserveIdeas = (current.checkpoints.reserveIdeas as string[] || []).filter(id=>!used.has(id));
     const retryReserve = !queued && continuous && reserveIdeas.length > 0;

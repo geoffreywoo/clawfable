@@ -96,17 +96,35 @@ describe('explicit owner editorial steering', () => {
 
   it('reports current count and character omissions without consuming or changing directions', async () => {
     const agent = 'steering-selection-coverage';
-    for (let i = 0; i < 6; i++) await saveEditorialSteering(agent, 'owner', input(`standing-${i}`, {
+    for (let i = 0; i < 17; i++) await saveEditorialSteering(agent, 'owner', input(`standing-${i}`, {
       scope: 'standing', instruction: `Direction ${i}`,
     }), now + i);
     const before = await ledger(agent);
-    const rows = await getEditorialSteering(agent, now + 10);
+    const rows = await getEditorialSteering(agent, now + 20);
     const selection = selectEditorialSteeringRows(rows, 'not-claimed');
-    expect(selection.selected).toHaveLength(5);
+    expect(selection.selected).toHaveLength(16);
     expect(selection.omitted).toEqual([{ id: rows[0].id, reason: 'count_limit' }]);
     expect(selectEditorialSteeringRows(rows.slice(0, 4).map(row => ({ ...row, instruction: 'x'.repeat(900) })), 'not-claimed')
       .omitted).toEqual([{ id: rows[0].id, reason: 'character_limit' }]);
     expect(await ledger(agent)).toEqual(before);
+  });
+
+  it('retains seven concise standing instructions within the character budget', async () => {
+    const agent = 'steering-seven-standing';
+    const instructions = [
+      'Topic selection and then creativity of the copy and take is the most important.',
+      'My voice should be aggro ai visionary.',
+      'Prefer concrete company and product judgments.',
+      'Avoid templated AI contrast cadences.',
+      'Use lowercase casually when natural.',
+      'Keep takes compact and sharp.',
+      'Never invent private experience or metrics.',
+    ];
+    for (const [index, instruction] of instructions.entries()) {
+      await saveEditorialSteering(agent, 'owner', input(`s-${index}`, { scope: 'standing', instruction }), now + index);
+    }
+    const selected = await claimEditorialSteeringForJob(agent, 'job-7', now + 20);
+    expect(selected).toHaveLength(7);
   });
 
   it('preserves the entire bounded audit instead of silently pruning old records', async () => {

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { TweetDecisionPanel } from '@/app/components/tweet-decision-panel';
 import { getAutopilotScheduleStatus } from '@/lib/autopilot-status';
 import type { LearningSnapshot } from '@/lib/learning-snapshot';
@@ -10,7 +10,7 @@ interface QueueTabProps {
   agentId: string;
 }
 
-const QUEUE_REFRESH_INTERVAL_MS = 15000;
+const QUEUE_REFRESH_INTERVAL_MS = 45000;
 const DELETE_REASON_OPTIONS: Array<{ code: QueueFeedbackReasonCode; label: string }> = [
   { code: 'bad_source_topic', label: 'Bad source/topic' },
   { code: 'bad_premise', label: 'Bad premise' },
@@ -43,11 +43,29 @@ export function QueueTab({ agentId }: QueueTabProps) {
   const [deleteSubmitting, setDeleteSubmitting] = useState(false);
   const [deletionFeedback, setDeletionFeedback] = useState<Record<string, string>>({});
   const [submittingDeletionId, setSubmittingDeletionId] = useState<string | null>(null);
+  const lastRefreshAtRef = useRef(0);
 
-  const refreshQueueState = useCallback(async () => {
+  const loadLearningSnapshot = useCallback(async () => {
     try {
       const res = await fetch(
-        `/api/agents/${agentId}/dashboard?sections=queue,agent,protocol,learning`,
+        `/api/agents/${agentId}/dashboard?sections=learning`,
+        { cache: 'no-store' }
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.learning !== undefined) {
+        setLearningSnapshot(data.learning ?? null);
+      }
+    } catch {
+      // ignore
+    }
+  }, [agentId]);
+
+  const refreshQueueState = useCallback(async () => {
+    lastRefreshAtRef.current = Date.now();
+    try {
+      const res = await fetch(
+        `/api/agents/${agentId}/dashboard?sections=queue,agent,protocol`,
         { cache: 'no-store' }
       );
       const data = await res.json();
@@ -57,13 +75,11 @@ export function QueueTab({ agentId }: QueueTabProps) {
               tweet.status === 'queued'
               || tweet.status === 'quarantined'
               || tweet.status === 'deleted_from_x'
-              || (tweet.status === 'draft' && tweet.type === 'reply' && Boolean(tweet.followupForTweetId))
             ))
         : [];
       setQueue(visibleTweets);
       setAgentConnected(data.agent?.isConnected === 1);
       setAutopilotSettings(data.protocol?.settings ?? null);
-      setLearningSnapshot(data.learning ?? null);
     } catch {
       // ignore
     }
@@ -72,28 +88,33 @@ export function QueueTab({ agentId }: QueueTabProps) {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      await refreshQueueState();
+      await Promise.all([refreshQueueState(), loadLearningSnapshot()]);
       if (!cancelled) setLoading(false);
     })();
     return () => {
       cancelled = true;
     };
-  }, [refreshQueueState]);
+  }, [refreshQueueState, loadLearningSnapshot]);
 
   useEffect(() => {
-    const refreshIfVisible = () => {
+    const refreshFromInterval = () => {
       if (document.visibilityState !== 'visible') return;
       void refreshQueueState();
     };
+    const refreshFromEvent = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastRefreshAtRef.current < 1000) return;
+      void refreshQueueState();
+    };
 
-    const interval = window.setInterval(refreshIfVisible, QUEUE_REFRESH_INTERVAL_MS);
-    window.addEventListener('focus', refreshIfVisible);
-    document.addEventListener('visibilitychange', refreshIfVisible);
+    const interval = window.setInterval(refreshFromInterval, QUEUE_REFRESH_INTERVAL_MS);
+    window.addEventListener('focus', refreshFromEvent);
+    document.addEventListener('visibilitychange', refreshFromEvent);
 
     return () => {
       window.clearInterval(interval);
-      window.removeEventListener('focus', refreshIfVisible);
-      document.removeEventListener('visibilitychange', refreshIfVisible);
+      window.removeEventListener('focus', refreshFromEvent);
+      document.removeEventListener('visibilitychange', refreshFromEvent);
     };
   }, [refreshQueueState]);
 
@@ -371,8 +392,7 @@ export function QueueTab({ agentId }: QueueTabProps) {
   };
 
   const queuedTweets = queue.filter((tweet) => tweet.status === 'queued');
-  const followupDrafts = queue.filter((tweet) => tweet.status === 'draft' && tweet.type === 'reply' && Boolean(tweet.followupForTweetId));
-  const activeQueuedTweets = [...followupDrafts, ...queuedTweets.filter((tweet) => !tweet.quarantinedAt)];
+  const activeQueuedTweets = queuedTweets.filter((tweet) => !tweet.quarantinedAt);
   const quarantinedTweets = queue.filter((tweet) => tweet.status === 'quarantined' || Boolean(tweet.quarantinedAt));
   const feedbackTweets = queue.filter((tweet) => tweet.status === 'deleted_from_x');
   const scheduleStatus = autopilotSettings
@@ -638,7 +658,13 @@ export function QueueTab({ agentId }: QueueTabProps) {
                       <button
                         className="btn btn-ghost btn-sm"
                         style={{ paddingInline: 0, color: openDecisionId === tweet.id ? 'var(--primary)' : 'var(--text-muted)' }}
-                        onClick={() => setOpenDecisionId(openDecisionId === tweet.id ? null : tweet.id)}
+                        onClick={() => {
+                          const next = openDecisionId === tweet.id ? null : tweet.id;
+                          setOpenDecisionId(next);
+                          if (next && !learningSnapshot) {
+                            void loadLearningSnapshot();
+                          }
+                        }}
                       >
                         {openDecisionId === tweet.id ? 'Hide why' : 'Why this draft'}
                       </button>

@@ -5,12 +5,12 @@ const {
   buildGenerationContextMock,
   generatePublishingBatchV2Mock,
   checkRateLimitMock,
-  getAgentAutomationEntitlementMock,
+  assertAgentAutomationEntitlementMock,
 } = vi.hoisted(() => ({
   buildGenerationContextMock: vi.fn(),
   generatePublishingBatchV2Mock: vi.fn(),
   checkRateLimitMock: vi.fn(async () => true),
-  getAgentAutomationEntitlementMock: vi.fn(),
+  assertAgentAutomationEntitlementMock: vi.fn(),
 }));
 
 vi.mock('@/lib/kv-storage', async () => {
@@ -25,7 +25,7 @@ vi.mock('@/lib/automation-entitlement', async () => {
   const actual = await vi.importActual<typeof import('@/lib/automation-entitlement')>('@/lib/automation-entitlement');
   return {
     ...actual,
-    getAgentAutomationEntitlement: getAgentAutomationEntitlementMock,
+    assertAgentAutomationEntitlement: assertAgentAutomationEntitlementMock,
   };
 });
 
@@ -49,6 +49,7 @@ vi.mock('@/lib/publishing-v2', () => ({
 
 import { POST as generateTweetPOST } from '@/app/api/agents/[id]/generate-tweet/route';
 import { POST as protocolGeneratePOST } from '@/app/api/agents/[id]/protocol/generate/route';
+import { AutomationEntitlementError } from '@/lib/automation-entitlement';
 
 function makeAnalysis(agentId: string) {
   return {
@@ -75,16 +76,12 @@ function makeAnalysis(agentId: string) {
   };
 }
 
-function freeEntitlement() {
+function primaryEntitlement() {
   return {
-    source: 'billing',
-    eligible: false,
-    reason: 'A paid plan is required for automation.',
-    verifiedAt: null,
-    paidThrough: null,
-    paidInvoiceId: null,
-    paidAmountCents: null,
-    paidCurrency: null,
+    source: 'primary_account' as const,
+    eligible: true,
+    reason: 'Automation is enabled for the primary @geoffwoo account.',
+    verifiedAt: '2026-08-02T00:00:00.000Z',
   };
 }
 
@@ -128,8 +125,8 @@ describe('generation route wiring', () => {
     generatePublishingBatchV2Mock.mockReset();
     checkRateLimitMock.mockReset();
     checkRateLimitMock.mockResolvedValue(true);
-    getAgentAutomationEntitlementMock.mockReset();
-    getAgentAutomationEntitlementMock.mockResolvedValue(freeEntitlement());
+    assertAgentAutomationEntitlementMock.mockReset();
+    assertAgentAutomationEntitlementMock.mockResolvedValue(primaryEntitlement());
 
     buildGenerationContextMock.mockResolvedValue({
       voiceProfile: {
@@ -161,30 +158,15 @@ describe('generation route wiring', () => {
       settings: {
         enabled: false,
         postsPerDay: 3,
-        activeHoursStart: 0,
-        activeHoursEnd: 24,
         minQueueSize: 5,
-        autoReply: false,
-        maxRepliesPerRun: 3,
-        replyIntervalMins: 60,
         lastPostedAt: null,
-        lastRepliedAt: null,
         totalAutoPosted: 0,
-        totalAutoReplied: 0,
         lengthMix: { short: 20, medium: 40, long: 40 },
         autonomyMode: 'balanced',
         explorationRate: 35,
         enabledFormats: ['hot_take'],
-        qtRatio: 0,
-        marketingEnabled: false,
-        marketingMix: 0,
-        marketingRole: 'product',
         soulEvolutionMode: 'off',
         lastEvolvedAt: null,
-        proactiveReplies: false,
-        proactiveLikes: false,
-        autoFollow: false,
-        agentShoutouts: false,
         peakHours: [],
         contentCalendar: {},
       },
@@ -304,16 +286,19 @@ describe('generation route wiring', () => {
       style: expect.objectContaining({ enabledFormats: ['hot_take'], autonomyMode: 'balanced' }),
       recentPosts: ['recent tweet'],
       memory: expect.objectContaining({ alwaysDoMoreOfThis: ['Lead with specifics'] }),
-      mode: 'preview',
+      mode: 'manual',
     }));
   });
 
-  it('clamps a free first-batch preview to two drafts instead of rejecting it', async () => {
-    const agentId = 'route-preview-free-clamp-agent';
+  it('returns the full requested batch without unpaid preview clamping', async () => {
+    const agentId = 'route-preview-full-batch-agent';
     await saveAnalysis(agentId, makeAnalysis(agentId));
     generatePublishingBatchV2Mock.mockResolvedValueOnce([
-      generatedCandidate({ content: 'First free preview draft.', draftCandidateId: 'draft-free-1' }),
-      generatedCandidate({ content: 'Second free preview draft.', draftCandidateId: 'draft-free-2' }),
+      generatedCandidate({ content: 'First preview draft.', draftCandidateId: 'draft-1' }),
+      generatedCandidate({ content: 'Second preview draft.', draftCandidateId: 'draft-2' }),
+      generatedCandidate({ content: 'Third preview draft.', draftCandidateId: 'draft-3' }),
+      generatedCandidate({ content: 'Fourth preview draft.', draftCandidateId: 'draft-4' }),
+      generatedCandidate({ content: 'Fifth preview draft.', draftCandidateId: 'draft-5' }),
     ]);
 
     const response = await generateTweetPOST(
@@ -327,13 +312,36 @@ describe('generation route wiring', () => {
     const data = await response.json();
 
     expect(response.status).toBe(200);
-    expect(data.previewLimited).toBe(true);
-    expect(data.tweets).toHaveLength(2);
+    expect(data.previewLimited).toBeUndefined();
+    expect(data.tweets).toHaveLength(5);
     expect(generatePublishingBatchV2Mock).toHaveBeenCalledWith(expect.objectContaining({
       agentId,
-      count: 2,
+      count: 5,
       mode: 'preview',
     }));
+  });
+
+  it('rejects non-primary accounts with 403 primary_account_required', async () => {
+    const agentId = 'non-primary-agent';
+    assertAgentAutomationEntitlementMock.mockRejectedValueOnce(new AutomationEntitlementError({
+      source: 'none',
+      eligible: false,
+      reason: 'Automation is disabled for non-primary accounts.',
+      verifiedAt: '2026-08-02T00:00:00.000Z',
+    }));
+
+    const response = await generateTweetPOST(
+      new Request('http://localhost/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ count: 2 }),
+      }) as any,
+      { params: Promise.resolve({ id: agentId }) }
+    );
+    const data = await response.json();
+
+    expect(response.status).toBe(403);
+    expect(data.code).toBe('primary_account_required');
   });
 
   it('does not consume generation or free-preview rate limits for a rejected body', async () => {

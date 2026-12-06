@@ -9,11 +9,11 @@ import {
 const {
   buildGenerationContextMock,
   generatePublishingBatchV2Mock,
-  getAgentAutomationEntitlementMock,
+  assertAgentAutomationEntitlementMock,
 } = vi.hoisted(() => ({
   buildGenerationContextMock: vi.fn(),
   generatePublishingBatchV2Mock: vi.fn(),
-  getAgentAutomationEntitlementMock: vi.fn(),
+  assertAgentAutomationEntitlementMock: vi.fn(),
 }));
 
 vi.mock('@/lib/auth', () => ({
@@ -38,7 +38,7 @@ vi.mock('@/lib/automation-entitlement', async () => {
   const actual = await vi.importActual<typeof import('@/lib/automation-entitlement')>('@/lib/automation-entitlement');
   return {
     ...actual,
-    getAgentAutomationEntitlement: getAgentAutomationEntitlementMock,
+    assertAgentAutomationEntitlement: assertAgentAutomationEntitlementMock,
   };
 });
 
@@ -141,7 +141,7 @@ describe('remix route lineage', () => {
   beforeEach(() => {
     buildGenerationContextMock.mockReset();
     generatePublishingBatchV2Mock.mockReset();
-    getAgentAutomationEntitlementMock.mockReset();
+    assertAgentAutomationEntitlementMock.mockReset();
     buildGenerationContextMock.mockResolvedValue({
       voiceProfile: { tone: 'direct', topics: ['operations'], antiGoals: [], communicationStyle: 'plain', summary: 'summary' },
       learnings: null,
@@ -151,15 +151,11 @@ describe('remix route lineage', () => {
       memory: null,
       signals: [],
     });
-    getAgentAutomationEntitlementMock.mockResolvedValue({
-      source: 'agent_exemption',
+    assertAgentAutomationEntitlementMock.mockResolvedValue({
+      source: 'primary_account',
       eligible: true,
-      reason: 'test exemption',
+      reason: 'primary account',
       verifiedAt: new Date().toISOString(),
-      paidThrough: null,
-      paidInvoiceId: null,
-      paidAmountCents: null,
-      paidCurrency: null,
     });
   });
 

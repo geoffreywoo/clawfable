@@ -99,7 +99,7 @@ import {
   isCompanyLedGeoffreyPost,
 } from './geoffrey-content-mix';
 import { getAutonomyConfidenceThreshold } from './autonomy-policy';
-import { isUnderTestedBanditArm, scoreLearnedArmPrior } from './bandit';
+import { isUnderTestedBanditArm, scoreLearnedArmPrior, scoreTopicBanditSignal, type TopicBanditSignal } from './bandit';
 import { DYNAMIC_SEED_TTL_DAYS, pruneExpiredDynamicSeeds, type DynamicIdeaSeed } from './seed-synthesis';
 import { selectApprovedEditExamples, type ApprovedEditExample } from './learning-loop';
 import { editorialTopicOutcomePriorFor, type EditorialTopicOutcomeLearning, type EditorialTopicOutcomePrior } from './editorial-topic-learning';
@@ -168,9 +168,10 @@ import {
   getAntiFundAutonomousPromotionPolicyIssue,
   getAntiFundPortfolioPolicyIssues,
   isAntiFundAutonomousPromotionEligible,
-  isQualifiedSportsPortfolioContext,
   isAntiFundPortfolioBriefDue,
   isAntiFundPortfolioPromotionEligible,
+  isAntiFundPortfolioSnapshotExpired,
+  isQualifiedSportsPortfolioContext,
   selectAntiFundPortfolioCompany,
   type AntiFundPortfolioCompany,
 } from './antifund-portfolio';
@@ -554,6 +555,7 @@ export interface GenerationBriefV2 {
   sourceBrief: string;
   trendTopicId: string | null;
   trendHeadline: string | null;
+  explorationReserved?: boolean;
   identityScore: number;
   evidenceScore: number;
   freshnessScore: number;
@@ -1080,6 +1082,7 @@ interface OperatorTopicCandidateV2 {
   spreadMechanics: string[];
   priorityScore: number;
   topicOutcomeLearning?: EditorialTopicOutcomePrior;
+  topicBanditSignal?: TopicBanditSignal;
 }
 
 const PERSONAL_TOPIC_SIGNAL_GENERIC_TOKENS = new Set([
@@ -1334,6 +1337,10 @@ function operatorTopicCandidates({
       .sort((left, right) => right.avgEngagement - left.avgEngagement || right.sampleCount - left.sampleCount)
       .map((entry) => {
         const subjectSignalTweets = cleanSubjectSignalTweets(entry.topTweets || []);
+        const likeRtEfficiencyBump = Math.min(
+          0.08,
+          (((entry.avgRetweets || 0) / 8) * 0.05) + (((entry.avgLikes || 0) / 60) * 0.03),
+        );
         return {
           topic: entry.topic,
           identityScore: 0.94,
@@ -1344,8 +1351,9 @@ function operatorTopicCandidates({
           personalTopicSignalPremises: personalTopicSignalPremises(entry.topic, subjectSignalTweets),
           priorityScore: Number((
             0.56
-            + (Math.min(1, entry.avgEngagement / maxManualEngagement) * 0.3)
-            + (Math.min(1, entry.sampleCount / 10) * 0.14)
+            + (Math.min(1, entry.avgEngagement / maxManualEngagement) * 0.28)
+            + (Math.min(1, entry.sampleCount / 10) * 0.1)
+            + likeRtEfficiencyBump
           ).toFixed(4)),
           spreadMechanics: uniqueStrings((entry.topTweets || []).flatMap((tweet) => inferContentSpreadMechanics(tweet.content, {
             topic: tweet.topic,
@@ -1360,12 +1368,17 @@ function operatorTopicCandidates({
     ...style.exploration.underusedTopics.map((topic) => ({ topic, identityScore: 0.68, provenance: 'an underused operator topic', spreadMechanics: [], priorityScore: 0.42 })),
   ];
   const seen = new Set<string>();
-  return candidates.filter((entry) => {
-    const key = topicKey(entry.topic);
-    if (!key || seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  return candidates
+    .filter((entry) => {
+      const key = topicKey(entry.topic);
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .map((entry) => ({
+      ...entry,
+      topicBanditSignal: scoreTopicBanditSignal(style.banditPolicy, entry.topic),
+    }));
 }
 
 export function isEligibleOperatorTopicCueSourceV2(
@@ -1420,8 +1433,20 @@ function rankOperatorTopicCandidates(
     const rotation = seedRotationKey
       ? (seedRotationOffset(`${seedRotationKey}:${key}`) % 1000) / 1000
       : 0;
+    const editorialAdj = candidate.topicOutcomeLearning?.adjustment || 0;
+    const banditPriorAdjustment = (candidate.topicBanditSignal?.prior || 0) * 0.14;
+    // Prevent double-stacking same-direction editorial and bandit topic outcome priors.
+    const combinedOutcomeAdjustment = editorialAdj !== 0 && banditPriorAdjustment !== 0 && Math.sign(editorialAdj) === Math.sign(banditPriorAdjustment)
+      ? Math.sign(editorialAdj) * Math.max(Math.abs(editorialAdj), Math.abs(banditPriorAdjustment))
+      : editorialAdj + banditPriorAdjustment;
+    const explorationUpside = candidate.identityScore >= 0.68
+      && !recentTopicKeys.has(key)
+      && combinedOutcomeAdjustment >= -0.02
+      ? (candidate.topicBanditSignal?.explorationBonus || 0) * 0.4
+      : 0;
     return candidate.priorityScore - committedPenalty - attemptedPenalty + rotation * 0.08
-      + (candidate.topicOutcomeLearning?.adjustment || 0);
+      + combinedOutcomeAdjustment
+      + explorationUpside;
   };
   return [...candidates].sort((left, right) => {
     const leftScore = score(left);
@@ -1584,7 +1609,9 @@ function isBusinessTechOperatorCandidate(candidate: ReturnType<typeof operatorTo
 function portfolioCompanyForStory(
   story: StoryCluster,
   documents: SourceDocument[],
+  now = Date.now(),
 ): AntiFundPortfolioCompany | null {
+  if (isAntiFundPortfolioSnapshotExpired(now)) return null;
   const storyDocuments = story.sourceDocumentIds
     .map((id) => documents.find((document) => document.id === id))
     .filter((document): document is SourceDocument => Boolean(document));
@@ -1601,7 +1628,7 @@ function portfolioCompanyForStory(
   return isQualifiedSportsPortfolioContext(storyText, context) ? company : null;
 }
 
-function storyBrief(story: StoryCluster, documents: SourceDocument[]): GenerationBriefV2 {
+function storyBrief(story: StoryCluster, documents: SourceDocument[], now = Date.now()): GenerationBriefV2 {
   const storyDocuments = story.sourceDocumentIds
     .map((id) => documents.find((document) => document.id === id))
     .filter((document): document is SourceDocument => Boolean(document));
@@ -1628,7 +1655,7 @@ function storyBrief(story: StoryCluster, documents: SourceDocument[]): Generatio
     publishedAt: document.publishedAt,
     claim: claim.text,
   }))).slice(0, 10);
-  const portfolioCompany = portfolioCompanyForStory(story, documents);
+  const portfolioCompany = portfolioCompanyForStory(story, documents, now);
   const verifiedEntityMentions = buildVerifiedEntityMentions({
     documents: sourceDocuments,
     curated: portfolioCompany?.officialXHandles.slice(0, 1).map((handle) => ({
@@ -1698,7 +1725,7 @@ export function hydrateDynamicSeedEvidenceV2(
         && candidate.qualifiedClaimIds?.includes(claim.id)))
   ));
   if (!story) return brief;
-  const source = storyBrief(story, currentDocuments.filter((document) => document.agentId === story.agentId));
+  const source = storyBrief(story, currentDocuments.filter((document) => document.agentId === story.agentId), now.getTime());
   if (!source.evidence.length) return brief;
   return {
     ...brief,
@@ -1751,7 +1778,12 @@ export function rotateBudgetedBriefsV2<T>(briefs: T[], runId: string): T[] {
   return [...briefs.slice(offset), ...briefs.slice(0, offset)];
 }
 
-export function prioritizeCurrentInterestBriefsV2<T extends { trendTopicId?: string | null; storyClusterId?: string | null; identityScore?: number }>(briefs: T[], runId: string, durable = false): T[] {
+export function prioritizeCurrentInterestBriefsV2<T extends {
+  trendTopicId?: string | null;
+  storyClusterId?: string | null;
+  identityScore?: number;
+  explorationReserved?: boolean;
+}>(briefs: T[], runId: string, durable = false): T[] {
   if (durable) {
     // A sourced current interest wins; otherwise compare a research packet
     // against an interest/opinion packet before funding one writer.
@@ -1760,7 +1792,11 @@ export function prioritizeCurrentInterestBriefsV2<T extends { trendTopicId?: str
     const ordered = [...briefs.filter(b => !exploratory(b)), ...briefs.filter(exploratory)];
     const opinion = ordered.filter(b => !b.storyClusterId);
     const first = sourced.find(b => b.trendTopicId) || rotateBudgetedBriefsV2(sourced, runId)[0];
-    const second = opinion.find(b => b.trendTopicId && !exploratory(b)) || sourced.find(b => b !== first) || opinion[0];
+    const reservedExploration = briefs.find((b) => b.explorationReserved && b !== first);
+    const second = reservedExploration
+      || opinion.find(b => b.trendTopicId && !exploratory(b))
+      || sourced.find(b => b !== first)
+      || opinion[0];
     return [...new Set([first, second, ...ordered].filter(Boolean))] as T[];
   }
   return [
@@ -2116,7 +2152,13 @@ export function buildGenerationBriefsV2({
       recentIdeas,
       now,
     }).length === 0)
-    .sort((left, right) => right.scores.total - left.scores.total);
+    .sort((left, right) => {
+      const leftSignal = scoreTopicBanditSignal(style.banditPolicy, left.topic);
+      const rightSignal = scoreTopicBanditSignal(style.banditPolicy, right.topic);
+      const leftScore = left.scores.total + (leftSignal.prior * 0.1) + (leftSignal.explorationBonus * 0.22);
+      const rightScore = right.scores.total + (rightSignal.prior * 0.1) + (rightSignal.explorationBonus * 0.22);
+      return rightScore - leftScore || right.scores.total - left.scores.total;
+    });
   const briefs: GenerationBriefV2[] = [];
   const usedTopics = new Set<string>();
   const usedStorySubjects: string[] = [];
@@ -2248,7 +2290,7 @@ export function buildGenerationBriefsV2({
     if (usedTopics.has(key)) return false;
     const subject = storySubject(story);
     if (usedStorySubjects.some((used) => researchTokenSimilarity(subject, used) >= 0.52)) return false;
-    const brief = storyBrief(story, documents);
+    const brief = storyBrief(story, documents, now.getTime());
     if (trendTopicId) brief.trendTopicId = trendTopicId;
     if (durable) brief.evidence = brief.evidence.map(e => {
       const source = documents.find(d => d.id === e.sourceDocumentId);
@@ -2322,6 +2364,7 @@ export function buildGenerationBriefsV2({
     style.trendTolerance,
     Math.max(4, maxOperatorTopicSignalBriefs * 4),
     now.getTime(),
+    style.banditPolicy,
   ).map((signal, index) => ({
     signal,
     index,
@@ -2424,6 +2467,7 @@ export function buildGenerationBriefsV2({
   // in operator taste or current engagement.
   if (
     pendingPortfolioCompany
+    && !isAntiFundPortfolioSnapshotExpired(now.getTime())
     && briefs.length < briefCount
     && !nativeCompanySubjectPending
     && !briefs.some(briefIsCompanyLed)
@@ -2529,16 +2573,40 @@ export function buildGenerationBriefsV2({
     return true;
   };
 
-  // Keep the plan's 70% core-topic floor. Recent use is only a modest ranking
-  // penalty, so proven AI/startup/investing subjects do not disappear behind
-  // low-evidence exploration labels after one recent post.
+  // Keep the plan's 70% core-topic floor while reserving one exploration slot
+  // when qualified under-tested topics have not appeared yet in the batch.
+  const hasUnderTestedBrief = Boolean(style.banditPolicy) && briefs.some((brief) => {
+    const signal = scoreTopicBanditSignal(style.banditPolicy, brief.topic);
+    return signal.underTested && signal.explorationBonus > 0;
+  });
+  const eligibleExplorationCandidates = (!hasUnderTestedBrief && briefCount >= 3 && style.banditPolicy)
+    ? rankedOperatorCandidates.filter((candidate) => (
+      candidate.identityScore >= 0.68
+      && candidate.topicBanditSignal?.underTested === true
+      && (candidate.topicBanditSignal?.explorationBonus || 0) > 0
+      && (candidate.topicBanditSignal?.prior || 0) >= 0
+      && !recentTopicKeys.has(topicKey(candidate.topic))
+      && !usedTopics.has(topicKey(candidate.topic))
+    ))
+    : [];
+  const exploitBriefCap = eligibleExplorationCandidates.length > 0 ? Math.max(0, briefCount - 1) : briefCount;
   const businessTechTarget = geoffreyPortfolio ? Math.ceil(briefCount * 0.7) : 0;
   let businessTechCount = briefs.filter((brief) => BUSINESS_TECH_OPERATOR_DOMAINS.has(
     classifyGeoffreyTopicDomain(`${brief.topic} ${brief.title}`),
   )).length;
   for (const candidate of rankedOperatorCandidates.filter(isBusinessTechOperatorCandidate)) {
-    if (businessTechCount >= businessTechTarget || briefs.length >= briefCount) break;
+    if (businessTechCount >= businessTechTarget || briefs.length >= exploitBriefCap) break;
+    if (eligibleExplorationCandidates.includes(candidate)) continue;
     if (appendOperator(candidate, operatorCandidates.indexOf(candidate))) businessTechCount += 1;
+  }
+
+  for (const explorationCandidate of eligibleExplorationCandidates) {
+    if (briefs.length >= briefCount) break;
+    const countBefore = briefs.length;
+    if (appendOperator(explorationCandidate, operatorCandidates.indexOf(explorationCandidate)) && briefs.length > countBefore) {
+      briefs[briefs.length - 1].explorationReserved = true;
+      break;
+    }
   }
 
   for (const candidate of rankedOperatorCandidates) {
@@ -2585,6 +2653,7 @@ const V2_VOICE_GUIDANCE_SECTION_PRIORITY = [
   'OPERATOR STYLE PREFERENCES',
   'MANUAL TOPIC PRIORS',
   'OPERATOR VOICE REFERENCE',
+  'LONG-FORM WRITING GUIDE',
   'RECENT OPERATOR REJECTIONS',
 ];
 // Sections that carry raw prior prose (anchors, rejected drafts). They stay
@@ -6579,7 +6648,7 @@ async function judgeDraftsOnce(
   }
 }
 
-function zeroActionReward(total: number): ActionRewardBreakdown {
+export function zeroActionReward(total: number): ActionRewardBreakdown {
   return {
     likeReward: 0,
     replyReward: 0,
@@ -6662,6 +6731,7 @@ function finalCriticBreakdown(
     viralityUpside: scoreViralityUpside(evaluation.draft.content, featureTags),
     learnedArmPrior: scoreLearnedArmPrior(input.style.banditPolicy, {
       format: evaluation.draft.format,
+      topic: evaluation.idea.topic,
       hook: featureTags.hook,
       tone: featureTags.tone,
       structure: featureTags.structure,

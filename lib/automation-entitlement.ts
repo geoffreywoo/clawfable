@@ -1,12 +1,12 @@
-import { getPaidAutomationEntitlementForUser } from './billing';
-import { getAgent, getAgentOwnerId, getUser } from './kv-storage';
+import { getAgent } from './kv-storage';
+import { isPrimaryAgent, isPrimaryOwnerUser } from './primary-account';
 import type { Agent, AutomationEntitlement, User } from './types';
 
-export const PAYMENT_REQUIRED_CODE = 'payment_required';
+export const PRIMARY_ACCOUNT_REQUIRED_CODE = 'primary_account_required';
 
 export class AutomationEntitlementError extends Error {
-  readonly code = PAYMENT_REQUIRED_CODE;
-  readonly status = 402;
+  readonly code = PRIMARY_ACCOUNT_REQUIRED_CODE;
+  readonly status = 403;
   readonly entitlement: AutomationEntitlement;
 
   constructor(entitlement: AutomationEntitlement) {
@@ -16,32 +16,21 @@ export class AutomationEntitlementError extends Error {
   }
 }
 
-export function getAutomationExemptAgentIds(): string[] {
-  return [...new Set((process.env.AUTOMATION_EXEMPT_AGENT_IDS || '')
-    .split(',')
-    .map((id) => id.trim())
-    .filter(Boolean))];
-}
-
-function exemptAgentIds(): Set<string> {
-  return new Set(getAutomationExemptAgentIds());
-}
-
-export function isAgentAutomationExempt(agentId: string): boolean {
-  return exemptAgentIds().has(String(agentId));
-}
-
-function exemptEntitlement(): AutomationEntitlement {
+function deniedEntitlement(reason: string): AutomationEntitlement {
   return {
-    source: 'agent_exemption',
-    eligible: true,
-    reason: 'This exact agent is exempt from paid automation checks.',
+    source: 'none',
+    eligible: false,
+    reason,
     verifiedAt: new Date().toISOString(),
-    paidThrough: null,
-    paidInvoiceId: null,
-    paidInvoiceSubscriptionId: null,
-    paidAmountCents: null,
-    paidCurrency: null,
+  };
+}
+
+function primaryEntitlement(reason: string): AutomationEntitlement {
+  return {
+    source: 'primary_account',
+    eligible: true,
+    reason,
+    verifiedAt: new Date().toISOString(),
   };
 }
 
@@ -50,18 +39,19 @@ export async function getAgentAutomationEntitlement(
   options: { agent?: Agent | null; user?: User | null; now?: Date } = {},
 ): Promise<AutomationEntitlement> {
   const agent = options.agent === undefined ? await getAgent(agentId) : options.agent;
-  if (!agent) return getPaidAutomationEntitlementForUser(null, options.now);
-  const ownerId = await getAgentOwnerId(agentId);
-  if (!ownerId) return getPaidAutomationEntitlementForUser(null, options.now);
-  if (options.user && String(options.user.id) !== String(ownerId)) {
-    return {
-      ...getPaidAutomationEntitlementForUser(null, options.now),
-      reason: 'The supplied billing user does not own this agent.',
-    };
+  if (!agent) {
+    return deniedEntitlement('Agent not found.');
   }
-  if (isAgentAutomationExempt(agentId)) return exemptEntitlement();
-  const user = options.user === undefined ? await getUser(String(ownerId)) : options.user;
-  return getPaidAutomationEntitlementForUser(user, options.now);
+
+  if (options.user && !isPrimaryOwnerUser(options.user)) {
+    return deniedEntitlement('Only the authorized @geoffwoo operator can access this workspace.');
+  }
+
+  if (isPrimaryAgent(agent)) {
+    return primaryEntitlement('Automation is enabled for the primary @geoffwoo account.');
+  }
+
+  return deniedEntitlement('Automation is disabled for non-primary accounts.');
 }
 
 export async function assertAgentAutomationEntitlement(

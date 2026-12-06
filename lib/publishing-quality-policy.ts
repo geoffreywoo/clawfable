@@ -1,4 +1,5 @@
 import calibration from './geoffrey-quality-calibration.json';
+import { isPrimaryOwnerHandle } from './primary-account';
 import type { GenerationSurface } from './types';
 
 export const PUBLISHING_V2_FINAL_CRITIC_VERSION = 'publishing-v2-copy-judge-20';
@@ -17,8 +18,7 @@ export const PUBLISHING_V2_CONTEXTUAL_FINAL_CRITIC_VERSION = 'publishing-v2-cont
 export const PUBLISHING_V2_CONTEXTUAL_QUALITY_POLICY_VERSION = 'publishing-v2-contextual-hard-gates-1';
 
 function isGeoffreyHandle(handle?: string | null): boolean {
-  const normalized = String(handle || '').trim().replace(/^@/, '').toLowerCase();
-  return normalized === 'geoffwoo' || normalized === 'geoffreywoo';
+  return isPrimaryOwnerHandle(handle);
 }
 
 export function getPublishingV2FinalCriticVersion(
@@ -42,8 +42,7 @@ export function getPublishingV2QualityPolicyVersion(
 }
 
 export function getPublishingV2AutopostQualityMargin(handle?: string | null): number {
-  const normalizedHandle = String(handle || '').trim().replace(/^@/, '').toLowerCase();
-  return normalizedHandle === 'geoffwoo' || normalizedHandle === 'geoffreywoo'
+  return isGeoffreyHandle(handle)
     ? PUBLISHING_V2_GEOFFREY_AUTOPOST_QUALITY_MARGIN
     : PUBLISHING_V2_MIN_AUTOPOST_QUALITY_MARGIN;
 }

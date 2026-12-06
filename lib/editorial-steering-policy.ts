@@ -1,6 +1,6 @@
 import type { EditorialSteeringReadback } from './editorial-steering';
 
-export const EDITORIAL_STEERING_GUIDANCE_LIMIT = 5;
+export const EDITORIAL_STEERING_GUIDANCE_LIMIT = 16;
 export const EDITORIAL_STEERING_MAX_CHARS = 3200;
 
 /** Current unfrozen selection only; never reconstructs or changes a paid job. */

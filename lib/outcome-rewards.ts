@@ -7,7 +7,7 @@ import type {
   TweetPerformance,
 } from './types';
 import { extractCandidateFeatureTags } from './tweet-features';
-import { buildPerformanceSignalBaseline, isMaturePerformance, weightedSpreadEngagement, type PerformanceSignalBaseline } from './performance-signals';
+import { buildPerformanceSignalBaseline, computeEngagementQualitySignals, endorsementGatedSpreadEngagement, isMaturePerformance, type PerformanceSignalBaseline } from './performance-signals';
 import { deriveMaturePerformanceReward } from './performance-rewards';
 import { collapsePerformanceSnapshots } from './performance-history';
 import { isUnverifiedRemovalSignal } from './learning-evidence';
@@ -37,13 +37,14 @@ function readNumber(value: unknown): number | null {
   return null;
 }
 
-// Spread-weighted engagement (quotes and bookmarks carry the strongest virality
-// signal) so lift rewards optimize the same objective the rest of the learning
-// stack measures. Both sides of every lift comparison use this same function.
+// Endorsement-gated spread engagement so lift rewards align with quality
+// virality (likes/retweets/bookmarks/clean quotes) while down-weighting
+// low-endorsement rage-bait replies on both sides of every comparison.
 function weightedEngagement(
-  entry: Pick<TweetPerformance, 'likes' | 'retweets' | 'replies' | 'quotes' | 'bookmarks'>,
+  entry: Pick<TweetPerformance, 'likes' | 'retweets' | 'replies' | 'quotes' | 'bookmarks' | 'impressions' | 'engagementRate'>,
+  baseline?: { avgLikes?: number | null; avgRetweets?: number | null } | null,
 ): number {
-  return weightedSpreadEngagement(entry);
+  return endorsementGatedSpreadEngagement(entry, baseline);
 }
 
 function sameUtcHour(left: string, right: string): boolean {
@@ -61,11 +62,12 @@ function cohortAverage(
   performance: TweetPerformance,
   history: TweetPerformance[],
   predicate: (entry: TweetPerformance) => boolean,
+  baseline?: { avgLikes?: number | null; avgRetweets?: number | null } | null,
 ): number | null {
   const cohort = history
     .filter((entry) => entry.xTweetId !== performance.xTweetId && predicate(entry))
     .slice(0, 30)
-    .map(weightedEngagement);
+    .map((entry) => weightedEngagement(entry, baseline));
   if (cohort.length < 3) return null;
   return Math.max(1, average(cohort));
 }
@@ -275,9 +277,10 @@ export function computePerformanceLiftReward(
   performance: TweetPerformance | undefined,
   baseline?: { avgLikes: number; avgRetweets: number } | null,
   history: TweetPerformance[] = [],
+  collapsedMatureHistory?: TweetPerformance[],
 ): number {
   if (!performance || !isMaturePerformance(performance)) return 0;
-  history = collapsePerformanceSnapshots(history).filter(isMaturePerformance);
+  history = collapsedMatureHistory ?? collapsePerformanceSnapshots(history).filter(isMaturePerformance);
   // The account baseline must live on the same spread-weighted scale as
   // weightedEngagement. With enough history, derive it directly from history
   // (identical function on both sides). Otherwise, uplift the like/retweet
@@ -287,9 +290,19 @@ export function computePerformanceLiftReward(
   const historyBaselineSample = history
     .filter((entry) => entry.xTweetId !== performance.xTweetId)
     .slice(0, 40);
+  const histAvgLikes = historyBaselineSample.length >= 3
+    ? Math.max(1, average(historyBaselineSample.map((entry) => entry.likes)))
+    : Math.max(1, baseline?.avgLikes ?? 10);
+  const histAvgRetweets = historyBaselineSample.length >= 3
+    ? Math.max(1, average(historyBaselineSample.map((entry) => entry.retweets)))
+    : Math.max(1, baseline?.avgRetweets ?? 2);
+  const qualityBaseline = {
+    avgLikes: histAvgLikes,
+    avgRetweets: histAvgRetweets,
+  };
   const SPREAD_SCALE_UPLIFT = 1.35;
   const accountBaseline = historyBaselineSample.length >= 5
-    ? Math.max(1, average(historyBaselineSample.map(weightedEngagement)))
+    ? Math.max(1, average(historyBaselineSample.map((entry) => weightedEngagement(entry, qualityBaseline))))
     : baseline
       ? Math.max(1, (baseline.avgLikes + (baseline.avgRetweets * 3)) * SPREAD_SCALE_UPLIFT)
       : 16;
@@ -297,40 +310,53 @@ export function computePerformanceLiftReward(
     performance,
     history,
     (entry) => entry.topic.toLowerCase() === performance.topic.toLowerCase(),
+    qualityBaseline,
   );
   const formatBaseline = cohortAverage(
     performance,
     history,
     (entry) => entry.format.toLowerCase() === performance.format.toLowerCase(),
+    qualityBaseline,
   );
   const sourceBaseline = cohortAverage(
     performance,
     history,
     (entry) => entry.source === performance.source,
+    qualityBaseline,
   );
   const hourBaseline = cohortAverage(
     performance,
     history,
     (entry) => sameUtcHour(entry.postedAt, performance.postedAt),
+    qualityBaseline,
   );
   const availableBaselines = [topicBaseline, formatBaseline, sourceBaseline, hourBaseline]
     .filter((value): value is number => typeof value === 'number');
   const contextualBaseline = availableBaselines.length > 0
     ? (accountBaseline * 0.4) + (average(availableBaselines) * 0.6)
     : accountBaseline;
-  const engagement = weightedEngagement(performance);
-  const engagementLift = (engagement - contextualBaseline) / Math.max(1, contextualBaseline);
+  const engagement = weightedEngagement(performance, qualityBaseline);
+  const rawEngagementLift = (engagement - contextualBaseline) / Math.max(1, contextualBaseline);
+  // Compress upside and downside log-linearly so 2x vs 10x winners retain headroom below clamp.
+  const engagementLift = rawEngagementLift >= 0
+    ? Math.log2(1 + rawEngagementLift) * 0.62
+    : -Math.log2(1 + Math.abs(rawEngagementLift)) * 0.62;
 
   const cohortRates = history
     .filter((entry) => entry.xTweetId !== performance.xTweetId && entry.impressions > 0)
     .slice(0, 50)
     .map((entry) => entry.engagementRate);
   const rateBaseline = cohortRates.length >= 5 ? average(cohortRates) : null;
-  const rateLift = rateBaseline && performance.impressions > 0
+  const quality = computeEngagementQualitySignals(performance, qualityBaseline);
+  const rawRateLift = rateBaseline && performance.impressions > 0
     ? (performance.engagementRate - rateBaseline) / Math.max(0.1, rateBaseline)
     : 0;
+  const boundedRateLift = clamp(rawRateLift, -1, 1.8);
+  const rateLift = boundedRateLift >= 0
+    ? boundedRateLift * quality.endorsementGate
+    : boundedRateLift;
   const replyShare = performance.replies / Math.max(1, performance.likes + performance.retweets + performance.replies);
-  const replyBonus = Math.min(0.16, replyShare * 0.45);
+  const replyBonus = Math.min(0.14, replyShare * 0.4) * quality.endorsementGate;
   // Exploration holdouts are shielded, not just tipped: a deliberate bet on an
   // under-tested arm has its downside softened (negative lift halved) plus a
   // small bonus unless it flopped badly, so the learning loop can afford the
@@ -344,12 +370,11 @@ export function computePerformanceLiftReward(
     && Number.isFinite(holdoutAgeMs)
     && holdoutAgeMs <= 30 * 24 * 60 * 60 * 1000;
 
-  // Low-reach posts carry noisy counts: a couple of likes on 40 impressions
-  // can read as a huge lift or collapse. Scale the lift terms by a reach
-  // confidence factor so sparse observations move the learning loop less.
+  // Low-reach and unmeasured (impressions === 0) posts carry higher variance.
+  // Monotonic floor at 0.2 avoids a non-monotonic cliff where impressions=0 outranked impressions=150.
   const reachConfidence = performance.impressions > 0
-    ? Math.min(1, performance.impressions / 300)
-    : 0.7;
+    ? Math.max(0.2, Math.min(1, performance.impressions / 300))
+    : 0.2;
 
   // The shield cancels half of the damped penalty, so it scales by the same
   // reach confidence as the lift terms; otherwise a low-reach flop on a
@@ -358,12 +383,18 @@ export function computePerformanceLiftReward(
   const holdoutShield = holdoutActive && engagementLift < 0
     ? -engagementLift * reachConfidence * 0.5 * 0.45
     : 0;
-  const holdoutBonus = holdoutActive && engagementLift > -0.35 ? 0.06 : 0;
+  const holdoutBonus = holdoutActive && rawEngagementLift > -0.35 ? 0.06 : 0;
   const creativeReplyBonus = performance.creativeLane === 'weird_memetic' || performance.creativeLane === 'contrarian_angle'
     ? Math.min(0.08, replyBonus)
     : 0;
+  const likeLiftTerm = Math.max(0, (performance.likes - histAvgLikes) / histAvgLikes);
+  const rtLiftTerm = Math.max(0, (performance.retweets - histAvgRetweets) / histAvgRetweets);
+  const likeRetweetResonanceBonus = (engagementLift > 0.08 && (likeLiftTerm > 0 || rtLiftTerm > 0))
+    ? Math.min(0.16, ((rtLiftTerm * 0.05) + (likeLiftTerm * 0.03) + (quality.likeRetweetQualityBonus * 0.3)) * reachConfidence)
+    : 0;
+  const ratioPenalty = quality.ratioRisk * 1.05 * Math.max(0.55, reachConfidence);
 
-  return round(clamp(((engagementLift * 0.45) + (rateLift * 0.18)) * reachConfidence + replyBonus + creativeReplyBonus + holdoutBonus + holdoutShield, -0.6, 0.8));
+  return round(clamp(((engagementLift * 0.45) + (rateLift * 0.18)) * reachConfidence + replyBonus + creativeReplyBonus + likeRetweetResonanceBonus + holdoutBonus + holdoutShield - ratioPenalty, -0.6, 0.8));
 }
 
 function addBreakdown(target: RewardBreakdown, delta: Partial<RewardBreakdown>) {
@@ -383,6 +414,7 @@ export function buildOutcomeEpisode({
   signals,
   performance,
   performanceHistory = [],
+  collapsedMatureHistory,
   baseline,
   rewardBaseline,
 }: {
@@ -391,6 +423,7 @@ export function buildOutcomeEpisode({
   signals: LearningSignal[];
   performance?: TweetPerformance;
   performanceHistory?: TweetPerformance[];
+  collapsedMatureHistory?: TweetPerformance[];
   baseline?: { avgLikes: number; avgRetweets: number } | null;
   rewardBaseline?: PerformanceSignalBaseline;
 }): OutcomeEpisode {
@@ -427,7 +460,7 @@ export function buildOutcomeEpisode({
     if (typeof signal.metadata?.preferenceHint === 'string') breakdown.notes.push(String(signal.metadata.preferenceHint));
   }
 
-  const performanceLift = computePerformanceLiftReward(performance, baseline, performanceHistory);
+  const performanceLift = computePerformanceLiftReward(performance, baseline, performanceHistory, collapsedMatureHistory);
   if (performanceLift !== 0) {
     breakdown.engagementLift += performanceLift;
     breakdown.notes.push(`Performance lift ${performanceLift >= 0 ? '+' : ''}${Math.round(performanceLift * 100)} vs baseline.`);
@@ -435,7 +468,7 @@ export function buildOutcomeEpisode({
   const maturePerformance = performance && isMaturePerformance(performance);
   if (maturePerformance) {
     const measuredBaseline = rewardBaseline || buildPerformanceSignalBaseline(collapsePerformanceSnapshots(
-      [...performanceHistory, performance].filter(isMaturePerformance),
+      [...(collapsedMatureHistory ?? performanceHistory), performance].filter(isMaturePerformance),
     ));
     breakdown.actionRewards = deriveMaturePerformanceReward(performance, measuredBaseline).actionRewards;
     breakdown.notes.push(`Quality growth ${breakdown.actionRewards.qualityAdjustedGrowthScore ?? 'n/a'}/100; action reward ${breakdown.actionRewards.total >= 0 ? '+' : ''}${Math.round(breakdown.actionRewards.total * 100)} from useful replies, target attention, reposts, impressions, and rate.`);
@@ -486,7 +519,8 @@ export function buildOutcomeEpisodes({
   performanceHistory: TweetPerformance[];
   baseline?: { avgLikes: number; avgRetweets: number } | null;
 }): OutcomeEpisode[] {
-  const rewardBaseline = buildPerformanceSignalBaseline(collapsePerformanceSnapshots(performanceHistory.filter(isMaturePerformance)));
+  const collapsedMatureHistory = collapsePerformanceSnapshots(performanceHistory.filter(isMaturePerformance));
+  const rewardBaseline = buildPerformanceSignalBaseline(collapsedMatureHistory);
   const signalsByTweetId = new Map<string, LearningSignal[]>();
   for (const signal of signals) {
     if (!signal.tweetId) continue;
@@ -515,6 +549,7 @@ export function buildOutcomeEpisodes({
       signals: signalsByTweetId.get(String(tweet.id)) || [],
       performance: performanceByTweetId.get(String(tweet.id)),
       performanceHistory,
+      collapsedMatureHistory,
       baseline,
       rewardBaseline,
     }))

@@ -777,16 +777,3 @@ export async function fetchGithubReleases(
   });
   return { sourceType: 'github_releases', documents: documents.slice(0, MAX_DOCUMENTS_PER_ADAPTER), errors };
 }
-
-export async function runExternalResearchAdapters(
-  context: ResearchAdapterContext,
-): Promise<ResearchAdapterResult[]> {
-  return Promise.all([
-    fetchConfiguredFeeds(context),
-    fetchNewsSearch(context),
-    fetchSecEdgar(context),
-    fetchArxiv(context),
-    fetchGithubReleases(context),
-    fetchUsgsPublications(context),
-  ]);
-}

@@ -8,7 +8,7 @@ import {
 import { runOriginalProduction } from './original-production';
 import { runOriginalModelStage, type OriginalModelOptions } from './original-model-stage';
 import { hasOriginalModelJudgment, ORIGINAL_PAID_RECOVERY_KEY, type OriginalPaidRecovery } from './original-paid-recovery';
-import { buildOriginalEditorialContext, contextForOriginalMode, type OriginalEditorialContext } from './original-editorial-context';
+import { EditorialContextError, buildOriginalEditorialContext, contextForOriginalMode, type OriginalEditorialContext } from './original-editorial-context';
 import { buildOriginalIdeationPrompt, buildOriginalWritingPrompt } from './original-prompts';
 import { buildSubjectPacket } from './subject-packet';
 import { isCurrentSourceEvidence } from './source-validity';
@@ -22,12 +22,13 @@ import { aiSpendContext, releaseAiCompletionHold } from './ai-budget';
 import { normalizeCandidateDisposition } from './candidate-disposition';
 import { jobFingerprint } from './generation-job';
 import { stableResearchId } from './research-utils';
-import type { DraftCandidate, IdeaCandidate, GenerationModelCallTrace, GenerationRunTrace, SourceDocument } from './types';
+import type { DraftCandidate, IdeaCandidate, GenerationModelCallTrace, GenerationRunTrace, SemanticBlock, SourceDocument } from './types';
 import type { RankedPublishingCandidate } from './publishing-candidate';
 import { claimEditorialSteeringForJob, completeEditorialSteeringJob, type EditorialSteeringGuidance } from './editorial-steering';
 import { selectApprovedEditExamples } from './learning-loop';
 import { buildOriginalRepetitionContext } from './original-repetition';
 import { buildEditorialTopicOutcomeLearning, editorialTopicOutcomePriorFor, type EditorialTopicOutcomeLearning } from './editorial-topic-learning';
+import { buildProductionVoiceStylePreferences, resolveAgentBlogWritingGuide } from './blog-writing-guide';
 
 export const ORIGINAL_PRODUCTION_VERSION = 'simple-original-4';
 type Subject = GenerationBriefV2 & { editorialContext: OriginalEditorialContext };
@@ -108,7 +109,7 @@ export async function generateOriginalProduction(input: GenerateTweetBatchV2Inpu
     if (input.learnings?.voiceCorpus?.active !== true) throw new Error('voice_not_ready');
     if (input.count <= 0) { trace.status = 'empty'; trace.outcomeCode = 'no_qualified_context'; await record(); return []; }
     const context = await session.checkpoint('context', () => Promise.all([
-      getSourceDocuments(input.agentId, 300), getStoryClusters(input.agentId, 200), getSemanticBlocks(input.agentId),
+      getSourceDocuments(input.agentId, 300), getStoryClusters(input.agentId, 200), Promise.resolve([] as SemanticBlock[]),
       getIdeaCandidates(input.agentId, 300), getDynamicIdeaSeeds(input.agentId),
     ]));
     const [documents, stories, , recentIdeas, dynamicIdeaSeeds] = context;
@@ -136,6 +137,11 @@ export async function generateOriginalProduction(input: GenerateTweetBatchV2Inpu
         ]);
         const references = input.learnings?.operatorVoiceReference;
         const referenceRows = [...references?.pinnedExamples || [], ...references?.startupRegisterExamples || [], ...references?.bestPerformers || []];
+        const writingGuide = resolveAgentBlogWritingGuide(input.voiceProfile.accountHandle, input.learnings);
+        const learnedStylePreferences = buildProductionVoiceStylePreferences({
+          styleFingerprint: references?.styleFingerprint || input.learnings?.styleFingerprint,
+          writingGuide,
+        });
         return briefs.map(brief => {
           const subjectPacket = preservePackets ? structuredClone(brief.subjectPacket) : buildSubjectPacket(brief, documents, session.job.createdAt);
           if (!subjectPacket) throw new Error('stale_evidence');
@@ -146,6 +152,7 @@ export async function generateOriginalProduction(input: GenerateTweetBatchV2Inpu
             && ['original-editorial-context-2', 'original-editorial-context-3'].includes(priorContext.contextVersion) ? priorContext : null;
           const editorialContext = frozenContext ? structuredClone(frozenContext) : buildOriginalEditorialContext({ voiceProfile: input.voiceProfile, subject: subjectPacket,
             contentMode: brief.evidenceMode === 'operator_opinion' ? 'opinion' : 'observation',
+            ownerGuidance: learnedStylePreferences,
             voiceExamples: selectOriginalProductionVoiceExamples({ agentId: input.agentId, references: referenceRows,
               tweets: input.allTweets, drafts: knownDrafts, attestation, subjectTexts: [brief.topic, brief.title, brief.summary] }),
             previousPremises: input.recentPosts, portfolioCompanyContext: brief.portfolioCompanyContext,
@@ -356,8 +363,11 @@ export async function generateOriginalProduction(input: GenerateTweetBatchV2Inpu
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'provider_failure';
     trace.status = 'failed'; trace.error = reason;
-    trace.outcomeCode = ['payment_required', 'voice_not_ready', 'budget_exhausted', 'budget_unavailable', 'run_deadline', 'malformed_output', 'copy_judgment_failed'].includes(reason)
-      ? reason as GenerationRunTrace['outcomeCode'] : 'provider_failure';
+    trace.outcomeCode = error instanceof EditorialContextError
+      ? error.code
+      : ['payment_required', 'voice_not_ready', 'budget_exhausted', 'budget_unavailable', 'run_deadline', 'malformed_output', 'copy_judgment_failed'].includes(reason)
+        ? reason as GenerationRunTrace['outcomeCode']
+        : 'provider_failure';
     await record(); throw error;
   } finally {
     await releaseAiCompletionHold(input.agentId, runId).catch(() => null);

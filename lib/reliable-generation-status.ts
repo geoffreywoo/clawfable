@@ -6,6 +6,11 @@ import {editorialRejectionCodes} from './candidate-disposition';
 import {getOriginalPostDispatch} from './original-post-dispatch';
 import {generationFailureDiagnostics} from './original-queue-blocker';
 import {ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD} from './original-editorial-policy';
+import {
+  ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT,
+  ANTIFUND_PORTFOLIO_SNAPSHOT_VERSION,
+  isAntiFundPortfolioSnapshotExpired,
+} from './antifund-portfolio';
 
 function ratio(a:number,b:number) { return b ? a/b : null; }
 export function summarizeOriginalDelivery(tweets:Tweet[], runs:GenerationRunTrace[], ledger:AiSpendLedger|null, day=aiBudgetDay(), artifacts?:{ideas:IdeaCandidate[];drafts:DraftCandidate[]}) {
@@ -81,6 +86,11 @@ export async function getReliableGenerationStatus(agentId:string) {
   const trace=runs.find(r=>r.id===job?.id);
   const failureDiagnostics=generationFailureDiagnostics(job?.id,drafts,job?.checkpoints?.selectedIdeas as string[] | undefined);
   return {publishableDepth:publishable.length,targetDepth,blocker,nextAction,
+    portfolioSnapshot: {
+      version: ANTIFUND_PORTFOLIO_SNAPSHOT_VERSION,
+      expiresAt: ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT,
+      expired: isAntiFundPortfolioSnapshotExpired(),
+    },
     productionFlow: agentId === '13' ? {version:'continuous-original-1',stages:['subjects','ideas','drafts','assessment','queue'],maximumModelCallsPerAttempt:3,automaticRewrites:0,activeJobFlow:job?.checkpoints.originalProductionVersion || 'legacy-existing-job',editorialPolicy:ORIGINAL_EDITORIAL_POLICY_VERSION,editorialQualityThreshold:ORIGINAL_EDITORIAL_QUALITY_THRESHOLD,sourceCopyPolicy:'semantic-assessment-with-receipt',qualification:'one-shared-final-decision'} : null,
     rejectionCounts:failureDiagnostics.assessedDrafts ? failureDiagnostics.assessedRejectionCounts : failureDiagnostics.hasActiveSelection ? failureDiagnostics.currentPreflightRejectionCounts : trace?.rejectionCounts || {},
     failureDiagnostics,historicalRejectionCounts:trace?.rejectionCounts || {},

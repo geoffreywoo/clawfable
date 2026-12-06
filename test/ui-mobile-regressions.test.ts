@@ -46,11 +46,9 @@ const TOAST_TABS = [
   'app/components/settings-tab.tsx',
   'app/components/compose-tab.tsx',
   'app/components/autopilot-tab.tsx',
-  'app/components/mentions-tab.tsx',
 ];
 
 const OAUTH_START_COMPONENTS = [
-  'app/components/setup-wizard.tsx',
   'app/components/settings-tab.tsx',
   'app/components/autopilot-tab.tsx',
 ];
@@ -141,10 +139,6 @@ describe('client flow guards', () => {
   });
 
   it('treats non-OK generate and queue responses as errors instead of drafts or successes', () => {
-    const mentions = read('app/components/mentions-tab.tsx');
-    expect(mentions).toMatch(/const tweet = await res\.json\(\);\s*if \(!res\.ok \|\| typeof tweet\?\.content !== 'string'\)/);
-    expect(mentions).toMatch(/status: 'queued' \}\),\s*\}\);\s*const data = await res\.json\(\)\.catch\(\(\) => \(\{\}\)\);\s*if \(!res\.ok\)/);
-
     const compose = read('app/components/compose-tab.tsx');
     expect(compose).toMatch(/status: 'queued' \}\),\s*\}\);\s*const data = await res\.json\(\)\.catch\(\(\) => \(\{\}\)\);\s*if \(!res\.ok\)/);
 
@@ -152,10 +146,5 @@ describe('client flow guards', () => {
     expect(queue).toMatch(/content: editContent \}\),\s*\}\);\s*const data = await res\.json\(\)\.catch\(\(\) => \(\{\}\)\);\s*if \(!res\.ok\)/);
     expect(queue).toMatch(/status: 'posted' \}\),\s*\}\);\s*const data = await res\.json\(\)\.catch\(\(\) => \(\{\}\)\);\s*if \(!res\.ok\)/);
     expect(queue).toContain('data.supersededParent && data.tweet');
-  });
-
-  it('sends the preview tweetId with first-batch ratings so the bandit can observe them', () => {
-    const wizard = read('app/components/setup-wizard.tsx');
-    expect(wizard).toMatch(/feedback: \{\s*tweetId,\s*tweetText: tweet\.content,/);
   });
 });

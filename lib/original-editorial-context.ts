@@ -18,6 +18,15 @@ export const ORIGINAL_EDITORIAL_CONTEXT_VERSION = 'original-editorial-context-3'
 export const ORIGINAL_VOICE_EXAMPLE_LIMIT = 3;
 export const ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS = 20_000;
 
+export class EditorialContextError extends Error {
+  readonly code = 'editorial_context_invalid' as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'EditorialContextError';
+  }
+}
+
 export interface OriginalOwnerGuidance {
   id: string;
   text: string;
@@ -80,13 +89,13 @@ const APPLICATION_APPENDICES = new Set([
   'AUDIENCE SEGMENT LESSONS', 'PROMPT STRATEGY LESSONS', 'POST PORTFOLIO LESSONS',
   'MEDIA EXPERIMENT LESSONS', 'NETWORK CLUSTER LESSONS', 'RELATIONSHIP LESSONS',
   'VIRALITY POSTMORTEMS', 'REPLY-MINED IDEAS', 'OUTCOME FATIGUE MEMORY', 'MEMORY BUDGET',
-  'IDENTITY CONSTRAINTS', 'SHITPOAST STYLE MODE',
+  'IDENTITY CONSTRAINTS', 'SHITPOAST STYLE MODE', 'LONG-FORM WRITING GUIDE',
 ]);
 
 /** Fail before buying work; never cut an exception, prohibition or evidence qualifier. */
 function boundedText(value: string, field: string, maxChars: number): string {
   const text = value.trim();
-  if (text.length > maxChars) throw new Error(`original_editorial_context_limit:${field}:${maxChars}`);
+  if (text.length > maxChars) throw new EditorialContextError(`original_editorial_context_limit:${field}:${maxChars}`);
   return text;
 }
 
@@ -115,7 +124,7 @@ function compactOwnerStyle(communicationStyle: string): {
       const index = block.match(/^(\d+)\.\s/)?.[1];
       const raw = block.match(/(?:^|\n)\s*Raw coaching:\s*([\s\S]+)/i)?.[1]?.trim();
       const scope = block.match(/(?:^|\n)\s*Scope:\s*([^\n]+)/i)?.[1];
-      if (!index || !raw) throw new Error('original_editorial_directive_format_unrecognized');
+      if (!index || !raw) throw new EditorialContextError('original_editorial_directive_format_unrecognized');
       directives.push({ id: `owner:coaching:${index}`, text: `${index}. ${raw}`,
         kind: scope && /\/\s*(?:avoid|ban|require|limit)\b/i.test(scope) ? 'restriction' : 'preference', source: 'owner_directive' });
     }
@@ -195,7 +204,7 @@ function modeGuidance(contentMode: EditorialContext['contentMode']) {
 
 /** The selected thought may change mode, never its evidence, owner rules or examples. */
 export function contextForOriginalMode(context: OriginalEditorialContext, contentMode: EditorialContext['contentMode']): OriginalEditorialContext {
-  if (!context.subject.permittedModes.includes(contentMode)) throw new Error('subject_content_mode_not_permitted');
+  if (!context.subject.permittedModes.includes(contentMode)) throw new EditorialContextError('subject_content_mode_not_permitted');
   return { ...context, ...modeGuidance(contentMode) };
 }
 
@@ -213,7 +222,7 @@ export function buildOriginalEditorialContext(input: {
   portfolioCompanyContext?: PortfolioCompanyGenerationContext | null;
   verifiedEntityMentions?: VerifiedEntityMention[];
 }): OriginalEditorialContext {
-  if (!input.subject.permittedModes.includes(input.contentMode)) throw new Error('subject_content_mode_not_permitted');
+  if (!input.subject.permittedModes.includes(input.contentMode)) throw new EditorialContextError('subject_content_mode_not_permitted');
   const profile = input.voiceProfile;
   const compactStyle = compactOwnerStyle(profile.communicationStyle || '');
   const guidance: OriginalOwnerGuidance[] = [
@@ -265,7 +274,7 @@ export function buildOriginalEditorialContext(input: {
   // metadata. The latter remain frozen in full for auditing and live checks.
   const modelCharacters = (value: OriginalEditorialContext) => JSON.stringify(originalModelContext(value)).length;
   if (modelCharacters(context) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
-    throw new Error(`original_editorial_context_limit:total:${ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS}`);
+    throw new EditorialContextError(`original_editorial_context_limit:total:${ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS}`);
   // Omit oversized whole examples rather than truncate an owner's correction
   // or turn a full optional memory into a new production blocker.
   for (const guidance of (input.editorialSteering || []).slice(0, EDITORIAL_STEERING_GUIDANCE_LIMIT)) {

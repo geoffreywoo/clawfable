@@ -8,7 +8,6 @@ const mocks = vi.hoisted(() => ({
   getAgent: vi.fn(),
   getAnalysis: vi.fn(),
   getAutonomousQueueTasteIssue: vi.fn(),
-  getProductFacts: vi.fn(),
   getTrendingCache: vi.fn(),
   releaseAutopilotLock: vi.fn(),
   resetReadCache: vi.fn(),
@@ -18,7 +17,6 @@ vi.mock('@/lib/kv-storage', () => ({
   acquireAutopilotLock: mocks.acquireAutopilotLock,
   getAgent: mocks.getAgent,
   getAnalysis: mocks.getAnalysis,
-  getProductFacts: mocks.getProductFacts,
   getTrendingCache: mocks.getTrendingCache,
   releaseAutopilotLock: mocks.releaseAutopilotLock,
   resetReadCache: mocks.resetReadCache,
@@ -27,18 +25,18 @@ vi.mock('@/lib/kv-storage', () => ({
 vi.mock('@/lib/generation-context', () => ({ buildGenerationContext: mocks.buildGenerationContext }));
 vi.mock('@/lib/generation-v2', () => ({ generateTweetBatchV2: mocks.generateTweetBatchV2 }));
 vi.mock('@/lib/publishing-v2', () => ({ generatePublishingBatchV2: mocks.generateTweetBatchV2 }));
-vi.mock('@/lib/automation-entitlement', () => ({
-  getAgentAutomationEntitlement: vi.fn(async () => ({
-    source: 'agent_exemption',
-    eligible: true,
-    reason: 'test exemption',
-    verifiedAt: new Date().toISOString(),
-    paidThrough: null,
-    paidInvoiceId: null,
-    paidAmountCents: null,
-    paidCurrency: null,
-  })),
-}));
+vi.mock('@/lib/automation-entitlement', async () => {
+  const actual = await vi.importActual<typeof import('@/lib/automation-entitlement')>('@/lib/automation-entitlement');
+  return {
+    ...actual,
+    assertAgentAutomationEntitlement: vi.fn(async () => ({
+      source: 'primary_account',
+      eligible: true,
+      reason: 'primary account',
+      verifiedAt: new Date().toISOString(),
+    })),
+  };
+});
 vi.mock('@/lib/account-taste', () => ({
   assessAccountTaste: mocks.assessAccountTaste,
   getAutonomousQueueTasteIssue: mocks.getAutonomousQueueTasteIssue,
@@ -64,17 +62,6 @@ describe('internal generation preview route', () => {
     mocks.getAgent.mockResolvedValue({ id: '13', handle: 'geoffreywoo', soulMd: '# SOUL' });
     mocks.getAnalysis.mockResolvedValue({ agentId: '13' });
     mocks.getTrendingCache.mockResolvedValue([]);
-    mocks.getProductFacts.mockResolvedValue([{
-      id: 'fact-1:v1',
-      familyId: 'fact-1',
-      statement: 'Clawfable stores evidence and draft lineage.',
-      provenanceUrl: 'https://www.clawfable.com/',
-      provenanceLabel: 'Clawfable product page',
-      verifiedByUserId: 'owner-1',
-      verifiedAt: '2026-08-01T00:00:00.000Z',
-      expiresAt: '2099-01-01T00:00:00.000Z',
-      active: true,
-    }]);
     mocks.acquireAutopilotLock.mockResolvedValue({
       acquired: true,
       owner: 'internal-generation-preview:test',
@@ -287,7 +274,6 @@ describe('internal generation preview route', () => {
       direction: 'Make it shorter.',
       inheritedEvidence: [{ id: 'parent-1', kind: 'remix_parent', content: 'Parent copy' }],
     }],
-    ['marketing', { surface: 'marketing', triggerId: 'marketing-1' }],
     ['relationship', {
       surface: 'relationship',
       triggerId: 'relationship-1',

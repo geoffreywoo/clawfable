@@ -2,10 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAgentAccess, handleAuthError } from '@/lib/auth';
 import {
   buildAgentDetail,
-  getAgentEngageSnapshot,
   getAgentLearningSnapshot,
   getAgentQueueFeed,
-  getAgentSummariesForUser,
   getAgentTopics,
   getProtocolSnapshot,
 } from '@/lib/dashboard-data';
@@ -14,35 +12,33 @@ import { getAgentMetricsSnapshot } from '@/lib/metrics-snapshot';
 
 const VALID_SECTIONS = new Set([
   'agent',
-  'otherAgents',
   'protocol',
   'metrics',
   'queue',
   'learning',
   'analysis',
   'topics',
-  'engage',
 ] as const);
 
 type DashboardSection =
   | 'agent'
-  | 'otherAgents'
   | 'protocol'
   | 'metrics'
   | 'queue'
   | 'learning'
   | 'analysis'
-  | 'topics'
-  | 'engage';
+  | 'topics';
 
 function parseSections(searchParams: URLSearchParams): DashboardSection[] {
   const raw = searchParams.get('sections');
   if (!raw) return ['agent'];
 
-  return raw
-    .split(',')
-    .map((section) => section.trim())
-    .filter((section): section is DashboardSection => VALID_SECTIONS.has(section as DashboardSection));
+  const deduped = new Set<DashboardSection>();
+  for (const part of raw.split(',')) {
+    const section = part.trim() as DashboardSection;
+    if (VALID_SECTIONS.has(section)) deduped.add(section);
+  }
+  return Array.from(deduped);
 }
 
 export async function GET(
@@ -52,7 +48,7 @@ export async function GET(
   const { id } = await params;
 
   try {
-    const { user, agent } = await requireAgentAccess(id);
+    const { agent } = await requireAgentAccess(id);
     const sections = parseSections(request.nextUrl.searchParams);
 
     const response: Record<string, unknown> = {};
@@ -61,11 +57,8 @@ export async function GET(
         case 'agent':
           response.agent = await buildAgentDetail(agent);
           return;
-        case 'otherAgents':
-          response.otherAgents = (await getAgentSummariesForUser(user)).filter((candidate) => candidate.id !== agent.id);
-          return;
         case 'protocol':
-          response.protocol = await getProtocolSnapshot(user, agent);
+          response.protocol = await getProtocolSnapshot(agent);
           return;
         case 'metrics':
           response.metrics = await getAgentMetricsSnapshot(agent.id);
@@ -81,9 +74,6 @@ export async function GET(
           return;
         case 'topics':
           response.topics = await getAgentTopics(agent);
-          return;
-        case 'engage':
-          response.engage = await getAgentEngageSnapshot(user, agent);
           return;
       }
     });

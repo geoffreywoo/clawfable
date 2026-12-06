@@ -32,14 +32,10 @@ vi.mock('@/lib/automation-entitlement', async () => {
   return {
     ...actual,
     assertAgentAutomationEntitlement: vi.fn(async () => ({
-      source: 'agent_exemption',
+      source: 'primary_account',
       eligible: true,
-      reason: 'test exemption',
+      reason: 'primary account',
       verifiedAt: new Date().toISOString(),
-      paidThrough: null,
-      paidInvoiceId: null,
-      paidAmountCents: null,
-      paidCurrency: null,
     })),
   };
 });

@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { addPostLogEntry, getOAuthTemp, deleteOAuthTemp, getAgent, getAgentByHandle, updateAgent } from '@/lib/kv-storage';
+import { addPostLogEntry, getOAuthTemp, deleteOAuthTemp, getAgent, updateAgent } from '@/lib/kv-storage';
 import { exchangeOAuthTokens } from '@/lib/twitter-client';
-import { findExistingConnectedAgentByXUserId } from '@/lib/x-account-conflicts';
 import { resolveRequestOrigin } from '@/lib/request-origin';
 import { getCurrentUser, type ConnectOAuthTempData } from '@/lib/auth';
 import { canAccessAgent } from '@/lib/account-access';
+import { isPrimaryOwnerHandle } from '@/lib/primary-account';
 
 // GET /api/auth/twitter/callback — Twitter redirects here after user authorizes agent connection
 function agentRedirectUrl(origin: string, agentId: string, params: Record<string, string>): URL {
@@ -86,50 +86,30 @@ export async function GET(request: NextRequest) {
     const { accessToken, accessSecret, userId, screenName } =
       await exchangeOAuthTokens(oauthToken, oauthTokenSecret, oauthVerifier);
 
-    const duplicateAgent = await findExistingConnectedAgentByXUserId(userId, agentId);
-    if (duplicateAgent) {
+    const agent = await getAgent(agentId);
+    const ownerMatch = isPrimaryOwnerHandle(screenName)
+      || (Boolean(agent?.xUserId) && String(agent?.xUserId) === String(userId));
+    if (!ownerMatch) {
       await addPostLogEntry(agentId, {
         agentId,
         tweetId: '',
         xTweetId: '',
         content: '',
-        format: 'x_auth_duplicate',
+        format: 'x_auth_session_mismatch',
         topic: 'auth',
         postedAt: new Date().toISOString(),
         source: 'manual',
-        reason: `This X account is already attached to agent ${duplicateAgent.id} (@${duplicateAgent.handle}).`,
+        reason: `Rejected unauthorized X account @${screenName} for primary workspace.`,
       }).catch(() => null);
       await deleteOAuthTemp(oauthToken);
-      return NextResponse.redirect(
-        new URL(`/agent/${duplicateAgent.id}?oauth=duplicate&username=${screenName}`, origin)
-      );
-    }
-
-    const handleAgent = await getAgentByHandle(screenName);
-    if (handleAgent && String(handleAgent.id) !== String(agentId)) {
-      await addPostLogEntry(agentId, {
-        agentId,
-        tweetId: '',
-        xTweetId: '',
-        content: '',
-        format: 'x_auth_duplicate',
-        topic: 'auth',
-        postedAt: new Date().toISOString(),
-        source: 'manual',
-        reason: `This X handle is already mapped to agent ${handleAgent.id} (@${handleAgent.handle}).`,
-      }).catch(() => null);
-      await deleteOAuthTemp(oauthToken);
-      return NextResponse.redirect(
-        new URL(`/agent/${handleAgent.id}?oauth=duplicate&username=${screenName}`, origin)
-      );
+      return NextResponse.redirect(new URL('/?oauth=unauthorized', origin));
     }
 
     const consumerKey = process.env.TWITTER_CONSUMER_KEY!.trim();
     const consumerSecret = process.env.TWITTER_CONSUMER_SECRET!.trim();
-
-    const agent = await getAgent(agentId);
     const verifiedAt = new Date().toISOString();
-    const updates: Record<string, unknown> = {
+
+    await updateAgent(agentId, {
       handle: screenName,
       apiKey: Buffer.from(consumerKey).toString('base64'),
       apiSecret: Buffer.from(consumerSecret).toString('base64'),
@@ -141,13 +121,7 @@ export async function GET(request: NextRequest) {
       xIdentityVerifiedHandle: screenName,
       xIdentityVerifiedUserId: userId,
       xIdentityVerificationSource: 'oauth_exchange',
-    };
-
-    if (agent && (agent.setupStep === 'oauth' || !agent.setupStep)) {
-      updates.setupStep = 'soul';
-    }
-
-    await updateAgent(agentId, updates as Parameters<typeof updateAgent>[1]);
+    });
     await addPostLogEntry(agentId, {
       agentId,
       tweetId: '',

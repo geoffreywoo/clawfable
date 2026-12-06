@@ -14,10 +14,7 @@ import { getGeneratedPublishIssue } from '@/lib/generation-origin';
 import { AutomationEntitlementError, assertAgentAutomationEntitlement, entitlementErrorResponse } from '@/lib/automation-entitlement';
 import { getAccountPublishingPolicyIssue } from '@/lib/account-publish-policy';
 import { readJsonObjectBody } from '@/lib/request-validation';
-import { mediaForOperatorTweet } from '@/lib/antihunter-media';
-import { hasOperatorXBudget } from '@/lib/antihunter-x-budget';
-import { isOperatorManagedAgent } from '@/lib/operator-management';
-import { checkManualOriginalDispatch, OriginalDispatchPendingError } from '@/lib/original-post-dispatch';
+import { checkManualOriginalDispatch, dispatchOriginalPost, OriginalDispatchPendingError } from '@/lib/original-post-dispatch';
 
 // Shared by the authenticated web route and the trusted local operator CLI.
 // Callers must establish account ownership before entering this service.
@@ -34,9 +31,6 @@ export async function publishAgentPost(
   let lockOwner: string | null = null;
   try {
     currentAgent = agent;
-    if (id === '5' && agent.handle.toLowerCase() === 'antihunterai' && isOperatorManagedAgent(id) && !hasOperatorXBudget()) {
-      return NextResponse.json({ error: 'Use the bound Anti Hunter operator for this managed account.', code: 'operator_writer_required' }, { status: 409 });
-    }
     await assertAgentAutomationEntitlement(id, { agent, user });
 
     if (!agent.isConnected || !agent.apiKey || !agent.apiSecret || !agent.accessToken || !agent.accessSecret) {
@@ -49,6 +43,10 @@ export async function publishAgentPost(
     }
     const body = parsedBody.value;
     const { replyToId, tweetId } = body;
+    const suppliedTopic = typeof body?.topic === 'string' && body.topic.trim()
+      ? body.topic.trim().slice(0, 120)
+      : null;
+    const suppliedAuthorshipOrigin = body?.authorshipOrigin === 'codex_assisted' ? 'codex_assisted' as const : 'owner' as const;
     let content = String(body?.content || '');
     dbTweetId = tweetId ? String(tweetId) : null;
     if (!content.trim()) return NextResponse.json({ error: 'Content required' }, { status: 400 });
@@ -92,7 +90,7 @@ export async function publishAgentPost(
       const publishingPolicyIssue = getAccountPublishingPolicyIssue({
         handle: agent.handle,
         content,
-        topic: existingTweet?.topic,
+        topic: existingTweet?.topic || suppliedTopic,
         portfolioCompanyContext: existingTweet?.portfolioCompanyContext,
       });
       if (publishingPolicyIssue) {
@@ -253,8 +251,9 @@ export async function publishAgentPost(
         content: String(content),
         type: isReply ? 'reply' : 'original',
         status: 'draft',
-        topic: isReply ? 'reply' : 'manual',
+        topic: isReply ? 'reply' : (suppliedTopic || 'manual'),
         contentProvenance: 'operator_written',
+        authorshipOrigin: isReply ? null : suppliedAuthorshipOrigin,
         followupForTweetId: isReply ? effectiveReplyToId : null,
         replyConversationId: isReply ? replyConversationId : null,
         quoteTweetId: isReply ? effectiveReplyToId : null,
@@ -322,9 +321,10 @@ export async function publishAgentPost(
     let result: { tweetUrl: string; tweetId: string; username: string };
     if (effectiveReplyToId) {
       result = await replyToTweet(keys, content, String(effectiveReplyToId), { username: agent.handle });
+    } else if (!isReply && String(agent.id) === '13' && agent.xUserId && existingTweet) {
+      result = await dispatchOriginalPost(agent, existingTweet, keys, { source: 'manual' });
     } else {
-      const media = existingTweet ? await mediaForOperatorTweet(existingTweet) : null;
-      result = await postTweet(keys, content, { username: agent.handle, ...(media ? { mediaId: media.mediaId } : {}) });
+      result = await postTweet(keys, content, { username: agent.handle });
     }
 
     const postedAt = new Date().toISOString();
@@ -384,6 +384,13 @@ export async function publishAgentPost(
       persistenceWarning: persistenceFailures.length ? persistenceFailures.join('; ') : undefined,
     });
   } catch (err) {
+    if (err instanceof OriginalDispatchPendingError) {
+      return NextResponse.json({
+        error: err.message,
+        code: 'original_dispatch_pending',
+        retryable: true,
+      }, { status: 409 });
+    }
     if (err instanceof AutomationEntitlementError) {
       return NextResponse.json(entitlementErrorResponse(err), { status: err.status });
     }

@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   getAgent: vi.fn(),
   getAnalysis: vi.fn(),
-  getMentionCount: vi.fn(),
   getPostLog: vi.fn(),
   getProtocolSettings: vi.fn(),
   getTweets: vi.fn(),
@@ -13,7 +12,6 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/kv-storage', () => ({
   getAgent: mocks.getAgent,
   getAnalysis: mocks.getAnalysis,
-  getMentionCount: mocks.getMentionCount,
   getPostLog: mocks.getPostLog,
   getProtocolSettings: mocks.getProtocolSettings,
   getTweets: mocks.getTweets,
@@ -86,7 +84,6 @@ describe('metrics snapshot', () => {
       tweet('deleted_from_x'),
       tweet('preview'),
     ]);
-    mocks.getMentionCount.mockResolvedValue(5377);
     mocks.getPostLog.mockResolvedValue([]);
     mocks.getProtocolSettings.mockResolvedValue({});
     mocks.getAgent.mockResolvedValue({
@@ -108,35 +105,32 @@ describe('metrics snapshot', () => {
   it('computes dashboard metrics from live agent data', async () => {
     mocks.getProtocolSettings.mockResolvedValue({
       totalAutoPosted: 208,
-      totalAutoReplied: 62,
     });
 
-    expect(values(await getAgentMetricsSnapshot('13'))).toMatchObject({
+    const snapshot = values(await getAgentMetricsSnapshot('13'));
+    expect(snapshot).toMatchObject({
       tweets_generated: 4,
       tweets_posted: 1,
       tweets_queued: 1,
       tweets_draft: 1,
-      mentions: 5377,
       auto_posted: 208,
-      auto_replied: 62,
       avg_engagement: 14,
       viral_posts: 1,
       following: 120,
     });
+    expect(snapshot).not.toHaveProperty('mentions');
+    expect(snapshot).not.toHaveProperty('auto_replied');
   });
 
-  it('falls back to post log counts without counting skips, refreshes, or replies as auto-posts', async () => {
+  it('falls back to post log counts without counting skips or manual posts as auto-posts', async () => {
     mocks.getPostLog.mockResolvedValue([
       log({ action: 'posted', source: 'autopilot', format: 'analysis' }),
-      log({ action: 'mentions_refreshed', source: 'cron', format: 'learning' }),
       log({ action: 'skipped', source: 'cron', format: 'cron' }),
-      log({ action: 'posted', source: 'autopilot', format: 'auto_reply' }),
-      log({ action: 'replied', source: 'autopilot', format: 'reply' }),
+      log({ action: 'posted', source: 'manual', format: 'original' }),
     ]);
 
     expect(values(await getAgentMetricsSnapshot('13'))).toMatchObject({
       auto_posted: 1,
-      auto_replied: 2,
     });
   });
 });

@@ -90,6 +90,6 @@ describe('request validation', () => {
     expect(parsed.value?.postsPerDay).toBeLessThanOrEqual(24);
     expect(parsed.value).not.toHaveProperty('trendTolerance');
     expect(parsed.value).not.toHaveProperty('shitpoastEnabled');
-    expect(parsed.value?.proactiveLikes).toBe(false);
+    expect(parsed.value).not.toHaveProperty('proactiveLikes');
   });
 });

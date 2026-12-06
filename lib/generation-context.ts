@@ -1,4 +1,5 @@
-import type { Agent, AgentLearnings, LearningSignal, PersonalizationMemory, ProtocolSettings, Tweet, TweetPerformance } from './types';
+import type { Agent, AgentLearnings, BlogWritingGuide, LearningSignal, PersonalizationMemory, ProtocolSettings, Tweet, TweetPerformance } from './types';
+import { formatBlogWritingGuideForPrompt, resolveAgentBlogWritingGuide } from './blog-writing-guide';
 import {
   getBaseline,
   getFeedback,
@@ -11,7 +12,6 @@ import {
   getRemixMemory,
   getRemixPatterns,
   getSoulVersions,
-  getStyleSignals,
   getTweets,
   getVoiceDirectiveRules,
 } from './kv-storage';
@@ -22,7 +22,6 @@ import { buildPersonalizationMemory, recoverEditLearningSignals, selectRecentRej
 import { resolveSoulEvolutionState, type SoulEvolutionState } from './soul-evolution';
 import { PERSONALIZATION_MEMORY_PROMPT_HEADER, buildPersonalizationMemoryPrompt } from './personalization-memory-prompt';
 import { formatVoiceDirectiveRule, getActiveVoiceDirectiveRules } from './voice-directives';
-import { getGlobalBanditPrior } from './global-bandit-prior';
 import { filterLearningEvidence } from './learning-evidence';
 import { collapsePerformanceSnapshots } from './performance-history';
 
@@ -43,9 +42,6 @@ const DEFAULT_STYLE: ContentStyleConfig = {
     momentumTopic: null,
   },
   banditPolicy: null,
-  mediaExperimentRate: 15,
-  portfolioOptimizerEnabled: true,
-  relationshipQueueEnabled: true,
 };
 
 interface BuildGenerationContextOptions {
@@ -71,6 +67,7 @@ export interface GenerationContext {
   recentPosts: string[];
   allTweets: Tweet[];
   signals: LearningSignal[];
+  writingGuide?: BlogWritingGuide | null;
 }
 
 const LIVE_CONTENT_STATUSES = new Set(['draft', 'preview', 'queued', 'posted']);
@@ -80,8 +77,25 @@ function describeStyleFingerprint(fp: NonNullable<AgentLearnings['operatorVoiceR
     `- Sweet spot length: ${fp.avgLength} chars (${fp.shortPct}% short, ${fp.mediumPct}% medium, ${fp.longPct}% long)`,
   ];
 
+  if (typeof fp.avgWordsPerSentence === 'number' && fp.avgWordsPerSentence > 0) {
+    lines.push(`- Sentence cadence: ~${fp.avgWordsPerSentence} words per sentence`);
+  }
+  if (typeof fp.lowercaseStartPct === 'number' && fp.lowercaseStartPct >= 25) {
+    lines.push(`- Casing: ${fp.lowercaseStartPct}% of strong manual posts open lowercase; match that unpolished directness on casual takes`);
+  }
+  if (typeof fp.firstPersonPct === 'number' && fp.firstPersonPct >= 30) {
+    lines.push(`- Voice posture: ${fp.firstPersonPct}% speak directly in first person ("i" / "we")`);
+  }
   if (fp.usesLineBreaks) lines.push('- Strong operator-written posts often use line breaks for pacing');
   if (!fp.usesEmojis) lines.push('- Strong operator-written posts avoid emojis');
+  if (fp.avoidsEmDashes && fp.avoidsHashtags) {
+    lines.push('- Avoid em-dashes and hashtags; manual posts rarely use them');
+  } else if (fp.avoidsEmDashes) {
+    lines.push('- Avoid em-dashes; manual posts rarely use them');
+  }
+  if (fp.punctuationSignature) {
+    lines.push(`- Punctuation habit: ${fp.punctuationSignature}`);
+  }
   if (fp.usesNumbers) lines.push('- Strong operator-written posts often use concrete numbers/data');
   if (fp.questionRatio >= 20) lines.push(`- ${fp.questionRatio}% of high-performing operator tweets ask a question`);
   if (fp.topHooks.length > 0) lines.push(`- Best human opening hooks: ${fp.topHooks.join(', ')}`);
@@ -172,7 +186,6 @@ export async function buildGenerationContext(
   const [
     learnings,
     settings,
-    styleSignals,
     soulVersions,
     remixMemory,
     remixPatterns,
@@ -182,13 +195,11 @@ export async function buildGenerationContext(
     rawFeedback,
     rawSignals,
     baseline,
-    globalPrior,
     mentions,
     followerSnapshots,
   ] = await Promise.all([
     getLearnings(agent.id),
     getProtocolSettings(agent.id),
-    getStyleSignals(agent.id),
     getSoulVersions(agent.id).catch(() => []),
     getRemixMemory(agent.id).catch(() => []),
     getRemixPatterns(agent.id).catch(() => []),
@@ -198,7 +209,6 @@ export async function buildGenerationContext(
     getFeedback(agent.id),
     getLearningSignals(agent.id, 200),
     getBaseline(agent.id),
-    getGlobalBanditPrior(agent.id),
     getRecentMentions(agent.id, 100).catch(() => []),
     getFollowerSnapshots(agent.id, 40).catch(() => []),
   ]);
@@ -211,11 +221,6 @@ export async function buildGenerationContext(
     accountHandle: agent.handle,
   };
   const liveTweets = allTweets.filter((tweet) => LIVE_CONTENT_STATUSES.has(tweet.status));
-
-  // Bootstrap with wizard-derived style only until live learnings have enough evidence.
-  if ((!effectiveLearnings || effectiveLearnings.totalTracked < 10) && styleSignals?.rawExtraction) {
-    voiceProfile.communicationStyle += `\nStyle analysis: ${styleSignals.rawExtraction}`;
-  }
 
   // Same 21-day / duplicate-only window as memory.rejectedDrafts: a lapsed
   // rejection must not keep shrinking the idea space through this block.
@@ -236,11 +241,17 @@ export async function buildGenerationContext(
     ].filter((entry, index, entries) => (
       entry.content?.trim() && entries.findIndex((candidate) => candidate.content === entry.content) === index
     )).slice(0, 10);
-    voiceProfile.communicationStyle += `\n\n## OPERATOR VOICE REFERENCE (manual/operator-written tweets are high-signal — match voice, sentiment, tone, topic boundaries, and rhythm)\nDerived from ${reference.sampleCount} manually posted or operator-written tweets.\n${describeStyleFingerprint(reference.styleFingerprint).join('\n')}\nVoice anchors:\n${voiceAnchors.map((entry) => `- "${entry.content.slice(0, 180)}"`).join('\n')}\nUse these as VOICE calibration examples. Reuse the energy, sentiment, and phrasing discipline, not the exact claim.`;
+    voiceProfile.communicationStyle += `\n\n## OPERATOR VOICE REFERENCE (manual/operator-written tweets are high-signal; match voice, sentiment, tone, topic boundaries, and rhythm)\nDerived from ${reference.sampleCount} manually posted or operator-written tweets.\n${describeStyleFingerprint(reference.styleFingerprint).join('\n')}\nVoice anchors:\n${voiceAnchors.map((entry) => `- "${entry.content.slice(0, 280)}"`).join('\n')}\nUse these as VOICE calibration examples. Reuse the energy, sentiment, and phrasing discipline, not the exact claim.`;
   }
 
   if (effectiveLearnings?.manualTopicProfile && effectiveLearnings.manualTopicProfile.length > 0) {
     voiceProfile.communicationStyle += `\n\n## MANUAL TOPIC PRIORS (subject selection only; never reconstruct historical wording or premises)\n${effectiveLearnings.manualTopicProfile.slice(0, 6).map((cluster) => `- ${cluster.topic}: ${cluster.sampleCount} examples, avg ${cluster.avgEngagement} engagement`).join('\n')}`;
+  }
+
+  const writingGuide = resolveAgentBlogWritingGuide(agent.handle, effectiveLearnings);
+  const writingGuidePrompt = formatBlogWritingGuideForPrompt(writingGuide);
+  if (writingGuidePrompt) {
+    voiceProfile.communicationStyle += `\n\n${writingGuidePrompt}`;
   }
 
   const activeDirectiveRules = getActiveVoiceDirectiveRules(directiveRules);
@@ -270,7 +281,7 @@ export async function buildGenerationContext(
     allowedFormats,
     candidateTopics,
     baseline,
-    globalPrior,
+    globalPrior: null,
   });
   const soulEvolution = resolveSoulEvolutionState({
     settings,
@@ -331,9 +342,6 @@ export async function buildGenerationContext(
       momentumTopic: memory.topicsWithMomentum[0] || null,
     },
     banditPolicy,
-    mediaExperimentRate: settings.mediaExperimentRate ?? DEFAULT_STYLE.mediaExperimentRate,
-    portfolioOptimizerEnabled: settings.portfolioOptimizerEnabled ?? DEFAULT_STYLE.portfolioOptimizerEnabled,
-    relationshipQueueEnabled: settings.relationshipQueueEnabled ?? DEFAULT_STYLE.relationshipQueueEnabled,
   };
 
   const recentPosts = liveTweets
@@ -349,5 +357,6 @@ export async function buildGenerationContext(
     recentPosts,
     allTweets,
     signals,
+    writingGuide,
   };
 }

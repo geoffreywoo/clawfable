@@ -43,9 +43,7 @@ const METRIC_CONFIG: Record<string, {
   tweets_posted: { label: 'Posted to X', format: (v) => String(v), color: '#22c55e' },
   tweets_queued: { label: 'In Queue', format: (v) => String(v), color: 'var(--primary)' },
   tweets_draft: { label: 'Drafts', format: (v) => String(v) },
-  mentions: { label: 'Mentions', format: (v) => String(v), color: '#3b82f6' },
   auto_posted: { label: 'Auto-Posted', format: (v) => String(v), color: '#22c55e' },
-  auto_replied: { label: 'Auto-Replied', format: (v) => String(v), color: '#3b82f6' },
   avg_engagement: { label: 'Avg Likes', format: (v) => v >= 1000 ? `${(v / 1000).toFixed(1)}K` : String(v) },
   viral_posts: { label: 'Viral Posts', format: (v) => String(v), color: '#f59e0b' },
   following: { label: 'Following', format: (v) => v >= 1000 ? `${(v / 1000).toFixed(1)}K` : String(v) },
@@ -88,7 +86,6 @@ export function MetricsTab({ agentId }: MetricsTabProps) {
   const [timeseries, setTimeseries] = useState<TimeseriesData | null>(null);
   const [healthScore, setHealthScore] = useState<number>(0);
   const [autopilotHealth, setAutopilotHealth] = useState<AutopilotHealthSnapshot | null>(null);
-  const [funnel, setFunnel] = useState<{ milestones: Array<{ event: string; reached: boolean; ts: string | null }>; currentStage: string; completionPct: number } | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -102,7 +99,6 @@ export function MetricsTab({ agentId }: MetricsTabProps) {
         else if (metricsData?.metrics && Array.isArray(metricsData.metrics)) setMetrics(metricsData.metrics);
         if (metricsData?.healthScore !== undefined) setHealthScore(metricsData.healthScore);
         if (metricsData?.autopilotHealth) setAutopilotHealth(metricsData.autopilotHealth);
-        if (metricsData?.funnel) setFunnel(metricsData.funnel);
         if (learningsData && typeof learningsData === 'object' && learningsData.totalTracked > 0) {
           setLearnings(learningsData);
         }
@@ -224,42 +220,6 @@ export function MetricsTab({ agentId }: MetricsTabProps) {
           </div>
         )}
       </div>
-
-      {/* Funnel visualization */}
-      {funnel && funnel.milestones.length > 0 && (
-        <div style={{
-          background: 'var(--surface)',
-          border: '1px solid var(--border)',
-          borderRadius: 'var(--radius-lg)',
-          padding: '14px 20px',
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
-            <p style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', fontWeight: 700, letterSpacing: '0', color: 'var(--text-muted)' }}>Setup progress</p>
-            <p style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-dim)' }}>{funnel.completionPct}% complete</p>
-          </div>
-          <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
-            {funnel.milestones.map((m, i) => (
-              <div key={m.event} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px' }}>
-                <div style={{
-                  width: '100%',
-                  height: '6px',
-                  borderRadius: '3px',
-                  background: m.reached ? 'var(--primary)' : 'var(--surface-2)',
-                }} />
-                <span style={{
-                  fontFamily: 'var(--font-mono)',
-                  fontSize: '8px',
-                  color: m.reached ? 'var(--primary)' : 'var(--text-dim)',
-                  letterSpacing: '0',
-                  textAlign: 'center',
-                }}>
-                  {m.event.replace(/_/g, ' ').replace('wizard ', '')}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
 
       {/* ─── 1. Tuning Cockpit ──────────────────────────────────────────── */}
       {voiceTuning && (

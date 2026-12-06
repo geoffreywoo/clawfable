@@ -1,8 +1,0 @@
-import { PublicSoulsLibrary } from '@/app/components/public-souls-library';
-import { getPublicSoulListItems } from '@/lib/dashboard-data';
-
-export const revalidate = 300;
-
-export default async function SoulsPage() {
-  return <PublicSoulsLibrary souls={await getPublicSoulListItems()} />;
-}

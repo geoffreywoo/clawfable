@@ -11,14 +11,7 @@ import type {
   TweetPerformance,
 } from './types';
 import { inferContentSpreadMechanics } from './winner-learning';
-import { weightedSpreadEngagement } from './performance-signals';
-
-export interface HighValueReplyScore {
-  score: number;
-  reason: string;
-  responseStrategy: 'answer_question' | 'add_distinction' | 'substantive_disagreement' | 'extend_context' | 'ignore_low_signal';
-  lowSignal: boolean;
-}
+import { computeEngagementQualitySignals, weightedSpreadEngagement } from './performance-signals';
 
 export interface TasteRiskAssessment {
   score: number;
@@ -389,140 +382,6 @@ export function scoreViralityUpside(content: string, featureTags: CandidateFeatu
   ).toFixed(3));
 }
 
-export function scoreHighValueReply(mention: {
-  text: string;
-  authorUsername?: string | null;
-  authorName?: string | null;
-  authorFollowers?: number | null;
-  createdAt?: string | null;
-}, context: {
-  topics?: string[];
-  recentConversationTurns?: number;
-  relationshipHandles?: Array<{ handle: string; interactions?: number; avgEngagement?: number }>;
-} = {}): HighValueReplyScore {
-  const text = mention.text.trim();
-  const lower = text.toLowerCase();
-  const topics = context.topics || [];
-  const normalizedAuthor = (mention.authorUsername || mention.authorName || '').replace(/^@/, '').trim().toLowerCase();
-  const relationship = normalizedAuthor
-    ? context.relationshipHandles?.find((entry) => entry.handle.replace(/^@/, '').toLowerCase() === normalizedAuthor)
-    : null;
-  let score = 0.22;
-  const reasons: string[] = [];
-  let responseStrategy: HighValueReplyScore['responseStrategy'] = 'extend_context';
-
-  const hasQuestion = /\?|\b(how|why|what|where|when|which|can you|could you|would you|should i|thoughts on)\b/i.test(text);
-  const asksForDepth = /\b(explain|example|proof|data|source|detail|breakdown|eval|production|workflow|walk me through|specific|why do you think)\b/i.test(text);
-  const substantiveDisagreement = /\b(disagree|wrong|not true|missing|counterpoint|but|however|isn'?t|aren'?t)\b/i.test(text);
-  const addsContext = /\b(because|i tried|we saw|from my experience|in practice|the issue is|the tradeoff)\b/i.test(text);
-  const topicMatch = topics.some((topic) => topic.length > 1 && lower.includes(topic.toLowerCase()));
-  const hasLinkOrSpam = /(https?:\/\/|airdrop|giveaway|dm me|follow back|check dm|promo code|whitelist)/i.test(text);
-  const genericPraise = /^(nice|cool|lol|lmao|based|great|love this|facts|agree|true|same|wow)[.!?\s]*$/i.test(text);
-  const tooShort = text.replace(/@\w+/g, '').trim().length < 14;
-
-  if (hasQuestion) {
-    score += 0.22;
-    responseStrategy = 'answer_question';
-    reasons.push('asks a question');
-  }
-  if (asksForDepth) {
-    score += 0.18;
-    responseStrategy = 'answer_question';
-    reasons.push('asks for detail');
-  }
-  if (substantiveDisagreement) {
-    score += 0.2;
-    responseStrategy = 'substantive_disagreement';
-    reasons.push('contains a substantive challenge');
-  }
-  if (addsContext) {
-    score += 0.14;
-    responseStrategy = responseStrategy === 'extend_context' ? 'add_distinction' : responseStrategy;
-    reasons.push('adds context');
-  }
-  if (topicMatch) {
-    score += 0.12;
-    reasons.push('matches core topics');
-  }
-  if (text.length >= 80) {
-    score += 0.08;
-    reasons.push('has enough substance');
-  }
-  if (context.recentConversationTurns && context.recentConversationTurns > 0) {
-    score += 0.06;
-    reasons.push('continues an existing thread');
-  }
-  if (relationship) {
-    score += Math.min(0.18, 0.08 + (relationship.interactions || 0) * 0.015 + (relationship.avgEngagement || 0) / 600);
-    reasons.push('known relationship target');
-  }
-  // A reply under a large account's mention is one of the highest-leverage
-  // discovery surfaces on X: the author's audience sees the exchange. Reach
-  // adds a log-scaled bonus from 10k followers up (10k +0.05, 100k +0.11,
-  // 1M +0.16); small accounts are never penalized for being small.
-  // Reach amplifies substance, it cannot substitute for it: the bonus needs
-  // at least one strong content signal and never applies to spam/promo or
-  // generic-praise mentions, so follower count alone cannot clear the reply
-  // gate or claw back a spam penalty.
-  const hasStrongContentSignal = hasQuestion || asksForDepth || substantiveDisagreement || topicMatch;
-  if (
-    typeof mention.authorFollowers === 'number'
-    && mention.authorFollowers >= 10_000
-    && hasStrongContentSignal
-    && !hasLinkOrSpam
-    && !genericPraise
-  ) {
-    score += Math.min(0.16, Math.log10(mention.authorFollowers / 1_000) * 0.053);
-    reasons.push(`large audience (${Math.round(mention.authorFollowers / 1000)}k followers)`);
-  }
-  if (/\b(interesting|curious|nuance|tradeoff|edge case|example)\b/i.test(text)) {
-    score += 0.08;
-    reasons.push('invites nuance');
-  }
-
-  if (hasLinkOrSpam) {
-    score -= 0.36;
-    reasons.push('looks promotional');
-  }
-  if (genericPraise) {
-    score -= 0.28;
-    reasons.push('generic praise');
-  }
-  if (tooShort) {
-    score -= 0.18;
-    reasons.push('too short');
-  }
-  if ((lower.match(/@\w+/g) || []).length >= 3) {
-    score -= 0.18;
-    reasons.push('mention pile-on');
-  }
-
-  const clamped = Number(clamp(score).toFixed(3));
-  const lowSignal = clamped < 0.5;
-  return {
-    score: clamped,
-    reason: reasons.length > 0 ? reasons.join(', ') : 'general mention',
-    responseStrategy: lowSignal ? 'ignore_low_signal' : responseStrategy,
-    lowSignal,
-  };
-}
-
-export function getReplyOptOutReason(text: string): string | null {
-  const lower = text.toLowerCase().replace(/\s+/g, ' ').trim();
-  if (!lower) return null;
-
-  const optOutPatterns: Array<[RegExp, string]> = [
-    [/\b(?:do not|don't|dont)\s+(?:reply|respond|tag|mention|contact|dm|message)\b/, 'asked not to receive replies or mentions'],
-    [/\bstop\s+(?:replying|responding|tagging|mentioning|contacting|dm(?:ing|'ing)?|messaging)\b/, 'asked the account to stop contacting them'],
-    [/\b(?:please\s+)?stop\s+(?:replying|tagging|mentioning|contacting)\s+(?:me|us)\b/, 'asked the account to stop contacting them'],
-    [/\b(?:unsubscribe|opt\s*out|remove\s+me|leave\s+me\s+alone)\b/, 'explicit opt-out request'],
-    [/\bno\s+more\s+(?:replies|mentions|tags|dms|messages)\b/, 'asked for no more automated contact'],
-  ];
-
-  const matched = optOutPatterns.find(([pattern]) => pattern.test(lower));
-  return matched ? matched[1] : null;
-}
-
 function withoutScopedCommercialCertainty(content: string): string {
   // These words can name the scope of a proposal or contract, rather than
   // promise a universal result. Remove only the local certainty token from
@@ -736,8 +595,12 @@ export function computeActionRewards(
 ): ActionRewardBreakdown {
   const baselineLikes = Math.max(1, baseline?.avgLikes || 12);
   const baselineRetweets = Math.max(1, baseline?.avgRetweets || 2);
-  const likeReward = clamp((entry.likes - baselineLikes) / baselineLikes * 0.22, -0.28, 0.42);
-  const repostReward = clamp((entry.retweets - baselineRetweets) / baselineRetweets * 0.2, -0.24, 0.42);
+  const quality = computeEngagementQualitySignals(entry, {
+    avgLikes: baselineLikes,
+    avgRetweets: baselineRetweets,
+  });
+  const likeReward = clamp((entry.likes - baselineLikes) / baselineLikes * 0.26, -0.28, 0.46);
+  const repostReward = clamp((entry.retweets - baselineRetweets) / baselineRetweets * 0.25, -0.24, 0.48);
   // Quote/bookmark counts only go negative against a real account baseline.
   // Without one, a typical 0-quote post measured against the default divisor
   // would take a constant penalty purely for having the metric available.
@@ -753,7 +616,7 @@ export function computeActionRewards(
   const bookmarkReward = typeof entry.bookmarks === 'number'
     ? clamp((entry.bookmarks - bookmarkBaseline) / bookmarkBaseline * 0.2, hasBookmarkBaseline ? -0.16 : 0, 0.4)
     : 0;
-  const replyReward = clamp(entry.replies / Math.max(2, baselineLikes * 0.35) * 0.18, 0, 0.32);
+  const replyReward = clamp((entry.replies * quality.endorsementGate) / Math.max(2, baselineLikes * 0.35) * 0.16, 0, 0.28);
   const impressionReward = entry.impressions > 0 ? clamp(Math.log10(entry.impressions + 1) / 12, 0, 0.28) : 0;
   // Engagement rate is only evidence when impressions were actually measured;
   // a missing-impressions row reports rate 0 and must stay neutral, not read
@@ -771,49 +634,56 @@ export function computeActionRewards(
   // follower trend reaches the prompt via personalization memory instead.
   const followReward = 0;
   const replyShare = entry.replies / Math.max(1, entry.likes + entry.retweets + entry.replies);
-  const highQualityReplyReward = clamp((entry.replies / Math.max(2, baselineLikes * 0.25)) * 0.16 + replyShare * 0.16, 0, 0.34);
-  const relationshipReward = clamp(
-    (entry.relationshipTargetHandle ? 0.12 : 0)
-    + (entry.portfolioRole === 'relationship' ? 0.08 : 0)
-    + (entry.networkCluster && entry.networkCluster !== 'generalists' ? 0.04 : 0),
-    0,
-    0.26,
-  );
-  const targetAudienceReward = clamp(
-    (entry.targetAudienceSegment && entry.targetAudienceSegment !== 'generalists' ? 0.08 : 0)
-    + Math.min(0.16, (entry.retweets + entry.replies) / Math.max(4, baselineLikes)),
-    0,
-    0.26,
-  );
-  const bookmarkProxyReward = typeof entry.bookmarks === 'number'
-    ? 0
-    : clamp(
-      (entry.impressions > 0 ? Math.log10(entry.impressions + 1) / 18 : 0)
-      + Math.max(0, entry.engagementRate - 2) / 60,
-      0,
-      0.24,
-    );
-  const cringeRiskPenalty = clamp(
-    (entry.slopScore || 0) * 0.14
-    + (entry.creativeRiskScore || 0) * 0.12
-    + (!entry.wasViral && entry.likes <= Math.max(1, baselineLikes * 0.35) ? 0.08 : 0),
+  const highQualityReplyReward = clamp(
+    (((entry.replies / Math.max(2, baselineLikes * 0.25)) * 0.15) + (replyShare * 0.15)) * quality.endorsementGate
+    - (quality.ratioRisk * 0.35),
     0,
     0.32,
   );
-  const negativeFeedbackRisk = entry.wasViral ? 0 : clamp((entry.creativeRiskScore || 0) * 0.12 + (entry.slopScore || 0) * 0.08, 0, 0.18);
+  // Keep static tag attribution secondary to measured audience behavior.
+  const relationshipReward = clamp(
+    (entry.relationshipTargetHandle ? 0.06 : 0)
+    + (entry.portfolioRole === 'relationship' ? 0.05 : 0)
+    + (entry.networkCluster && entry.networkCluster !== 'generalists' ? 0.03 : 0),
+    0,
+    0.16,
+  );
+  const targetAudienceReward = clamp(
+    (entry.targetAudienceSegment && entry.targetAudienceSegment !== 'generalists' ? 0.06 : 0)
+    + Math.min(0.18, (entry.retweets + (entry.replies * quality.endorsementGate)) / Math.max(4, baselineLikes)),
+    0,
+    0.26,
+  );
+  // Unmeasured bookmarks remain 0 instead of synthesizing a proxy from impressions/ER.
+  const bookmarkProxyReward = 0;
+  const cringeRiskPenalty = clamp(
+    (entry.slopScore || 0) * 0.14
+    + (entry.creativeRiskScore || 0) * 0.12
+    + (quality.ratioRisk * 0.25)
+    + (!entry.wasViral && entry.likes <= Math.max(1, baselineLikes * 0.35) ? 0.08 : 0),
+    0,
+    0.38,
+  );
+  const negativeFeedbackRisk = clamp(
+    (entry.wasViral ? 0 : ((entry.creativeRiskScore || 0) * 0.12) + ((entry.slopScore || 0) * 0.08))
+    + (quality.ratioRisk * 0.55),
+    0,
+    0.42,
+  );
   const qualityAdjustedGrowthReward = clamp(
-    (likeReward * 0.62)
-    + (repostReward * 0.9)
-    + (quoteReward * 1.05)
-    + (bookmarkReward * 0.88)
+    (likeReward * 0.78)
+    + (repostReward * 1.0)
+    + (quoteReward * 1.0)
+    + (bookmarkReward * 0.85)
     + (profileClickReward * 0.9)
     + highQualityReplyReward
     + relationshipReward
     + targetAudienceReward
     + bookmarkProxyReward
     + (engagementRateReward * 0.72)
+    + quality.likeRetweetQualityBonus
     - cringeRiskPenalty
-    - (negativeFeedbackRisk * 0.6),
+    - (negativeFeedbackRisk * 0.75),
     -0.6,
     0.9,
   );

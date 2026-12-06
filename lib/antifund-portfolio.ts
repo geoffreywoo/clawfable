@@ -7,6 +7,10 @@ export const ANTIFUND_PORTFOLIO_CONVICTION_DETECTOR_VERSION = 'antifund-portfoli
 export const ANTIFUND_PORTFOLIO_PROMOTION_POLICY_VERSION = 'antifund-priority-promotion-2';
 export const ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT = '2026-11-19T00:00:00.000Z';
 
+export function isAntiFundPortfolioSnapshotExpired(now = Date.now()): boolean {
+  return now >= Date.parse(ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT);
+}
+
 export const ANTIFUND_FLAGSHIP_PROMOTION_COMPANY_IDS = [
   'openai',
   'anduril',

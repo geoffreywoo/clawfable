@@ -26,13 +26,10 @@ import {
   buildLearnings,
   formatLearningInsightTweetExample,
   formatTweetClassificationList,
-  formatVelocityFollowupPostForPrompt,
-  formatVelocityFollowupSoulForPrompt,
   getLearningInsightMaxTokens,
   getLearningInsightPromptLimits,
   getLearningRefreshIntervalMs,
   getTweetClassificationMaxTokens,
-  getVelocityFollowupMaxTokens,
   selectTweetClassificationBacklog,
   selectTweetDirectMetricBackfill,
 } from '@/lib/performance';
@@ -182,20 +179,6 @@ describe('performance learning smoke', () => {
     expect(backfill).toHaveLength(300);
     expect(backfill.map((tweet) => tweet.id)).not.toContain('timeline-0');
     expect(backfill[0]?.id).toBe('timeline-1');
-  });
-
-  it('budgets velocity follow-up prompt context and completion size', () => {
-    const soul = formatVelocityFollowupSoulForPrompt(`# soul\n${'voice detail '.repeat(140)}SOUL_SENTINEL`);
-    const post = formatVelocityFollowupPostForPrompt(`core post ${'argument detail '.repeat(160)}POST_SENTINEL`);
-
-    expect(soul.length).toBeLessThan(1050);
-    expect(soul).not.toContain('SOUL_SENTINEL');
-    expect(post.length).toBeLessThan(1250);
-    expect(post).toContain('core post');
-    expect(post).not.toContain('POST_SENTINEL');
-    expect(getVelocityFollowupMaxTokens(120)).toBe(256);
-    expect(getVelocityFollowupMaxTokens(600)).toBe(384);
-    expect(getVelocityFollowupMaxTokens(1600)).toBe(512);
   });
 
   it('blends successful operator timeline posts into policy learning alongside autopilot history', async () => {

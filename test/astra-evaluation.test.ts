@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   blindedEvaluationCards, createFrozenEvaluationSnapshot, evaluationHash, runFrozenEvaluation,
   scoreFrozenEvaluation, validateFrozenEvaluation, runFrozenEvaluationArm, frozenEvaluationCoverage, type EvaluationComparison, type EvaluationVotes,
@@ -88,6 +88,31 @@ function controlledArms() {
 }
 
 describe('frozen Astra evaluation contracts (mocked, no quality claim)', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('rejects collapsed local comparison routes before invoking either model arm', async () => {
+    vi.stubEnv('AI_MODEL_POLICY', 'astra_all');
+    const generate = vi.fn(fakeGenerate);
+    await expect(runFrozenEvaluation(snapshot(), { generate, limit: 1, now })).rejects.toThrow('collapses both arms');
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('still permits an individual Astra diagnostic under the all-Astra policy', async () => {
+    vi.stubEnv('AI_MODEL_POLICY', 'astra_all');
+    const generate = vi.fn(fakeGenerate);
+    const result = await runFrozenEvaluationArm(snapshot().packets[0], 'publishing_v2_astra', { generate });
+    expect(result.validPrimaryModels).toBe(true);
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks custom runner calls as paired without assuming the local execution policy', async () => {
+    vi.stubEnv('AI_MODEL_POLICY', 'astra_all');
+    const runArm = vi.fn<EvaluationArmRunner>(async (_packet, stack) => armResult(stack));
+    await runFrozenEvaluation(snapshot(), { runArm, limit: 1, now });
+    expect(runArm).toHaveBeenCalledTimes(2);
+    expect(runArm.mock.calls.every(([, , context]) => context?.pairedComparison === true)).toBe(true);
+  });
+
   it('validates a pinned common judge separately from the writer and rejects judge substitutions', async () => {
     const packet=snapshot().packets[0];
     packet.input.previewJudgeModelStack='publishing_v2_gpt_control';

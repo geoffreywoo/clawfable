@@ -215,6 +215,7 @@ export interface QueueUpdateRequest {
   status?: 'draft' | 'queued' | 'posted';
   scheduledAt?: string | null;
   deletionReason?: string;
+  topic?: string | null;
 }
 
 export function validateQueueUpdateRequest(body: unknown): ValidationResult<QueueUpdateRequest> {
@@ -249,6 +250,15 @@ export function validateQueueUpdateRequest(body: unknown): ValidationResult<Queu
   if (body.deletionReason !== undefined) {
     updates.deletionReason = optionalString(body.deletionReason, 500) || '';
   }
+  if (body.topic !== undefined) {
+    if (body.topic === null || body.topic === '') {
+      updates.topic = null;
+    } else {
+      const topic = optionalString(body.topic, 120);
+      if (!topic) return fail('Invalid topic');
+      updates.topic = topic;
+    }
+  }
   return ok(updates);
 }
 
@@ -257,6 +267,7 @@ export interface QueueDeleteRequest {
   reasonCode?: QueueFeedbackReasonCode;
   blockScope?: FeedbackBlockScope;
   permanent: boolean;
+  softArchive?: boolean;
 }
 
 export function validateQueueDeleteRequest(body: unknown): ValidationResult<QueueDeleteRequest> {
@@ -280,7 +291,16 @@ export function validateQueueDeleteRequest(body: unknown): ValidationResult<Queu
   if (body.permanent !== undefined && typeof body.permanent !== 'boolean') {
     return fail('permanent must be a boolean');
   }
-  return ok({ reason, reasonCode, blockScope, permanent: body.permanent === true });
+  if (body.softArchive !== undefined && typeof body.softArchive !== 'boolean') {
+    return fail('softArchive must be a boolean');
+  }
+  return ok({
+    reason,
+    reasonCode,
+    blockScope,
+    permanent: body.permanent === true,
+    ...(body.softArchive === true ? { softArchive: true } : {}),
+  });
 }
 
 export function validateLearningSignalRequest(body: unknown): ValidationResult<Omit<LearningSignal, 'id' | 'agentId' | 'createdAt'>> {
@@ -310,18 +330,7 @@ export function validateProtocolSettingsPatch(body: unknown): ValidationResult<P
   const updates: Partial<ProtocolSettings> = {};
   const boolKeys: Array<keyof ProtocolSettings> = [
     'enabled',
-    'autoReply',
-    'highValueReplyMode',
-    'earlyVelocityFollowups',
-    'supervisedTrendDesk',
-    'relationshipQueueEnabled',
-    'portfolioOptimizerEnabled',
     'shitpoastEnabled',
-    'marketingEnabled',
-    'proactiveReplies',
-    'proactiveLikes',
-    'autoFollow',
-    'agentShoutouts',
   ];
   for (const key of boolKeys) {
     if (body[key] !== undefined) {
@@ -333,13 +342,8 @@ export function validateProtocolSettingsPatch(body: unknown): ValidationResult<P
   const numericBounds: Array<[keyof ProtocolSettings, number, number, boolean]> = [
     ['postsPerDay', 1, 24, true],
     ['minQueueSize', 0, 50, true],
-    ['minReplyValueScore', 0.25, 0.95, false],
-    ['maxRepliesPerRun', 1, 10, true],
-    ['replyIntervalMins', 5, 1440, true],
-    ['mediaExperimentRate', 0, 50, true],
     ['explorationRate', 0, 100, true],
     ['trendMixTarget', 0, 100, true],
-    ['marketingMix', 0, 100, true],
   ];
   for (const [key, min, max, integer] of numericBounds) {
     if (body[key] === undefined) continue;
@@ -362,9 +366,6 @@ export function validateProtocolSettingsPatch(body: unknown): ValidationResult<P
     } else {
       updates.trendTolerance = body.trendTolerance as ProtocolSettings['trendTolerance'];
     }
-  }
-  if (body.marketingRole !== undefined) {
-    updates.marketingRole = optionalString(body.marketingRole, 80) || 'product';
   }
   if (body.soulEvolutionMode !== undefined) {
     if (['auto', 'approval', 'off'].includes(String(body.soulEvolutionMode))) {
@@ -398,9 +399,6 @@ export function validateProtocolSettingsPatch(body: unknown): ValidationResult<P
     }
     updates.contentCalendar = calendar;
   }
-
-  if (updates.proactiveLikes !== undefined) updates.proactiveLikes = false;
-  if (updates.proactiveReplies !== undefined) updates.proactiveReplies = false;
 
   return ok(updates);
 }

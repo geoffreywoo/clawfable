@@ -1,5 +1,4 @@
 import type {
-  ContentStyleMode,
   ContentSourceLane,
   FeedbackEntry,
   LearningSignal,
@@ -12,14 +11,13 @@ import type {
   TweetStructureType,
   TweetToneType,
 } from './types';
-import type { SourcePlannerPlan } from './source-planner';
 import { buildOutcomeEpisodes, computePerformanceLiftReward } from './outcome-rewards';
 import { extractCandidateFeatureTags, extractStructureType } from './tweet-features';
-import { buildShitpoastSlotSet, SHITPOAST_STYLE_MODE, STANDARD_STYLE_MODE } from './style-mode';
 import { collapsePerformanceSnapshotsWithStats } from './performance-history';
 import { assessHistoricalWinner, historicalPerformanceEvidenceWeight } from './winner-learning';
 import { isMaturePerformance } from './performance-signals';
 import { filterLearningEvidence } from './learning-evidence';
+import { canonicalizeLearningTopic } from './learning-topic';
 
 export type BanditLengthBucket = 'short' | 'medium' | 'long';
 export type BanditTrainingSource = 'autopilot' | 'mixed';
@@ -88,26 +86,6 @@ export interface BanditPolicy {
   };
 }
 
-export interface BanditSlotPlan {
-  slot: number;
-  mode: 'exploit' | 'explore';
-  holdout: boolean;
-  sourceLane: ContentSourceLane;
-  styleMode: ContentStyleMode;
-  format: string;
-  topic: string;
-  length: BanditLengthBucket;
-  hook: TweetHookType | string;
-  tone: TweetToneType | string;
-  specificity: TweetSpecificityType | string;
-  structure: TweetStructureType | string;
-  coverageCluster: string;
-  trendTopicId: string | null;
-  trendHeadline: string | null;
-  ideaSeedBrief: string | null;
-  rationale: string;
-}
-
 interface BanditObservation {
   family: BanditArmFamily;
   arm: string;
@@ -128,14 +106,6 @@ interface BuildBanditPolicyOptions {
   candidateTopics: string[];
   baseline?: { avgLikes: number; avgRetweets: number } | null;
   globalPrior?: BanditGlobalPrior | null;
-}
-
-interface BuildBanditSlotPlanOptions {
-  count: number;
-  explorationRate: number;
-  biasTopics?: string[];
-  sourcePlan?: SourcePlannerPlan | null;
-  shitpoastEnabled?: boolean;
 }
 
 const DEFAULT_MEAN_REWARD = 0.52;
@@ -237,14 +207,24 @@ function performanceReward(
   return clamp((lift + 1) / 2, 0.05, 0.98);
 }
 
+function canonicalizeTopicArmKey(topic: string | null | undefined, content?: string | null): string {
+  const trimmed = topic?.trim() || '';
+  const rawLower = trimmed.toLowerCase();
+  if ((!trimmed || rawLower === 'unknown') && !content?.trim()) return '';
+  const canonical = canonicalizeLearningTopic({ topic: trimmed || 'general', content: content || '' });
+  if (canonical !== 'general') return canonical;
+  return trimmed && rawLower !== 'unknown' ? rawLower : 'general';
+}
+
 function buildFamilyObservation(
   family: BanditArmFamily,
   arm: string | null | undefined,
   reward: number,
   weight: number,
   event: { eventId: string; outcomeBacked: boolean },
+  content?: string | null,
 ): BanditObservation | null {
-  const normalized = arm?.trim();
+  const normalized = family === 'topic' ? canonicalizeTopicArmKey(arm, content) : arm?.trim();
   if (!normalized || normalized === 'unknown') return null;
   return { family, arm: normalized, reward, weight, eventId: event.eventId, outcomeBacked: event.outcomeBacked };
 }
@@ -298,7 +278,7 @@ function collectEpisodeObservations(
 
     observations.push(
       buildFamilyObservation('format', episode.format, reward, weight, event),
-      buildFamilyObservation('topic', episode.topic, reward, weight, event),
+      buildFamilyObservation('topic', episode.topic, reward, weight, event, tweet?.content),
       buildFamilyObservation('length', length, reward, weight, event),
       buildFamilyObservation('hook', tags.hook, reward, weight, event),
       buildFamilyObservation('tone', tags.tone, reward, weight, event),
@@ -334,7 +314,7 @@ function collectFallbackPerformanceObservations(
 
     observations.push(
       buildFamilyObservation('format', entry.format, reward, weight, event),
-      buildFamilyObservation('topic', entry.topic, reward, weight, event),
+      buildFamilyObservation('topic', entry.topic, reward, weight, event, entry.content),
       buildFamilyObservation('length', getLengthBucketFromText(entry.content), reward, weight, event),
       buildFamilyObservation('hook', entry.hook || featureTags.hook, reward, weight, event),
       buildFamilyObservation('tone', entry.tone || featureTags.tone, reward, weight, event),
@@ -383,9 +363,10 @@ function collectFeedbackObservations(
       thesisHint: tweet?.thesis,
     });
     const event = { eventId: `feedback:${index}`, outcomeBacked: false };
+    const feedbackTopic = tweet?.topic || entry.topic;
     observations.push(
-      buildFamilyObservation('format', tweet?.format, reward, weight, event),
-      buildFamilyObservation('topic', tweet?.topic, reward, weight, event),
+      buildFamilyObservation('format', tweet?.format || entry.format, reward, weight, event),
+      buildFamilyObservation('topic', feedbackTopic, reward, weight, event, feedbackTopic ? content : undefined),
       buildFamilyObservation('length', getLengthBucketFromText(content), reward, weight, event),
       buildFamilyObservation('hook', featureTags.hook, reward, weight, event),
       buildFamilyObservation('tone', featureTags.tone, reward, weight, event),
@@ -397,6 +378,106 @@ function collectFeedbackObservations(
   return observations.filter((entry): entry is BanditObservation => Boolean(entry));
 }
 
+export interface TopicBanditSignal {
+  topic: string;
+  /** Bounded [-1, 1] measured exploit lift from mature topic outcomes. */
+  prior: number;
+  /** Bounded [0, 0.24] UCB-style exploration upside for under-tested topics. */
+  explorationBonus: number;
+  pulls: number;
+  outcomePulls: number;
+  meanReward: number | null;
+  ucbScore: number;
+  underTested: boolean;
+}
+
+function matchTopicArm(arms: BanditArmScore[], topic: string): BanditArmScore | undefined {
+  const normalized = topic.trim().toLowerCase();
+  if (!normalized || arms.length === 0) return undefined;
+  const exact = arms.find((entry) => entry.arm.trim().toLowerCase() === normalized);
+  if (exact) return exact;
+  const targetCanonical = canonicalizeTopicArmKey(topic);
+  if (targetCanonical) {
+    const canonicalMatches = arms
+      .filter((entry) => canonicalizeTopicArmKey(entry.arm) === targetCanonical)
+      .sort((left, right) =>
+        (right.outcomePulls || 0) - (left.outcomePulls || 0) ||
+        right.pulls - left.pulls ||
+        right.arm.length - left.arm.length,
+      );
+    if (canonicalMatches[0]) return canonicalMatches[0];
+  }
+  return [...arms]
+    .filter((entry) => {
+      const armKey = entry.arm.trim().toLowerCase();
+      return armKey.length >= 4 && normalized.length >= 4 && (normalized.includes(armKey) || armKey.includes(normalized));
+    })
+    .sort((left, right) => (right.outcomePulls || 0) - (left.outcomePulls || 0) || right.arm.length - left.arm.length)[0];
+}
+
+/**
+ * Compute exploit prior and exploration upside for a topic from the bandit's topic arms.
+ */
+export function scoreTopicBanditSignal(
+  policy: Pick<BanditPolicy, 'topicArms'> | null | undefined,
+  topic: string | null | undefined,
+): TopicBanditSignal {
+  const label = String(topic || '').trim();
+  if (!policy || !label) {
+    return {
+      topic: label,
+      prior: 0,
+      explorationBonus: 0,
+      pulls: 0,
+      outcomePulls: 0,
+      meanReward: null,
+      ucbScore: 0.5,
+      underTested: true,
+    };
+  }
+
+  const match = matchTopicArm(policy.topicArms || [], label);
+  if (!match) {
+    const explorationBonus = 0.18;
+    return {
+      topic: label,
+      prior: 0,
+      explorationBonus,
+      pulls: 0,
+      outcomePulls: 0,
+      meanReward: null,
+      ucbScore: Number((0.5 + explorationBonus).toFixed(4)),
+      underTested: true,
+    };
+  }
+
+  const outcomePulls = match.outcomePulls || 0;
+  const failures = match.failures || 0;
+  const underTested = outcomePulls < EXPLOIT_LESSON_MIN_OUTCOME_PULLS;
+  const prior = !underTested
+    ? Number((clamp((match.meanReward - 0.5) * 2, -1, 1) * Math.min(1, outcomePulls / 6)).toFixed(4))
+    : failures >= 2 && match.meanReward < 0.4
+      ? Number(clamp((match.meanReward - 0.5) * 1.2, -0.45, 0).toFixed(4))
+      : 0;
+  // Damp exploration bonus on topics with repeated rejections/failures so deleted drafts do not keep re-promoting bad topics.
+  const failureDamp = Math.max(0, 1 - (failures * 0.25));
+  const rawExplorationBonus = underTested
+    ? clamp(Math.max(0.06, ((match.explorationBonus || 0) * 0.45) + ((EXPLOIT_LESSON_MIN_OUTCOME_PULLS - outcomePulls) * 0.04)), 0, 0.24)
+    : 0;
+  const explorationBonus = Number((rawExplorationBonus * failureDamp).toFixed(4));
+
+  return {
+    topic: label,
+    prior,
+    explorationBonus,
+    pulls: match.pulls,
+    outcomePulls,
+    meanReward: Number(match.meanReward.toFixed(4)),
+    ucbScore: Number(clamp(match.meanReward + explorationBonus, 0, 1.5).toFixed(4)),
+    underTested,
+  };
+}
+
 /**
  * Human-readable "what's working" lessons from arms with real local evidence,
  * for injection into the generation prompt via personalization memory. Only
@@ -406,12 +487,13 @@ function collectFeedbackObservations(
  * arm that has not yet been measured on X.
  */
 export function summarizeBanditExploitLessons(
-  policy: Pick<BanditPolicy, 'formatArms' | 'hookArms' | 'toneArms' | 'structureArms'> | null | undefined,
+  policy: (Pick<BanditPolicy, 'formatArms' | 'hookArms' | 'toneArms' | 'structureArms'> & Partial<Pick<BanditPolicy, 'topicArms'>>) | null | undefined,
   limit = 4,
 ): string[] {
   if (!policy) return [];
   const families: Array<{ label: string; arms: BanditArmScore[] }> = [
     { label: 'Format', arms: policy.formatArms || [] },
+    { label: 'Topic', arms: policy.topicArms || [] },
     { label: 'Hook', arms: policy.hookArms || [] },
     { label: 'Tone', arms: policy.toneArms || [] },
     { label: 'Structure', arms: policy.structureArms || [] },
@@ -457,9 +539,10 @@ export interface LearnedArmPrior {
  * ordering less than a dozen do.
  */
 export function scoreLearnedArmPrior(
-  policy: Pick<BanditPolicy, 'formatArms' | 'hookArms' | 'toneArms' | 'structureArms'> | null | undefined,
+  policy: (Pick<BanditPolicy, 'formatArms' | 'hookArms' | 'toneArms' | 'structureArms'> & Partial<Pick<BanditPolicy, 'topicArms'>>) | null | undefined,
   tags: {
     format?: string | null;
+    topic?: string | null;
     hook?: string | null;
     tone?: string | null;
     structure?: string | null;
@@ -468,6 +551,7 @@ export function scoreLearnedArmPrior(
   if (!policy) return { prior: 0, evidenceArms: 0, families: [] };
   const lookups: Array<{ family: BanditArmFamily; arms: BanditArmScore[]; tag: string | null | undefined }> = [
     { family: 'format', arms: policy.formatArms || [], tag: tags.format },
+    { family: 'topic', arms: policy.topicArms || [], tag: tags.topic },
     { family: 'hook', arms: policy.hookArms || [], tag: tags.hook },
     { family: 'tone', arms: policy.toneArms || [], tag: tags.tone },
     { family: 'structure', arms: policy.structureArms || [], tag: tags.structure },
@@ -477,7 +561,9 @@ export function scoreLearnedArmPrior(
   const families: BanditArmFamily[] = [];
   for (const { family, arms, tag } of lookups) {
     if (!tag) continue;
-    const match = arms.find((entry) => entry.arm === tag);
+    const match = family === 'topic'
+      ? matchTopicArm(arms, tag)
+      : arms.find((entry) => entry.arm === tag);
     const outcomePulls = match?.outcomePulls || 0;
     if (!match || outcomePulls < EXPLOIT_LESSON_MIN_OUTCOME_PULLS) continue;
     // meanReward is centered on 0.5, so this maps an arm that matches the
@@ -515,23 +601,6 @@ export function isUnderTestedBanditArm(
 
 function buildPriorLookup(prior: BanditGlobalPrior | null | undefined, family: BanditArmFamily): Map<string, BanditPriorArm> {
   return new Map((prior?.families[family] || []).map((entry) => [entry.arm, entry]));
-}
-
-function createDefaultGlobalPrior(): BanditGlobalPrior {
-  return {
-    updatedAt: new Date().toISOString(),
-    sourceAccounts: 0,
-    totalSamples: 0,
-    families: {
-      format: [],
-      topic: [],
-      length: [],
-      hook: [],
-      tone: [],
-      specificity: [],
-      structure: [],
-    },
-  };
 }
 
 function buildArmScores(
@@ -611,77 +680,6 @@ function toCandidateList(values: Array<string | null | undefined>): string[] {
   return unique(values);
 }
 
-/**
- * Per-account engagement baseline for global-prior reward normalization. With
- * fewer than 5 rows the account keeps the default constant baseline — a tiny
- * sample should not define "normal" for that account.
- */
-function accountBaselineFromHistory(
-  history: TweetPerformance[],
-): { avgLikes: number; avgRetweets: number } | null {
-  if (history.length < 5) return null;
-  const avg = (values: number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
-  return {
-    avgLikes: Math.max(1, avg(history.map((entry) => entry.likes || 0))),
-    avgRetweets: Math.max(0, avg(history.map((entry) => entry.retweets || 0))),
-  };
-}
-
-export function buildBanditGlobalPrior({
-  performanceHistory,
-  accountHistories,
-  sourceAccounts = 0,
-}: {
-  /** Legacy flat history; scored against the default constant baseline. */
-  performanceHistory?: TweetPerformance[];
-  /** One history per account; each account's rewards are normalized against its own baseline so a large account's ordinary post and a small account's breakout stop scoring identically. */
-  accountHistories?: TweetPerformance[][];
-  sourceAccounts?: number;
-}): BanditGlobalPrior {
-  const prior = createDefaultGlobalPrior();
-  const groups = accountHistories && accountHistories.length > 0
-    ? accountHistories
-    : [performanceHistory || []];
-  const totals = new Map<string, { pulls: number; rewardSum: number; failures: number }>();
-  let totalSamples = 0;
-
-  for (const group of groups) {
-    const uniqueHistory = collapsePerformanceSnapshotsWithStats(group).entries.filter(isMaturePerformance);
-    totalSamples += uniqueHistory.length;
-    const baseline = accountHistories && accountHistories.length > 0
-      ? accountBaselineFromHistory(uniqueHistory)
-      : null;
-    const observations = collectFallbackPerformanceObservations(uniqueHistory, new Set(), baseline);
-    for (const observation of observations) {
-      const key = `${observation.family}::${observation.arm}`;
-      const current = totals.get(key) || { pulls: 0, rewardSum: 0, failures: 0 };
-      current.pulls += observation.weight;
-      current.rewardSum += observation.reward * observation.weight;
-      if (observation.reward <= BANDIT_FAILURE_REWARD) current.failures += observation.weight;
-      totals.set(key, current);
-    }
-  }
-
-  for (const [key, stats] of totals.entries()) {
-    const [family, arm] = key.split('::') as [BanditArmFamily, string];
-    prior.families[family].push({
-      arm,
-      pulls: Number(stats.pulls.toFixed(3)),
-      rewardSum: Number(stats.rewardSum.toFixed(3)),
-      failures: Number(stats.failures.toFixed(3)),
-      meanReward: Number((stats.rewardSum / Math.max(stats.pulls, 1)).toFixed(4)),
-    });
-  }
-
-  for (const family of Object.keys(prior.families) as BanditArmFamily[]) {
-    prior.families[family].sort((a, b) => b.meanReward - a.meanReward || b.pulls - a.pulls || a.arm.localeCompare(b.arm));
-  }
-
-  prior.sourceAccounts = sourceAccounts;
-  prior.totalSamples = totalSamples;
-  return prior;
-}
-
 export function buildBanditPolicy({
   performanceHistory,
   feedback,
@@ -738,7 +736,10 @@ export function buildBanditPolicy({
   const totalPulls = new Set(observations.map((observation) => observation.eventId)).size;
 
   const formatCandidates = toCandidateList([...allowedFormats, ...trainingHistory.map((entry) => entry.format)]);
-  const topicCandidates = toCandidateList([...candidateTopics, ...trainingHistory.map((entry) => entry.topic)]);
+  const topicCandidates = toCandidateList([
+    ...candidateTopics.map((topic) => canonicalizeTopicArmKey(topic)),
+    ...trainingHistory.map((entry) => canonicalizeTopicArmKey(entry.topic, entry.content)),
+  ]);
   const lengthCandidates: BanditLengthBucket[] = ['short', 'medium', 'long'];
   const hookCandidates = toCandidateList([...ALL_HOOKS, ...trainingHistory.map((entry) => entry.hook)]);
   const toneCandidates = toCandidateList([...ALL_TONES, ...trainingHistory.map((entry) => entry.tone)]);
@@ -805,338 +806,4 @@ export function buildBanditPolicy({
       qualityDiscountedSystemPosts: qualityDiscountedSystemHistory.length,
     },
   };
-}
-
-function pickUnusedArm(
-  ranking: BanditArmScore[],
-  used: Set<string>,
-  fallback: string,
-): BanditArmScore {
-  return ranking.find((arm) => !used.has(arm.arm)) || ranking[0] || {
-    arm: fallback,
-    family: 'format',
-    pulls: 0,
-    localPulls: 0,
-    outcomePulls: 0,
-    globalPulls: 0,
-    priorPulls: DEFAULT_PRIOR_PULLS,
-    successes: 0,
-    failures: 0,
-    meanReward: DEFAULT_MEAN_REWARD,
-    globalMeanReward: DEFAULT_MEAN_REWARD,
-    explorationBonus: 0.25,
-    uncertainty: 0.25,
-    alpha: 1,
-    beta: 1,
-    ucbScore: DEFAULT_MEAN_REWARD,
-    thompsonScore: DEFAULT_MEAN_REWARD,
-    coldStart: true,
-    source: 'global_prior',
-    localShare: 0,
-  };
-}
-
-function pickPreferredArm(
-  ranking: BanditArmScore[],
-  preferredArms: string[],
-  fallback: BanditArmScore,
-): BanditArmScore {
-  for (const preferred of preferredArms) {
-    const arm = ranking.find((entry) => entry.arm.toLowerCase() === preferred.toLowerCase());
-    if (arm) return arm;
-  }
-  return fallback;
-}
-
-function createSyntheticArm(
-  family: BanditArmFamily,
-  arm: string,
-): BanditArmScore {
-  return {
-    arm,
-    family,
-    pulls: 0,
-    localPulls: 0,
-    outcomePulls: 0,
-    globalPulls: 0,
-    priorPulls: DEFAULT_PRIOR_PULLS,
-    successes: 0,
-    failures: 0,
-    meanReward: DEFAULT_MEAN_REWARD,
-    globalMeanReward: DEFAULT_MEAN_REWARD,
-    explorationBonus: 0.25,
-    uncertainty: 0.25,
-    alpha: 1,
-    beta: 1,
-    ucbScore: DEFAULT_MEAN_REWARD,
-    thompsonScore: DEFAULT_MEAN_REWARD,
-    coldStart: true,
-    source: 'global_prior',
-    localShare: 0,
-  };
-}
-
-function prioritizeArms(
-  ranking: BanditArmScore[],
-  used: Set<string>,
-  preferredArm?: string | null,
-): BanditArmScore[] {
-  const preferred = preferredArm
-    ? ranking.find((arm) => arm.arm.toLowerCase() === preferredArm.toLowerCase())
-    : null;
-  const remaining = preferred ? ranking.filter((arm) => arm.arm !== preferred.arm) : ranking.slice();
-  const unused = remaining.filter((arm) => !used.has(arm.arm));
-  const seen = remaining.filter((arm) => used.has(arm.arm));
-
-  return preferred ? [preferred, ...unused, ...seen] : [...unused, ...seen];
-}
-
-function selectPrimaryEnvelope(
-  rankings: {
-    format: BanditArmScore[];
-    topic: BanditArmScore[];
-    length: BanditArmScore[];
-  },
-  usedFamilies: {
-    format: Set<string>;
-    topic: Set<string>;
-    length: Set<string>;
-  },
-  usedPrimaryCombos: Set<string>,
-  preferredTopic?: string | null,
-): {
-  format: BanditArmScore;
-  topic: BanditArmScore;
-  length: BanditArmScore;
-} {
-  const formats = prioritizeArms(rankings.format, usedFamilies.format).slice(0, Math.max(1, Math.min(4, rankings.format.length)));
-  const topics = prioritizeArms(rankings.topic, usedFamilies.topic, preferredTopic).slice(0, Math.max(1, Math.min(5, rankings.topic.length)));
-  const lengths = prioritizeArms(rankings.length, usedFamilies.length).slice(0, Math.max(1, Math.min(3, rankings.length.length)));
-
-  let best: {
-    format: BanditArmScore;
-    topic: BanditArmScore;
-    length: BanditArmScore;
-    score: number;
-  } | null = null;
-
-  for (let fi = 0; fi < formats.length; fi++) {
-    for (let ti = 0; ti < topics.length; ti++) {
-      for (let li = 0; li < lengths.length; li++) {
-        const format = formats[fi];
-        const topic = topics[ti];
-        const length = lengths[li];
-        const key = `${format.arm}::${topic.arm}::${length.arm}`;
-        const score = (usedPrimaryCombos.has(key) ? 100 : 0)
-          + (usedFamilies.format.has(format.arm) ? 9 : 0)
-          + (usedFamilies.topic.has(topic.arm) ? 6 : 0)
-          + (usedFamilies.length.has(length.arm) ? 3 : 0)
-          + (fi * 3)
-          + (ti * 2)
-          + li;
-
-        if (!best || score < best.score) {
-          best = { format, topic, length, score };
-        }
-      }
-    }
-  }
-
-  return best || {
-    format: pickUnusedArm(rankings.format, usedFamilies.format, 'hot_take'),
-    topic: pickUnusedArm(rankings.topic, usedFamilies.topic, 'general'),
-    length: pickUnusedArm(rankings.length, usedFamilies.length, 'medium'),
-  };
-}
-
-function buildModeSequence(count: number, exploreCount: number): Array<'exploit' | 'explore'> {
-  const modes: Array<'exploit' | 'explore'> = Array.from({ length: count }, () => 'exploit');
-  if (exploreCount <= 0) return modes;
-
-  const step = count / exploreCount;
-  for (let index = 0; index < exploreCount; index++) {
-    const slot = Math.min(count - 1, Math.floor((index + 0.5) * step));
-    modes[slot] = 'explore';
-  }
-  return modes;
-}
-
-function buildHoldoutSlots(count: number, exploreCount: number): Set<number> {
-  if (count < 8 || exploreCount <= 0) return new Set();
-  const holdoutCount = Math.max(1, Math.round(count * 0.12));
-  const slots = new Set<number>();
-  const step = count / holdoutCount;
-  for (let index = 0; index < holdoutCount; index++) {
-    slots.add(Math.min(count, Math.max(1, Math.round((index + 0.75) * step))));
-  }
-  return slots;
-}
-
-export function buildBanditSlotPlan(
-  policy: BanditPolicy | null | undefined,
-  {
-    count,
-    explorationRate,
-    biasTopics = [],
-    sourcePlan = null,
-    shitpoastEnabled = false,
-  }: BuildBanditSlotPlanOptions,
-): BanditSlotPlan[] {
-  if (!policy || count <= 0) return [];
-
-  const exploreCount = count >= 4 ? Math.max(1, Math.round((count * explorationRate) / 100)) : 0;
-  const modes = buildModeSequence(count, exploreCount);
-  const holdoutSlots = buildHoldoutSlots(count, exploreCount);
-  const exploit = {
-    format: sortExploit(policy.formatArms),
-    topic: sortExploit(policy.topicArms),
-    length: sortExploit(policy.lengthArms),
-    hook: sortExploit(policy.hookArms),
-    tone: sortExploit(policy.toneArms),
-    specificity: sortExploit(policy.specificityArms),
-    structure: sortExploit(policy.structureArms),
-  };
-  const explore = {
-    format: sortExplore(policy.formatArms),
-    topic: sortExplore(policy.topicArms),
-    length: sortExplore(policy.lengthArms),
-    hook: sortExplore(policy.hookArms),
-    tone: sortExplore(policy.toneArms),
-    specificity: sortExplore(policy.specificityArms),
-    structure: sortExplore(policy.structureArms),
-  };
-
-  const usedCombos = new Set<string>();
-  const usedPrimaryCombos = new Set<string>();
-  const usedFamilies = {
-    format: new Set<string>(),
-    topic: new Set<string>(),
-    length: new Set<string>(),
-    hook: new Set<string>(),
-    tone: new Set<string>(),
-    specificity: new Set<string>(),
-    structure: new Set<string>(),
-  };
-  let biasIndex = 0;
-  const normalizedBiasTopics = unique(biasTopics);
-  const plans: BanditSlotPlan[] = [];
-  const shitpoastSlots = buildShitpoastSlotSet(count, shitpoastEnabled);
-
-  for (let slot = 0; slot < count; slot++) {
-    const sourceSlot = sourcePlan?.slots[slot] || null;
-    const holdout = holdoutSlots.has(slot + 1);
-    const mode = holdout ? 'explore' : (sourceSlot?.mode || modes[slot]);
-    const styleMode = shitpoastSlots.has(slot + 1) ? SHITPOAST_STYLE_MODE : STANDARD_STYLE_MODE;
-    const familyRankings = mode === 'explore' ? explore : exploit;
-    const preferredTopic = sourceSlot?.targetTopic || (biasIndex < normalizedBiasTopics.length ? normalizedBiasTopics[biasIndex] : null);
-    const envelope = selectPrimaryEnvelope(
-      {
-        format: familyRankings.format,
-        topic: familyRankings.topic,
-        length: familyRankings.length,
-      },
-      {
-        format: usedFamilies.format,
-        topic: usedFamilies.topic,
-        length: usedFamilies.length,
-      },
-      usedPrimaryCombos,
-      preferredTopic,
-    );
-    let format = envelope.format;
-    let topic = envelope.topic;
-    if (sourceSlot?.targetTopic) {
-      topic = familyRankings.topic.find((arm) => arm.arm.toLowerCase() === sourceSlot.targetTopic.toLowerCase())
-        || createSyntheticArm('topic', sourceSlot.targetTopic);
-    }
-    if (preferredTopic) {
-      biasIndex++;
-    }
-    let length = envelope.length;
-    const preferredPrimaryCombo = `${format.arm}::${topic.arm}::${length.arm}`;
-    if (usedPrimaryCombos.has(preferredPrimaryCombo)) {
-      const retryEnvelope = selectPrimaryEnvelope(
-        {
-          format: familyRankings.format,
-          topic: familyRankings.topic,
-          length: familyRankings.length,
-        },
-        {
-          format: usedFamilies.format,
-          topic: usedFamilies.topic,
-          length: usedFamilies.length,
-        },
-        usedPrimaryCombos,
-      );
-      format = retryEnvelope.format;
-      topic = retryEnvelope.topic;
-      length = retryEnvelope.length;
-    }
-    const hook = pickUnusedArm(familyRankings.hook, usedFamilies.hook, 'bold_claim');
-    const tone = pickUnusedArm(familyRankings.tone, usedFamilies.tone, 'analytical');
-    const specificity = pickUnusedArm(familyRankings.specificity, usedFamilies.specificity, 'concrete');
-    const structure = pickUnusedArm(familyRankings.structure, usedFamilies.structure, 'single_punch');
-    if (styleMode === SHITPOAST_STYLE_MODE) {
-      format = pickPreferredArm(familyRankings.format, ['hot_take', 'short_punch', 'observation'], format);
-      length = pickPreferredArm(familyRankings.length, ['short', 'medium'], length);
-    }
-    const selectedHook = styleMode === SHITPOAST_STYLE_MODE
-      ? pickPreferredArm(familyRankings.hook, ['contrarian', 'bold_claim', 'confession', 'callout', 'prediction', 'observation'], hook)
-      : hook;
-    const selectedTone = styleMode === SHITPOAST_STYLE_MODE
-      ? pickPreferredArm(familyRankings.tone, ['provocative', 'playful', 'sarcastic', 'casual'], tone)
-      : tone;
-    const selectedStructure = styleMode === SHITPOAST_STYLE_MODE
-      ? pickPreferredArm(familyRankings.structure, ['single_punch', 'stacked_lines', 'comparison', 'manifesto'], structure)
-      : structure;
-
-    let combo = `${format.arm}::${topic.arm}::${length.arm}::${selectedHook.arm}::${selectedStructure.arm}`;
-    usedPrimaryCombos.add(`${format.arm}::${topic.arm}::${length.arm}`);
-    if (usedCombos.has(combo)) {
-      combo = `${combo}::${slot + 1}`;
-    }
-    usedCombos.add(combo);
-    usedFamilies.format.add(format.arm);
-    usedFamilies.topic.add(topic.arm);
-    usedFamilies.length.add(length.arm);
-    usedFamilies.hook.add(selectedHook.arm);
-    usedFamilies.tone.add(selectedTone.arm);
-    usedFamilies.specificity.add(specificity.arm);
-    usedFamilies.structure.add(selectedStructure.arm);
-
-    const sourceLane = sourceSlot?.sourceLane || (mode === 'explore' ? 'core_explore_fallback' : 'manual_core_exploit');
-    const baseRationale = mode === 'explore'
-      ? `Explore ${format.arm}/${topic.arm}/${selectedHook.arm}. Uncertainty is still high, so this slot buys information while staying on-brand.`
-      : `Exploit ${format.arm}/${topic.arm}/${selectedHook.arm}. Local reward and posterior mean both support this combination.`;
-    const rationale = sourceSlot
-      ? `${sourceSlot.plannerReason} ${baseRationale}`
-      : baseRationale;
-    const styleRationale = styleMode === SHITPOAST_STYLE_MODE
-      ? `${rationale} Style mode: shitpoast. Raise the punch and weirdness without increasing policy risk.`
-      : rationale;
-
-    plans.push({
-      slot: slot + 1,
-      mode,
-      holdout,
-      sourceLane,
-      styleMode,
-      format: format.arm,
-      topic: topic.arm,
-      length: (length.arm as BanditLengthBucket) || 'medium',
-      hook: selectedHook.arm,
-      tone: selectedTone.arm,
-      specificity: specificity.arm,
-      structure: selectedStructure.arm,
-      coverageCluster: `${topic.arm.toLowerCase()}:${selectedHook.arm.toLowerCase()}:${selectedStructure.arm.toLowerCase()}`,
-      trendTopicId: sourceSlot?.trendTopicId || null,
-      trendHeadline: sourceSlot?.trendHeadline || null,
-      ideaSeedBrief: sourceSlot?.ideaSeedBrief || null,
-      rationale: holdout
-        ? `${styleRationale} Holdout: deliberately preserve this under-tested creative bet so the policy can learn instead of only exploiting today's winners.`
-        : styleRationale,
-    });
-  }
-
-  return plans.slice(0, count);
 }

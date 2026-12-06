@@ -7,10 +7,8 @@ const mocks = vi.hoisted(() => ({
   checkRateLimit: vi.fn(),
   invalidateAgentConnection: vi.fn(),
   saveAnalysis: vi.fn(),
-  updateAgent: vi.fn(),
   decodeKeys: vi.fn(),
   analyzeAccount: vi.fn(),
-  getPostAnalysisStep: vi.fn(() => 'review'),
 }));
 
 vi.mock('@/lib/auth', () => ({
@@ -23,7 +21,6 @@ vi.mock('@/lib/kv-storage', () => ({
   checkRateLimit: mocks.checkRateLimit,
   invalidateAgentConnection: mocks.invalidateAgentConnection,
   saveAnalysis: mocks.saveAnalysis,
-  updateAgent: mocks.updateAgent,
 }));
 
 vi.mock('@/lib/twitter-client', () => ({
@@ -34,10 +31,6 @@ vi.mock('@/lib/analysis', () => ({
   analyzeAccount: mocks.analyzeAccount,
 }));
 
-vi.mock('@/lib/setup-state', () => ({
-  getPostAnalysisStep: mocks.getPostAnalysisStep,
-}));
-
 import { POST } from '@/app/api/agents/[id]/analyze/route';
 import { TwitterActionError } from '@/lib/twitter-debug';
 
@@ -45,7 +38,6 @@ describe('account analysis route', () => {
   const agent = {
     id: 'agent-analysis-route',
     handle: 'debugbot',
-    setupStep: 'analyze',
     isConnected: 1,
     apiKey: 'encoded-key',
     apiSecret: 'encoded-secret',
@@ -68,7 +60,6 @@ describe('account analysis route', () => {
     mocks.addPostLogEntry.mockResolvedValue(undefined);
     mocks.invalidateAgentConnection.mockResolvedValue(undefined);
     mocks.saveAnalysis.mockResolvedValue(undefined);
-    mocks.updateAgent.mockResolvedValue(undefined);
   });
 
   it('returns reset-aware 429s when X rate limits account analysis', async () => {
@@ -92,7 +83,6 @@ describe('account analysis route', () => {
       resetAt: '2026-04-07T12:20:00.000Z',
     });
     expect(mocks.saveAnalysis).not.toHaveBeenCalled();
-    expect(mocks.updateAgent).not.toHaveBeenCalled();
     expect(mocks.invalidateAgentConnection).not.toHaveBeenCalled();
     expect(mocks.addPostLogEntry).toHaveBeenCalledWith(
       agent.id,
@@ -125,7 +115,6 @@ describe('account analysis route', () => {
     expect(data.error).toContain('reconnect in Settings');
     expect(mocks.invalidateAgentConnection).toHaveBeenCalledWith(agent.id);
     expect(mocks.saveAnalysis).not.toHaveBeenCalled();
-    expect(mocks.updateAgent).not.toHaveBeenCalled();
     expect(mocks.addPostLogEntry).toHaveBeenCalledWith(
       agent.id,
       expect.objectContaining({
@@ -157,7 +146,6 @@ describe('account analysis route', () => {
     expect(data.error).toContain('X API credits are depleted');
     expect(data.error).toContain('guided voice builder');
     expect(mocks.saveAnalysis).not.toHaveBeenCalled();
-    expect(mocks.updateAgent).not.toHaveBeenCalled();
     expect(mocks.invalidateAgentConnection).not.toHaveBeenCalled();
     expect(mocks.addPostLogEntry).toHaveBeenCalledWith(
       agent.id,

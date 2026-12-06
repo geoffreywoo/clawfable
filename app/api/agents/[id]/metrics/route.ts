@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getPostLog, getProtocolSettings, getQueuedTweets, getFunnelEvents, computeFunnelSummary, getLearnings, getBaseline, getAutopilotHealth } from '@/lib/kv-storage';
+import { getPostLog, getProtocolSettings, getQueuedTweets, getLearnings, getBaseline, getAutopilotHealth } from '@/lib/kv-storage';
 import { requireAgentAccess, handleAuthError } from '@/lib/auth';
-import { evaluateAutopilotHealth } from '@/lib/autopilot-health';
+import { buildAgentHealthAlerts, evaluateAutopilotHealth } from '@/lib/autopilot-health';
 import { getAgentMetricsSnapshot } from '@/lib/metrics-snapshot';
 
 // GET /api/agents/[id]/metrics — compute live metrics from actual data
@@ -13,11 +13,10 @@ export async function GET(
   try {
     const { agent } = await requireAgentAccess(id);
 
-    const [metrics, postLog, settings, funnelEvents, storedAutopilotHealth] = await Promise.all([
+    const [metrics, postLog, settings, storedAutopilotHealth] = await Promise.all([
       getAgentMetricsSnapshot(id),
       getPostLog(id, 100),
       getProtocolSettings(id),
-      getFunnelEvents(id),
       getAutopilotHealth(id),
     ]);
     const liveAutopilotHealth = await evaluateAutopilotHealth(agent, settings, postLog);
@@ -30,36 +29,14 @@ export async function GET(
         }
       : liveAutopilotHealth;
 
-    // Health alerts
-    const health: Array<{ level: string; message: string; cta?: { label: string; tab: string } }> = [];
     const queuedTweets = await getQueuedTweets(id);
-
-    if (settings.enabled && !agent.isConnected) {
-      health.push({ level: 'error', message: 'X API disconnected. Autopilot cannot post.', cta: { label: 'Reconnect', tab: 'settings' } });
-    }
-
-    if (settings.enabled && autopilotHealth.status !== 'healthy') {
-      health.push({
-        level: autopilotHealth.status === 'blocked' ? 'error' : 'warning',
-        message: autopilotHealth.reason,
-        cta: { label: autopilotHealth.externalBlocker === 'x_auth' ? 'Reconnect' : 'Check automation', tab: autopilotHealth.externalBlocker === 'x_auth' ? 'settings' : 'automation' },
-      });
-    }
-
-    const postedEntries = postLog.filter((e) => e.action === 'posted' || (!e.action && e.tweetId));
-    const lastPosted = postedEntries[0]?.postedAt;
-    if (settings.enabled && lastPosted) {
-      const hoursSince = (Date.now() - new Date(lastPosted).getTime()) / (1000 * 60 * 60);
-      if (hoursSince > 48) {
-        health.push({ level: 'error', message: 'No posts in 48 hours despite autopilot enabled.', cta: { label: 'Check Autopilot', tab: 'autopilot' } });
-      }
-    }
-
-    if (settings.enabled && queuedTweets.length === 0) {
-      health.push({ level: 'warning', message: 'Queue empty. Generate content to keep autopilot running.', cta: { label: 'Compose', tab: 'compose' } });
-    }
-
-    const funnel = computeFunnelSummary(funnelEvents);
+    const health = buildAgentHealthAlerts({
+      agent,
+      settings,
+      autopilotHealth,
+      postLog,
+      queuedCount: queuedTweets.length,
+    });
 
     // Health score (0-100)
     const learnings = await getLearnings(id);
@@ -70,12 +47,11 @@ export async function GET(
     if (recentPosts.length > 0) healthScore += 20;
     if (baseline && learnings && learnings.avgLikes > baseline.avgLikes) healthScore += 20;
     if (queuedTweets.length > 0) healthScore += 10;
+    if (queuedTweets.length >= Math.max(1, settings.minQueueSize)) healthScore += 10;
     if (learnings && new Date(learnings.updatedAt).getTime() > Date.now() - 48 * 60 * 60 * 1000) healthScore += 10;
     if (health.length === 0) healthScore += 10;
-    if (agent.soulPublic !== 0) healthScore += 5;
-    if (settings.marketingEnabled) healthScore += 5;
 
-    return NextResponse.json({ metrics, health, funnel, healthScore, autopilotHealth });
+    return NextResponse.json({ metrics, health, healthScore, autopilotHealth });
   } catch (err) {
     try { return handleAuthError(err); } catch {}
     return NextResponse.json({ error: 'Failed to fetch metrics' }, { status: 500 });

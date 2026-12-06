@@ -6,7 +6,8 @@ import { aiSpendContext } from './ai-budget';
  * and feeds insights back into generation.
  */
 
-import type { Agent, TweetPerformance, AgentLearnings, StyleFingerprint, OperatorVoiceReference, ManualExampleCuration, SourceLanePerformance, StyleModePerformance, Tweet, LearningSignal, AudienceSegment, PromptStrategy, MediaExperimentType, PostPortfolioRole, Mention, GenerationEvidenceReference } from './types';
+import type { Agent, TweetPerformance, AgentLearnings, StyleFingerprint, OperatorVoiceReference, ManualExampleCuration, SourceLanePerformance, StyleModePerformance, Tweet, LearningSignal, AudienceSegment, PromptStrategy, MediaExperimentType, PostPortfolioRole, Mention, BlogWritingGuide } from './types';
+import { getDefaultGeoffreyBlogWritingGuide, refreshGeoffreyBlogWritingGuide } from './blog-writing-guide';
 import {
   createTweet,
   getTweets,
@@ -26,7 +27,6 @@ import {
   getManualExampleCuration,
   getLearningSignals,
   invalidateAgentConnection,
-  saveRelationshipOpportunities,
   saveViralityPostmortems,
   saveVoiceCorpusSnapshot,
   backfillAudienceVoiceComplaints,
@@ -52,6 +52,7 @@ import {
   isMaturePerformance,
   confidenceAdjustedPerformanceAverage,
   computeRelativeSpreadSignal,
+  endorsementGatedSpreadEngagement,
   weightedSpreadEngagement,
 } from './performance-signals';
 import { canonicalizeLearningTopic, isEligibleForAccountPolicyLearning } from './learning-topic';
@@ -72,16 +73,11 @@ import {
   scoreSlopRisk,
 } from './virality-signals';
 import {
-  buildRelationshipOpportunities,
   buildViralityPostmortem,
   inferPortfolioRole,
-  shouldCreateVelocityFollowup,
 } from './growth-engine';
 import { isNearDuplicate } from './survivability';
 import { assessGeneratedWritingPatterns } from './writing-patterns';
-import { buildGenerationContext } from './generation-context';
-import { generatePublishingBatchV2 } from './publishing-v2';
-import { createTweetFromGeneratedCandidate } from './tweet-persistence';
 import { assertAgentAutomationEntitlement } from './automation-entitlement';
 
 function replyLogEntry(postLog: Array<{ xTweetId: string; format: string; topic: string }>, xTweetId: string) {
@@ -195,10 +191,11 @@ function latestPerformanceByXId(history: TweetPerformance[]): Map<string, TweetP
   return byId;
 }
 
-function shouldTrackPerformanceCheckpoint(existing: TweetPerformance | undefined, postedAt: string, checkedAt: string): boolean {
+export function shouldTrackPerformanceCheckpoint(existing: TweetPerformance | undefined, postedAt: string, checkedAt: string): boolean {
   if (!existing) return true;
   const nextCheckpoint = inferPerformanceCheckpoint(postedAt, checkedAt);
-  if (checkpointRank(nextCheckpoint) <= checkpointRank(existing.performanceCheckpoint)) return false;
+  const existingCheckpoint = existing.performanceCheckpoint || inferPerformanceCheckpoint(existing.postedAt, existing.checkedAt);
+  if (checkpointRank(nextCheckpoint) <= checkpointRank(existingCheckpoint)) return false;
   const lastChecked = parsePerformanceTimestamp(existing.checkedAt);
   if (!lastChecked) return true;
   return Date.parse(checkedAt) - lastChecked >= 10 * 60 * 1000;
@@ -284,17 +281,22 @@ function sourceSignalWeight(source: TweetPerformance['source']): number {
   return 1;
 }
 
-function weightedLearningScore(tweet: TweetPerformance): number {
+function baseLearningScore(tweet: TweetPerformance): number {
   const qualityScore = tweet.qualityAdjustedGrowthScore
     ?? tweet.actionRewards?.qualityAdjustedGrowthScore
     ?? computeActionRewards(tweet).qualityAdjustedGrowthScore
     ?? 50;
   const relativeSpread = tweet.relativeSpreadScore ?? 0.5;
-  return (
-    ((qualityScore * 0.9) + (relativeSpread * 100 * 1.35) + (weightedEngagementScore(tweet) * 0.08))
-    * sourceSignalWeight(tweet.source)
-    * historicalPerformanceEvidenceWeight(tweet)
-  );
+  const boundedRawSpread = Math.min(45, Math.log2(1 + endorsementGatedSpreadEngagement(tweet)) * 4.5);
+  return (qualityScore * 0.9) + (relativeSpread * 100 * 1.35) + boundedRawSpread;
+}
+
+function learningSignalWeight(tweet: TweetPerformance): number {
+  return sourceSignalWeight(tweet.source) * historicalPerformanceEvidenceWeight(tweet);
+}
+
+function weightedLearningScore(tweet: TweetPerformance): number {
+  return baseLearningScore(tweet) * learningSignalWeight(tweet);
 }
 
 function buildSourceLanePerformance(
@@ -581,133 +583,6 @@ function qualityGrowthScore(entry: TweetPerformance): number {
     ?? 50;
 }
 
-const VELOCITY_FOLLOWUP_SOUL_LIMIT = 1000;
-const VELOCITY_FOLLOWUP_POST_LIMIT = 1200;
-
-function compactVelocityFollowupPromptText(value: string, limit: number): string {
-  const compacted = value.replace(/\s+/g, ' ').trim();
-  if (compacted.length <= limit) return compacted;
-  return `${compacted.slice(0, limit - 3).trimEnd()}...`;
-}
-
-export function formatVelocityFollowupSoulForPrompt(soulMd: string | null | undefined): string {
-  if (!soulMd?.trim()) return 'No SOUL.md provided.';
-  return compactVelocityFollowupPromptText(soulMd, VELOCITY_FOLLOWUP_SOUL_LIMIT);
-}
-
-export function formatVelocityFollowupPostForPrompt(content: string): string {
-  return compactVelocityFollowupPromptText(content, VELOCITY_FOLLOWUP_POST_LIMIT);
-}
-
-export function getVelocityFollowupMaxTokens(originalLength: number): number {
-  if (originalLength <= 280) return 256;
-  if (originalLength <= 1000) return 384;
-  return 512;
-}
-
-async function createVelocityFollowupDraft(
-  agent: Agent,
-  entry: TweetPerformance,
-  allTweets: Tweet[],
-): Promise<Tweet | null> {
-  if (!shouldCreateVelocityFollowup(entry)) return null;
-  if (allTweets.some((tweet) => tweet.followupForTweetId && String(tweet.followupForTweetId) === String(entry.xTweetId))) {
-    return null;
-  }
-
-  const entitlement = await assertAgentAutomationEntitlement(agent.id, { agent });
-  const analysis = await getAnalysis(agent.id);
-  if (!analysis) return null;
-  const context = await buildGenerationContext(agent, {
-    negativeLimit: 6,
-    directiveLimit: 10,
-  });
-  const checkedAt = entry.checkedAt || new Date().toISOString();
-  const evidence: { originalPost: GenerationEvidenceReference; performance: GenerationEvidenceReference } = {
-    originalPost: {
-      id: `x-post:${entry.xTweetId}`,
-      kind: 'original_post',
-      sourceDocumentId: null,
-      url: `https://x.com/${agent.handle.replace(/^@/, '')}/status/${entry.xTweetId}`,
-      title: 'Original post',
-      publisher: agent.handle.replace(/^@/, ''),
-      content: entry.content,
-      publishedAt: entry.postedAt,
-      verifiedAt: checkedAt,
-      expiresAt: null,
-      trustTier: 'primary',
-    },
-    performance: {
-      id: `performance:${entry.xTweetId}:${checkedAt}`,
-      kind: 'performance_snapshot',
-      sourceDocumentId: null,
-      url: null,
-      title: 'Observed X performance',
-      publisher: 'X API',
-      content: JSON.stringify({
-        likes: entry.likes,
-        reposts: entry.retweets,
-        replies: entry.replies,
-        impressions: entry.impressions,
-        engagementRate: entry.engagementRate,
-        earlyVelocityScore: entry.earlyVelocityScore ?? null,
-      }),
-      publishedAt: checkedAt,
-      verifiedAt: checkedAt,
-      expiresAt: new Date(Date.parse(checkedAt) + 6 * 60 * 60 * 1000).toISOString(),
-      trustTier: 'primary',
-    },
-  };
-  const [candidate] = await generatePublishingBatchV2({
-    agentId: agent.id,
-    count: 1,
-    request: {
-      surface: 'followup',
-      triggerId: `early-velocity:${entry.xTweetId}:${checkedAt}`,
-      originalPost: evidence.originalPost,
-      performance: evidence.performance,
-    },
-    voiceProfile: context.voiceProfile,
-    analysis,
-    learnings: context.learnings,
-    style: context.style,
-    recentPosts: context.recentPosts,
-    allTweets: context.allTweets,
-    memory: context.memory,
-    signals: context.signals,
-    trending: null,
-    modelStack: resolvePublishingV2ModelStacks(agent.handle).activeStack,
-    mode: 'live',
-    entitlement,
-  });
-  if (!candidate) return null;
-
-  const tweet = await createTweetFromGeneratedCandidate(agent.id, candidate, {
-    status: 'draft',
-    type: 'reply',
-    topic: entry.topic || 'followup',
-    followupForTweetId: entry.xTweetId,
-    replyConversationId: entry.xTweetId,
-  });
-  await updateTweet(tweet.id, {
-    followupTrigger: `early_velocity:${entry.earlyVelocityScore ?? 0}`,
-  });
-
-  await addPostLogEntry(agent.id, {
-    agentId: agent.id,
-    tweetId: tweet.id,
-    xTweetId: entry.xTweetId,
-    content: tweet.content,
-    format: 'velocity_followup_draft',
-    topic: entry.topic || 'followup',
-    postedAt: new Date().toISOString(),
-    source: 'cron',
-    action: 'skipped',
-    reason: 'Created a supervised V2 follow-up draft from verified early-velocity evidence.',
-  });
-
-  return tweet;
-}
 /**
  * Check performance of ALL recent tweets on the timeline.
  * Tracks both Clawfable-posted and manually written tweets.
@@ -760,8 +635,8 @@ export async function checkPerformance(
     accessSecret: agent.accessSecret,
   });
 
-  // Get existing performance entries to avoid re-checking
-  const existing = await getPerformanceHistory(agent.id, 2000);
+  // Get existing performance entries across the full retained ledger so late rows don't get rewritten.
+  const existing = await getPerformanceHistory(agent.id, 5000);
   const collapsed = collapsePerformanceSnapshots(existing);
   const latestByXId = latestPerformanceByXId(collapsed);
   const [postLog, signals, settings] = await Promise.all([
@@ -838,11 +713,6 @@ export async function checkPerformance(
   const allTweets = await getTweets(agent.id);
   const ourXIds = new Set(allTweets.filter((t) => t.xTweetId).map((t) => String(t.xTweetId)));
   const ourTweetMap = new Map(allTweets.filter((t) => t.xTweetId).map((t) => [String(t.xTweetId), t]));
-  const followupTargets = new Set(
-    allTweets
-      .filter((tweet) => tweet.followupForTweetId)
-      .map((tweet) => String(tweet.followupForTweetId))
-  );
 
   // Also include reply xTweetIds from the post log (replies aren't in getTweets)
   const replyXIds = new Set(
@@ -996,10 +866,6 @@ export async function checkPerformance(
     entry.earlyVelocityScore = computeEarlyVelocityScore(entry);
 
     await addPerformanceEntry(agent.id, entry);
-    if (settings.earlyVelocityFollowups !== false && !followupTargets.has(String(entry.xTweetId)) && shouldCreateVelocityFollowup(entry)) {
-      await createVelocityFollowupDraft(agent, entry, allTweets);
-      followupTargets.add(String(entry.xTweetId));
-    }
     tracked++;
   }
 
@@ -1074,16 +940,28 @@ Output ONLY JSON objects, one per line, no other text.`,
  * Computes style fingerprint from top performers, ranks all dimensions,
  * and generates prescriptive rules for generation.
  */
-export async function buildLearnings(agent: Agent, options: { backfillAudienceFeedback?: boolean } = {}): Promise<AgentLearnings> {
+export async function buildLearnings(
+  agent: Agent,
+  options: { backfillAudienceFeedback?: boolean; refreshBlogGuide?: boolean; blogWritingGuide?: BlogWritingGuide | null } = {},
+): Promise<AgentLearnings> {
   if (options.backfillAudienceFeedback !== false) await backfillAudienceVoiceComplaints(agent.id, 1000);
   const rawHistory = await getPerformanceHistory(agent.id, 2000);
-  const [allTweets, manualExampleCuration, rawSignals, mentions, postLog] = await Promise.all([
+  const [allTweets, manualExampleCuration, rawSignals, mentions, postLog, existingLearnings] = await Promise.all([
     getTweets(agent.id),
     getManualExampleCuration(agent.id),
     getLearningSignals(agent.id, 500),
     getRecentMentions(agent.id, 500).catch(() => []),
     getPostLog(agent.id, 300).catch(() => []),
+    Promise.resolve(getLearnings(agent.id)).catch(() => null),
   ]);
+  let blogWritingGuide: BlogWritingGuide | undefined = options.blogWritingGuide ?? existingLearnings?.blogWritingGuide;
+  if (!options.blogWritingGuide && options.refreshBlogGuide === true && isGeoffreyAccount(agent.handle)) {
+    blogWritingGuide = await refreshGeoffreyBlogWritingGuide({
+      fallback: existingLearnings?.blogWritingGuide,
+    }).catch(() => existingLearnings?.blogWritingGuide || getDefaultGeoffreyBlogWritingGuide());
+  } else if (!blogWritingGuide && isGeoffreyAccount(agent.handle)) {
+    blogWritingGuide = getDefaultGeoffreyBlogWritingGuide();
+  }
   const { signals: verifiedSignals } = filterLearningEvidence(rawSignals);
   const signals = recoverEditLearningSignals(verifiedSignals, allTweets);
   const learningMentions = filterLearningMentions(mentions);
@@ -1145,6 +1023,7 @@ export async function buildLearnings(agent: Agent, options: { backfillAudienceFe
       topRelationshipHandles: [],
       viralityPostmortems: [],
       frontierForecastProfile: buildFrontierForecastLearningProfile([]),
+      ...(blogWritingGuide ? { blogWritingGuide } : {}),
     };
     await Promise.all([
       saveVoiceCorpusSnapshot(agent.id, voiceCorpusSnapshot),
@@ -1178,6 +1057,7 @@ export async function buildLearnings(agent: Agent, options: { backfillAudienceFe
 
   const performanceBaseline = buildPerformanceSignalBaseline(history);
   history = deriveMaturePerformanceRewards(history).map((entry) => {
+    if (typeof entry.relativeSpreadScore === 'number') return entry;
     const spread = computeRelativeSpreadSignal(entry, performanceBaseline);
     return {
       ...entry,
@@ -1225,18 +1105,20 @@ export async function buildLearnings(agent: Agent, options: { backfillAudienceFe
   const matureHistory = history.filter(isMaturePerformance);
   const totalLikes = matureHistory.reduce((s, h) => s + h.likes, 0);
   const totalRetweets = matureHistory.reduce((s, h) => s + h.retweets, 0);
-  const globalSignalAverage = trainingHistory.length > 0
-    ? trainingHistory.reduce((sum, entry) => sum + weightedLearningScore(entry), 0) / trainingHistory.length
+  const totalSignalWeight = trainingHistory.reduce((sum, entry) => sum + learningSignalWeight(entry), 0);
+  const globalSignalAverage = totalSignalWeight > 0
+    ? trainingHistory.reduce((sum, entry) => sum + weightedLearningScore(entry), 0) / totalSignalWeight
     : 0;
 
   // Format rankings
-  const formatMap: Record<string, { total: number; count: number; signalTotal: number }> = {};
+  const formatMap: Record<string, { total: number; count: number; signalTotal: number; signalWeight: number }> = {};
   for (const h of trainingHistory) {
     const f = h.format || 'unknown';
     if (f === 'unknown') continue; // skip unclassified
-    if (!formatMap[f]) formatMap[f] = { total: 0, count: 0, signalTotal: 0 };
+    if (!formatMap[f]) formatMap[f] = { total: 0, count: 0, signalTotal: 0, signalWeight: 0 };
     formatMap[f].total += weightedEngagementScore(h);
     formatMap[f].signalTotal += weightedLearningScore(h);
+    formatMap[f].signalWeight += learningSignalWeight(h);
     formatMap[f].count++;
   }
   const formatRankings = Object.entries(formatMap)
@@ -1244,25 +1126,26 @@ export async function buildLearnings(agent: Agent, options: { backfillAudienceFe
     .sort((a, b) => {
       const left = confidenceAdjustedPerformanceAverage(
         formatMap[a.format].signalTotal,
-        formatMap[a.format].count,
+        formatMap[a.format].signalWeight,
         globalSignalAverage,
       );
       const right = confidenceAdjustedPerformanceAverage(
         formatMap[b.format].signalTotal,
-        formatMap[b.format].count,
+        formatMap[b.format].signalWeight,
         globalSignalAverage,
       );
       return right - left || b.avgEngagement - a.avgEngagement;
     });
 
   // Topic rankings
-  const topicMap: Record<string, { total: number; count: number; signalTotal: number }> = {};
+  const topicMap: Record<string, { total: number; count: number; signalTotal: number; signalWeight: number }> = {};
   for (const h of trainingHistory) {
     const t = canonicalizeLearningTopic(h);
     if (t === 'general' || t === 'unknown') continue;
-    if (!topicMap[t]) topicMap[t] = { total: 0, count: 0, signalTotal: 0 };
+    if (!topicMap[t]) topicMap[t] = { total: 0, count: 0, signalTotal: 0, signalWeight: 0 };
     topicMap[t].total += weightedEngagementScore(h);
     topicMap[t].signalTotal += weightedLearningScore(h);
+    topicMap[t].signalWeight += learningSignalWeight(h);
     topicMap[t].count++;
   }
   const topicRankings = Object.entries(topicMap)
@@ -1270,12 +1153,12 @@ export async function buildLearnings(agent: Agent, options: { backfillAudienceFe
     .sort((a, b) => {
       const left = confidenceAdjustedPerformanceAverage(
         topicMap[a.topic].signalTotal,
-        topicMap[a.topic].count,
+        topicMap[a.topic].signalWeight,
         globalSignalAverage,
       );
       const right = confidenceAdjustedPerformanceAverage(
         topicMap[b.topic].signalTotal,
-        topicMap[b.topic].count,
+        topicMap[b.topic].signalWeight,
         globalSignalAverage,
       );
       return right - left || b.avgEngagement - a.avgEngagement;
@@ -1300,12 +1183,6 @@ export async function buildLearnings(agent: Agent, options: { backfillAudienceFe
   const portfolioRolePerformance = buildPortfolioRolePerformance(policyLearningHistory);
   const networkClusterPerformance = buildNetworkClusterPerformance(policyLearningHistory);
   const frontierForecastProfile = buildFrontierForecastLearningProfile(policyLearningHistory);
-  const relationshipOpportunities = buildRelationshipOpportunities({
-    agentId: agent.id,
-    mentions: learningMentions,
-    postLog,
-    performanceHistory: history,
-  });
   const topRelationshipHandles = buildTopRelationshipHandles(learningMentions);
   const baselineLikes = analysisLikeBaseline(policyLearningHistory);
   const viralityPostmortems = sorted
@@ -1371,13 +1248,11 @@ export async function buildLearnings(agent: Agent, options: { backfillAudienceFe
     topRelationshipHandles,
     viralityPostmortems,
     frontierForecastProfile,
+    ...(blogWritingGuide ? { blogWritingGuide } : {}),
     sourceBreakdown,
   };
 
   await saveLearnings(agent.id, learnings);
-  if (relationshipOpportunities.length > 0) {
-    await saveRelationshipOpportunities(agent.id, relationshipOpportunities);
-  }
   if (viralityPostmortems.length > 0) {
     await saveViralityPostmortems(agent.id, viralityPostmortems);
   }
@@ -1616,7 +1491,7 @@ function buildOperatorVoiceReference(
   return {
     sampleCount: usableHistory.length,
     bestPerformers: topPerformers.slice(0, 8),
-    styleFingerprint: computeStyleFingerprint(topPerformers, worstPerformers),
+    styleFingerprint: computeStyleFingerprint(usableHistory.slice(0, 50), worstPerformers),
     pinnedExamples: pinnedExamples.slice(0, 3),
     startupRegisterExamples,
     blockedXTweetIds: [...blocked],
@@ -1637,6 +1512,8 @@ function computeStyleFingerprint(
     return {
       avgLength: 0, shortPct: 0, mediumPct: 0, longPct: 0,
       questionRatio: 0, usesLineBreaks: false, usesEmojis: false, usesNumbers: false,
+      lowercaseStartPct: 0, firstPersonPct: 0, avgWordsPerSentence: 0,
+      avoidsEmDashes: true, avoidsHashtags: true, punctuationSignature: 'clean minimal punctuation',
       topHooks: [], topTones: [], antiPatterns: [], updatedAt: new Date().toISOString(),
     };
   }
@@ -1653,6 +1530,30 @@ function computeStyleFingerprint(
   const usesLineBreaks = top.filter((t) => t.content.includes('\n')).length > top.length * 0.3;
   const usesEmojis = top.filter((t) => /[\u{1F000}-\u{1FFFF}]/u.test(t.content)).length > top.length * 0.3;
   const usesNumbers = top.filter((t) => /\d+[%xX$]|\$\d/.test(t.content)).length > top.length * 0.3;
+
+  const lowercaseStartCount = top.filter((t) => /^[a-z]/.test(t.content.trim())).length;
+  const lowercaseStartPct = Math.round((lowercaseStartCount / top.length) * 100);
+  const firstPersonCount = top.filter((t) => /\b(?:i|i'm|i'd|i've|we|we're|my|our)\b/i.test(t.content)).length;
+  const firstPersonPct = Math.round((firstPersonCount / top.length) * 100);
+  const sentenceWordCounts = top.flatMap((t) => (
+    t.content
+      .replace(/https?:\/\/\S+/gi, ' ')
+      .split(/[.!?]+|\n+/)
+      .map((s) => s.trim().split(/\s+/).filter(Boolean).length)
+      .filter((count) => count > 0)
+  ));
+  const avgWordsPerSentence = sentenceWordCounts.length > 0
+    ? Number((sentenceWordCounts.reduce((a, b) => a + b, 0) / sentenceWordCounts.length).toFixed(1))
+    : 0;
+  const avoidsEmDashes = top.filter((t) => /—|--/.test(t.content)).length / top.length < 0.15;
+  const avoidsHashtags = top.filter((t) => /(?:^|\s)#[a-z0-9_]+/i.test(t.content)).length / top.length < 0.1;
+  const shortPosts = top.filter((t) => t.content.trim().length < 200);
+  const shortNoTrailingPeriod = shortPosts.filter((t) => !/[.!?]$/.test(t.content.trim())).length;
+  const punctuationSignature = shortPosts.length >= 2 && (shortNoTrailingPeriod / shortPosts.length) >= 0.45
+    ? 'often drops trailing period on short takes'
+    : usesLineBreaks
+      ? 'uses crisp line breaks between uneven beats'
+      : 'clean minimal punctuation';
 
   // Count hook types from classified tweets
   const hookCounts: Record<string, number> = {};
@@ -1733,6 +1634,8 @@ function computeStyleFingerprint(
   return {
     avgLength, shortPct, mediumPct, longPct, questionRatio,
     usesLineBreaks, usesEmojis, usesNumbers,
+    lowercaseStartPct, firstPersonPct, avgWordsPerSentence,
+    avoidsEmDashes, avoidsHashtags, punctuationSignature,
     topHooks, topTones, antiPatterns,
     updatedAt: new Date().toISOString(),
   };

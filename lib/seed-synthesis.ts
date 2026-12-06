@@ -30,14 +30,10 @@ import {
 } from './kv-storage';
 import { isStoryClusterEligibleForGeneration } from './research-pipeline';
 import { researchTokenSimilarity } from './research-utils';
-import type { Agent, GenerationModelStackId, SourceDocument, StoryCluster } from './types';
+import type { Agent, DynamicIdeaSeed, GenerationModelStackId, SourceDocument, StoryCluster } from './types';
 import type { VoiceProfile } from './soul-parser';
 
-export interface DynamicIdeaSeed extends FrontierIdeaSeed {
-  synthesizedAt: string;
-  sourceDocumentIds: string[];
-  provenance: 'research_synthesis';
-}
+export type { DynamicIdeaSeed };
 
 export const DYNAMIC_SEED_SYNTHESIS_VERSION = 'dynamic-seeds-1';
 export const MAX_DYNAMIC_SEEDS = 24;
@@ -226,7 +222,7 @@ export async function refreshDynamicIdeaSeeds(
   agent: Agent,
   options: { now?: number } = {},
 ): Promise<DynamicSeedRefreshResult> {
-  const voiceProfile = parseSoulMd(agent.name, agent.soulMd);
+  const voiceProfile = parseSoulMd(agent.name, agent.soulMd, agent.handle);
   const modelStack = resolvePublishingV2ModelStacks(agent.handle).learningStack;
   if (!isGeoffreyVoiceProfile(voiceProfile) && modelStack !== PUBLISHING_V2_ASTRA_MODEL_STACK) {
     return { synthesized: 0, retained: 0, saved: false, skipReason: 'not_geoffrey' };

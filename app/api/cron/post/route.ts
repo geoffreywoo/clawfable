@@ -1,15 +1,13 @@
 import { durableGenerationEnabled } from '@/lib/generation-job';
-import { isOperatorManagedAgent } from '@/lib/operator-management';
 import { NextRequest, NextResponse } from 'next/server';
-import { getAgents, getProtocolSettings, getAgent, createMention, getRecentMentions, addPostLogEntry, addCronLogEntry, getLearnings, getPerformanceHistory, resetReadCache, invalidateAgentConnection, setAutopilotHealth, acquireAutopilotLock, releaseAutopilotLock, addOutcomeEvent, getQueuedTweets, quarantineAgentAutomation } from '@/lib/kv-storage';
+import { getPrimaryAgent } from '@/lib/account-access';
+import { getProtocolSettings, addPostLogEntry, addCronLogEntry, getLearnings, getPerformanceHistory, resetReadCache, setAutopilotHealth, acquireAutopilotLock, releaseAutopilotLock, addOutcomeEvent, getQueuedTweets, quarantineAgentAutomation } from '@/lib/kv-storage';
 import { runAutopilot } from '@/lib/autopilot';
 import type { AutopilotResult } from '@/lib/autopilot';
 import { refreshAutopilotHealth, runAutopilotWatchdog } from '@/lib/autopilot-health';
-import { decodeKeys, getLatestTwitterTweetIdCursor, getMentionsFromTwitter } from '@/lib/twitter-client';
 import { maybeEvolveSoul } from '@/lib/soul-evolution';
-import { discoverAndFollow } from '@/lib/proactive-engagement';
 import { checkPerformance, buildLearnings, autoAdjustSettings, getLearningRefreshIntervalMs, maybeReanalyze } from '@/lib/performance';
-import { formatActionError, getTwitterRateLimitResetAt, isInvalidTwitterCredentialError, isRateLimitTwitterError, isTransientTwitterError } from '@/lib/twitter-debug';
+import { formatActionError, getTwitterRateLimitResetAt, isRateLimitTwitterError } from '@/lib/twitter-debug';
 import { getAgentAutomationEntitlement } from '@/lib/automation-entitlement';
 import { getInternalRequestAuthError } from '@/lib/internal-request-auth';
 import { refreshAgentTopicIntelligence } from '@/lib/topic-intelligence-refresh';
@@ -29,15 +27,14 @@ export async function GET(request: NextRequest) {
   resetReadCache();
 
   try {
-    const agents = await getAgents();
+    const primaryAgent = await getPrimaryAgent();
+    const agents = primaryAgent ? [primaryAgent] : [];
     const autopilotResults: AutopilotResult[] = [];
-    let mentionsRefreshed = 0;
     let performanceTracked = 0;
     let topicIntelligenceRefreshed = 0;
     let networkTopicCandidates = 0;
 
     for (const agent of agents) {
-      if (isOperatorManagedAgent(agent.id)) continue;
       // Every per-agent step (settings, entitlement, quarantine writes, lock
       // acquisition, autopilot) is isolated: one agent throwing records an
       // error result for that agent and the tick continues with the rest.
@@ -50,20 +47,7 @@ export async function GET(request: NextRequest) {
         const entitlement = await getAgentAutomationEntitlement(agent.id, { agent });
         if (!entitlement.eligible) {
           const queued = await getQueuedTweets(agent.id);
-          const hadAutomationState = (
-            settings.enabled
-            || settings.autoReply
-            || settings.proactiveReplies
-            || settings.proactiveLikes
-            || settings.autoFollow
-            || settings.agentShoutouts
-            || settings.earlyVelocityFollowups
-            || settings.supervisedTrendDesk
-            || settings.relationshipQueueEnabled
-            || settings.portfolioOptimizerEnabled
-            || settings.marketingEnabled
-            || queued.length > 0
-          );
+          const hadAutomationState = settings.enabled || queued.length > 0;
           if (hadAutomationState) {
             await quarantineAgentAutomation(agent.id, entitlement.reason);
             await addPostLogEntry(agent.id, {
@@ -71,8 +55,8 @@ export async function GET(request: NextRequest) {
               tweetId: '',
               xTweetId: '',
               content: '',
-              format: 'billing_lock',
-              topic: 'billing',
+              format: 'entitlement_lock',
+              topic: 'entitlement',
               postedAt: new Date().toISOString(),
               source: 'cron',
               action: 'skipped',
@@ -83,7 +67,7 @@ export async function GET(request: NextRequest) {
               status: 'blocked',
               checkedAt: new Date().toISOString(),
               reason: entitlement.reason,
-              details: ['A non-zero paid Stripe invoice is required before automation can be enabled.'],
+              details: ['Only the authorized @geoffwoo primary account can run automation.'],
               lastPostedAt: settings.lastPostedAt,
               expectedPostBy: null,
               minutesOverdue: 0,
@@ -92,7 +76,7 @@ export async function GET(request: NextRequest) {
               postableQueueDepth: 0,
               staleLowConfidenceDepth: 0,
               maxConfidence: null,
-              externalBlocker: 'billing',
+              externalBlocker: 'entitlement',
               selfHealAttemptedAt: null,
               selfHealAction: null,
             });
@@ -100,47 +84,11 @@ export async function GET(request: NextRequest) {
           continue;
         }
 
-        if (!isConnected && !settings.enabled && !settings.autoReply) {
+        if (!isConnected && !settings.enabled) {
           continue;
         }
 
         if (isConnected && !durableGenerationEnabled(agent.id,settings)) {
-          // Refresh mentions
-          try {
-            const refreshed = await refreshMentions(agent.id);
-            mentionsRefreshed += refreshed;
-            if (refreshed > 0) {
-              await addPostLogEntry(agent.id, {
-                agentId: agent.id,
-                tweetId: '',
-                xTweetId: '',
-                content: `Fetched ${refreshed} new mention${refreshed !== 1 ? 's' : ''} from X`,
-                format: 'cron',
-                topic: 'mentions',
-                postedAt: new Date().toISOString(),
-                source: 'cron',
-                action: 'mentions_refreshed',
-                reason: `${refreshed} new`,
-              });
-            }
-          } catch (err) {
-            console.error(`[cron] mentions refresh failed for agent ${agent.id}:`, err instanceof Error ? err.message : err);
-            await addPostLogEntry(agent.id, {
-              agentId: agent.id,
-              tweetId: '',
-              xTweetId: '',
-              content: '',
-              format: 'cron_mentions_error',
-              topic: 'mentions',
-              postedAt: new Date().toISOString(),
-              source: 'cron',
-              action: 'error',
-              reason: formatActionError(err, 'refresh_mentions', {
-                handle: `@${agent.handle}`,
-              }),
-            });
-          }
-
           // Track performance of posted tweets
           try {
             const tracked = await checkPerformance(agent);
@@ -244,43 +192,10 @@ export async function GET(request: NextRequest) {
               }),
             });
           }
-
-          // Follow graph expansion. API replies into arbitrary conversations are disabled by X.
-          // Reuse `settings` from the early-exit check above instead of refetching.
-          if (settings.autoFollow) {
-            try {
-              const agentKeys = decodeKeys({
-                apiKey: agent.apiKey!,
-                apiSecret: agent.apiSecret!,
-                accessToken: agent.accessToken!,
-                accessSecret: agent.accessSecret!,
-              });
-              const follows = await discoverAndFollow(agent, agentKeys, settings);
-              if (follows > 0) {
-                console.log(`[cron] follow discovery for agent ${agent.id}: ${follows} follows`);
-              }
-            } catch (err) {
-              console.error(`[cron] follow discovery failed for agent ${agent.id}:`, err instanceof Error ? err.message : err);
-              await addPostLogEntry(agent.id, {
-                agentId: agent.id,
-                tweetId: '',
-                xTweetId: '',
-                content: '',
-                format: 'auto_follow_error',
-                topic: 'network_growth',
-                postedAt: new Date().toISOString(),
-                source: 'cron',
-                action: 'error',
-                reason: formatActionError(err, 'auto_follow', {
-                  handle: `@${agent.handle}`,
-                }),
-              });
-            }
-          }
         }
 
-        // Run autopilot if auto-post OR auto-reply is enabled (settings already loaded above)
-        if (!settings.enabled && !settings.autoReply) continue;
+        // Run autopilot if auto-post is enabled (settings already loaded above)
+        if (!settings.enabled) continue;
 
         const runId = `cron:${Date.now()}:${agent.id}`;
         const lock = await acquireAutopilotLock(agent.id, runId, CRON_AUTOPILOT_LOCK_TTL_SECONDS, 'cron');
@@ -319,7 +234,7 @@ export async function GET(request: NextRequest) {
         }
 
         try {
-          if ((settings.enabled || settings.autoReply) && !durableGenerationEnabled(agent.id,settings)) {
+          if (settings.enabled && !durableGenerationEnabled(agent.id,settings)) {
             const topicRefresh = await refreshAgentTopicIntelligence(agent);
             if (topicRefresh.refreshed) {
               topicIntelligenceRefreshed++;
@@ -440,7 +355,6 @@ export async function GET(request: NextRequest) {
 
     const responsePayload = {
       timestamp: new Date().toISOString(),
-      mentionsRefreshed,
       performanceTracked,
       topicIntelligenceRefreshed,
       networkTopicCandidates,
@@ -454,97 +368,4 @@ export async function GET(request: NextRequest) {
     const message = err instanceof Error ? err.message : 'Cron failed';
     return NextResponse.json({ error: message }, { status: 500 });
   }
-}
-
-async function refreshMentions(agentId: string): Promise<number> {
-  const agent = await getAgent(agentId);
-  if (!agent || !agent.apiKey || !agent.apiSecret || !agent.accessToken || !agent.accessSecret || !agent.xUserId) return 0;
-
-  const keys = decodeKeys({
-    apiKey: agent.apiKey,
-    apiSecret: agent.apiSecret,
-    accessToken: agent.accessToken,
-    accessSecret: agent.accessSecret,
-  });
-
-  // Use stored xUserId instead of burning an API call on getMe()
-  const stored = await getRecentMentions(agentId, 500);
-  // Coerce tweetId to string — Upstash auto-deserializes numeric-looking strings as numbers
-  const storedTweetIds = new Set(stored.map((m) => String(m.tweetId)).filter(Boolean));
-
-  // Pass sinceId to only fetch new mentions (saves API quota on busy accounts)
-  const latestStoredTweetId = getLatestTwitterTweetIdCursor(stored);
-
-  let rawMentions;
-  try {
-    rawMentions = await getMentionsFromTwitter(keys, String(agent.xUserId), latestStoredTweetId);
-  } catch (err) {
-    if (isInvalidTwitterCredentialError(err)) {
-      await invalidateAgentConnection(agentId);
-      await addPostLogEntry(agentId, {
-        agentId,
-        tweetId: '',
-        xTweetId: '',
-        content: '',
-        format: 'cron_mentions_error',
-        topic: 'mentions',
-        postedAt: new Date().toISOString(),
-        source: 'cron',
-        action: 'error',
-        reason: `X credentials rejected by X. Agent disconnected, reconnect in Settings. ${formatActionError(err, 'fetch_mentions', {
-          handle: `@${agent.handle}`,
-          xUserId: agent.xUserId,
-        })}`,
-      });
-      return 0;
-    }
-
-    const rateLimited = isRateLimitTwitterError(err);
-    if (rateLimited || isTransientTwitterError(err)) {
-      const resetAt = rateLimited ? getTwitterRateLimitResetAt(err) : null;
-      const retryReason = rateLimited
-        ? `X mention refresh rate limited${resetAt ? ` until ${resetAt}` : ''}; will retry on a later cron run.`
-        : 'Transient X mention refresh failure; will retry on a later cron run.';
-      await addPostLogEntry(agentId, {
-        agentId,
-        tweetId: '',
-        xTweetId: '',
-        content: '',
-        format: 'cron_mentions_error',
-        topic: 'mentions',
-        postedAt: new Date().toISOString(),
-        source: 'cron',
-        action: 'error',
-        reason: `${retryReason} ${formatActionError(err, 'fetch_mentions', {
-          handle: `@${agent.handle}`,
-          xUserId: agent.xUserId,
-        })}`,
-        errorCode: rateLimited ? 'x_rate_limit' : 'x_transient',
-      });
-    }
-    return 0;
-  }
-
-  if (!rawMentions || rawMentions.length === 0) return 0;
-
-  let added = 0;
-  for (const m of rawMentions) {
-    if (storedTweetIds.has(String(m.id))) continue;
-    await createMention({
-      agentId,
-      author: String(m.authorName || m.authorId),
-      authorHandle: `@${String(m.authorUsername || m.authorId)}`,
-      content: m.text,
-      tweetId: m.id,
-      conversationId: m.conversationId || null,
-      inReplyToTweetId: m.inReplyToTweetId || null,
-      engagementLikes: 0,
-      engagementRetweets: 0,
-      authorFollowers: m.authorFollowers ?? null,
-      createdAt: m.createdAt,
-    });
-    added++;
-  }
-
-  return added;
 }

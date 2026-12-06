@@ -89,19 +89,15 @@ it('protects undispatched completion capacity from competing runs',()=>{
  expect(()=>reserveAiSpendInLedger(ledger,{...context,runId:'competitor'},attempt('b',2,'competitor'),day)).toThrow('budget_exhausted');
 });
 
-describe('Anti Hunter account budget isolation', () => {
-  it('keeps Geoffrey at $20 and fails closed for an unconfigured Anti Hunter budget', async () => {
+describe('single-account Geoffrey AI budget isolation', () => {
+  it('keeps Geoffrey handles at $20 and returns null for any other handle', async () => {
     const { resolveAccountDailyAiLimit } = await import('@/lib/ai-budget');
-    expect(resolveAccountDailyAiLimit('geoffwoo', '5')).toBe(20);
-    expect(resolveAccountDailyAiLimit('geoffreywoo', '0')).toBe(20);
-    expect(resolveAccountDailyAiLimit('@AntiHunterAI', '')).toBe(0);
-    expect(resolveAccountDailyAiLimit('antihunterai', '5')).toBe(5);
-    expect(resolveAccountDailyAiLimit('other-account', '5')).toBeNull();
-    for (const invalid of ['-1', 'Infinity', 'garbage']) {
-      expect(() => resolveAccountDailyAiLimit('antihunterai', invalid)).toThrow('budget_unavailable');
-    }
+    expect(resolveAccountDailyAiLimit('geoffwoo')).toBe(20);
+    expect(resolveAccountDailyAiLimit('geoffreywoo')).toBe(20);
+    expect(resolveAccountDailyAiLimit('@geoffwoo')).toBe(20);
+    expect(resolveAccountDailyAiLimit('other-account')).toBeNull();
   });
-  it('counts unresolved calls and completion holds against the smaller account cap', () => {
+  it('counts unresolved calls and completion holds against an explicit daily cap', () => {
     const first = reserveAiSpendInLedger(null, { ...context, runLimitUsd: 10, downstreamReserveUsd: 1 }, attempt('a', 3), day, 5);
     expect(() => reserveAiSpendInLedger(first, { ...context, runId: 'b' }, attempt('b', 1.01, 'b'), day, 5)).toThrow('budget_exhausted');
     expect(() => reserveAiSpendInLedger(null, context, attempt('c', 0.01), day, 0)).toThrow('budget_exhausted');
@@ -128,7 +124,7 @@ describe('publishing budget protection', () => {
       attempt('post', 0.7, 'post'), day, 20).attempts.post).toBeDefined();
     expect(publishingBudgetReserve('geoffwoo', 'generation', 0, 5)).toBe(0);
     expect(publishingBudgetReserve('geoffwoo', 'performance', 5, 5)).toBe(0);
-    expect(publishingBudgetReserve('antihunterai', 'performance', 0, 5)).toBe(0);
+    expect(publishingBudgetReserve('other-account', 'seed-synthesis', 0, 5)).toBe(0);
   });
 });
 
@@ -137,7 +133,7 @@ it('applies the publishing floor through real account admission, not only the le
   const { reserveAiAttempt } = await import('@/lib/ai-budget');
   const agent = await createAgent({ handle: 'geoffwoo', name: 'Budget test', soulMd: '',
     soulSummary: null, apiKey: null, apiSecret: null, accessToken: null, accessSecret: null,
-    isConnected: 0, xUserId: null, setupStep: 'ready',
+    isConnected: 0, xUserId: null,
   });
   const today = aiBudgetDay();
   await mutateAiOperationalState<AiSpendLedger, void>(agent.id, 'spend', () => ({

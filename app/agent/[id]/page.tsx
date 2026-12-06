@@ -2,51 +2,46 @@ import { redirect } from 'next/navigation';
 import { AgentDashboardShell } from '@/app/components/agent-dashboard-shell';
 import { CONTROL_ROOM_PATH } from '@/lib/app-routes';
 import { AuthError, NotFoundError, requireAgentAccess } from '@/lib/auth';
-import {
-  buildAgentDetail,
-  getAgentSummariesForUser,
-  getProtocolSnapshot,
-} from '@/lib/dashboard-data';
+import { buildAgentHealthAlerts } from '@/lib/autopilot-health';
+import { buildAgentDetail, getProtocolSnapshot } from '@/lib/dashboard-data';
 import { getAgentMetricsSnapshot } from '@/lib/metrics-snapshot';
-import { isSetupIncomplete } from '@/lib/setup-state';
 
 export const dynamic = 'force-dynamic';
 
 interface AgentDashboardPageProps {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ oauth?: string }>;
 }
 
-export default async function AgentDashboardPage({ params, searchParams }: AgentDashboardPageProps) {
+export default async function AgentDashboardPage({ params }: AgentDashboardPageProps) {
   const { id } = await params;
-  const resolvedSearchParams = await searchParams;
 
   try {
-    const { user, agent } = await requireAgentAccess(id);
-    const [otherAgents, protocol, metrics] = await Promise.all([
-      getAgentSummariesForUser(user).then((agents) => agents.filter((candidate) => candidate.id !== agent.id)),
-      getProtocolSnapshot(user, agent),
+    const { agent } = await requireAgentAccess(id);
+    const [protocol, metrics, agentDetail] = await Promise.all([
+      getProtocolSnapshot(agent),
       getAgentMetricsSnapshot(agent.id),
+      buildAgentDetail(agent),
     ]);
-    const agentDetail = await buildAgentDetail(agent);
+    const initialHealthAlerts = buildAgentHealthAlerts({
+      agent,
+      settings: protocol.settings,
+      autopilotHealth: protocol.autopilotHealth,
+      postLog: protocol.postLog,
+    });
 
     return (
       <AgentDashboardShell
         agentId={agent.id}
         initialAgent={agentDetail}
-        initialOtherAgents={otherAgents}
+        initialHealthAlerts={initialHealthAlerts}
         initialAutopilotData={{
           agentConnected: agent.isConnected === 1,
           agentHandle: agent.handle,
           settings: protocol.settings,
-          billing: protocol.billing,
           postLog: protocol.postLog,
           metrics,
           autopilotHealth: protocol.autopilotHealth,
         }}
-        shouldOpenSetupContinuation={
-          resolvedSearchParams.oauth === 'success' && isSetupIncomplete(agent.setupStep)
-        }
       />
     );
   } catch (err) {

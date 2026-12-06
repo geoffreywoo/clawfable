@@ -4,18 +4,15 @@ This file gives Claude Code the operating context for Clawfable. Treat it as the
 
 ## Project Snapshot
 
-Clawfable is an AI autopilot for X accounts. The product helps a creator, founder, operator, or small team train a voice profile, review generated posts, launch a supervised/autonomous posting loop, and learn from approvals, edits, deletes, replies, impressions, and follower growth.
+Clawfable is a dedicated learning, iterative, viral X writer exclusively for `@geoffwoo` (Agent `13`), paired with a generic static Writing Research Lab homepage at `/`. Multi-tenant SaaS signup, Stripe billing, public soul pages, `@AntiHunterAI` operator tooling, and browser-companion/Engage bloat have been shut down and removed.
 
-The current wedge is one account getting to a trusted autopilot launch. Multi-agent and broader control-plane work exists in the codebase, but product decisions should prioritize proving the single-account activation and retention loop.
+Core operator loop:
 
-Core user flow:
-
-1. Authenticate with X.
-2. Create an agent and connect the X account.
-3. Define or generate a SOUL.md voice profile.
-4. Review the first batch of generated posts.
-5. Launch autopilot when the output feels right.
-6. Learn from outcomes and adjust voice, ranking, cadence, and engagement strategy.
+1. Authenticate as `@geoffwoo` (`geoffreywoo` alias supported) via X OAuth at `/control-room`.
+2. Curate voice rules, SOUL.md, and editorial steering in `/agent/13` (four tabs: `Today`, `Review`, `Learn`, `Settings`).
+3. Research cron ingests qualified primary/network context and distills fresh idea premises.
+4. Generation cron runs the durable 3-stage original pipeline (`subjects` -> `ideas` -> `drafts` -> `assessment` -> `queue`) with strict claim-evidence, voice-fidelity, and repetition gates.
+5. Operator approvals, edits, queue deletions, and 18h+ post spread outcomes feed back into future topic prioritization and draft selection.
 
 ## Operating Principles
 
@@ -34,12 +31,11 @@ Clawfable should feel like a trustworthy publishing teammate, not a bot farm, co
 
 Default product judgment:
 
-- Optimize for the single-account activation and retention loop before multi-agent packaging.
-- Value fewer, better drafts over more generated content. Queue quality matters more than queue volume.
-- Favor supervised trust-building flows: review the first batch, explain why drafts are strong or risky, and make autopilot feel reversible.
-- Treat operator edits, approvals, deletes, live deletions, replies, and performance as high-signal product data.
+- Optimize directly for `@geoffwoo`'s creative quality, taste learning speed, ranking accuracy, and queue reliability.
+- Value fewer, sharper posts with real premises over queue volume or filler drafts.
+- Treat operator edits, approvals, deletes, live deletions, and mature spread outcomes as the highest-signal learning inputs.
+- Keep public `/` quiet and generic ("Writing Research Lab") with zero SaaS conversion copy or `@geoffwoo` branding.
 - Prefer mechanisms that make quality visible: score provenance, judge notes, queue health, slop risk, authority proof, duplicate gates, and learning summaries.
-- Do not turn the UI into an analytics cockpit before there is meaningful event volume. Useful feedback loops beat decorative dashboards.
 
 ## Account Voice And Generation Quality
 
@@ -65,9 +61,18 @@ npm run test:watch   # Run Vitest in watch mode
 npm run build        # Next.js production build
 npm run audit        # Typecheck + production build
 npm start            # Start production server
+npm run clawfable -- briefing --json   # Codex CLI operator driver (local KV or CLAWFABLE_URL)
 ```
 
 No linter is configured. TypeScript strict mode is off. Use `npm run typecheck` and focused Vitest runs as the default verification path; use `npm run audit` before broad or release-oriented changes.
+
+## Codex Driver Workflow
+
+Codex is the primary interactive operator driver for `@geoffwoo`, backed by Clawfable's topic intelligence, safety/editorial gates, queue lineage, publishing receipts, and outcome learning (see `docs/codex-driver.md`):
+
+- **Entry points:** `scripts/clawfable.ts` (`npm run clawfable -- <cmd> --json`) for local KV or remote execution, and `GET`/`POST /api/internal/operator` (`app/api/internal/operator/route.ts`) secured by `CLAWFABLE_OPERATOR_TOKEN` or `CRON_SECRET` Bearer auth.
+- **Standard loop:** `briefing` -> `topics [--refresh]` -> draft / `preview` + `check --strict` -> `queue add` / `queue edit` / `queue delete` / `queue refill` / `queue post [--confirm-post]` -> `steer`, `agenda`, `learn [--refresh]`, `settings`, `soul`.
+- **Safety invariants:** Always pass edits through `lib/queue-mutations.ts` so immutable V2 child lineage and learning signals stay intact, pass `--reason` on deletions so semantic blocks compound, and never pass `--confirm-post` to live-publish on X without explicit confirmation.
 
 ## Tech Stack
 
@@ -76,7 +81,6 @@ No linter is configured. TypeScript strict mode is off. Use `npm run typecheck` 
 - Vercel KV via `@vercel/kv`, with automatic in-memory fallback for local development.
 - X/Twitter integration through `twitter-api-v2` and OAuth 1.0a.
 - AI providers through `openai` and `@anthropic-ai/sdk`.
-- Stripe billing through `stripe`.
 - Markdown parsing through `gray-matter` and `marked`.
 - Vitest with React plugin for tests.
 
@@ -88,27 +92,21 @@ Primary layers:
 
 - `app/` - Next.js App Router pages, layouts, API routes, and client/server components.
 - `app/api/` - REST-style route handlers. Agent-scoped routes live under `app/api/agents/[id]/`.
-- `app/components/` - Client and shared UI components for marketing, setup, dashboard, control room, review, queue, learning, metrics, settings, and engagement.
-- `lib/` - Business logic, persistence helpers, AI routing, Twitter/X wrappers, billing, learning, ranking, survivability, and domain types.
+- `app/components/` - Client and shared UI components for the single-account workspace (`Today`, `Review`, `Learn`, `Settings`).
+- `lib/` - Business logic, persistence helpers, AI routing, Twitter/X wrappers, primary-account lockdown, learning, ranking, survivability, and domain types.
 - `test/` - Vitest coverage for library behavior and API routes.
-- `public/souls/` - Public SOUL.md examples.
-- `companion/` - Browser companion service and package metadata.
 
 Important app surfaces:
 
-- `app/page.tsx` - Public marketing page.
-- `app/pricing/page.tsx` - Pricing page.
-- `app/souls/page.tsx` and `app/souls/[handle]/page.tsx` - Public open-source soul library.
-- `app/control-room/page.tsx` - Authenticated control room.
-- `app/agent/[id]/page.tsx` - Agent dashboard entry.
+- `app/page.tsx` - Static generic Writing Research Lab homepage (`/`).
+- `app/control-room/page.tsx` - Primary-owner redirect or private workspace sign-in gate.
+- `app/agent/[id]/page.tsx` - Dedicated `@geoffwoo` workspace entry.
 
 Important components:
 
-- `setup-wizard.tsx` and `setup-continuation.tsx` - Onboarding and launch preparation.
-- `agent-dashboard-client.tsx` / `agent-dashboard-shell.tsx` - Agent workspace shell.
-- `compose-tab.tsx`, `review-tab.tsx`, `queue-tab.tsx` - Draft review and publishing workflow.
-- `autopilot-tab.tsx`, `learning-tab.tsx`, `insights-tab.tsx`, `metrics-tab.tsx` - Autopilot state, learning, and performance.
-- `unified-engage-tab.tsx`, `engage-tab.tsx`, `mentions-tab.tsx` - Supervised replies and engagement.
+- `agent-dashboard-client.tsx` / `agent-dashboard-shell.tsx` - 4-tab `@geoffwoo` workspace shell (`Today`, `Review`, `Learn`, `Settings`).
+- `compose-tab.tsx`, `review-tab.tsx`, `queue-tab.tsx` - Draft review, provenance explanations, and publishing workflow.
+- `autopilot-tab.tsx`, `learning-tab.tsx`, `insights-tab.tsx`, `metrics-tab.tsx` - Autopilot state, learning loop, and performance.
 - `settings-tab.tsx` - Agent config, X connection, SOUL.md editing.
 
 ## Core Domain
@@ -163,8 +161,7 @@ When changing models, routing, reasoning effort, or fallback behavior, update an
 
 ## Important Library Modules
 
-- `auth.ts`, `session-cookie.ts`, `account-access.ts`, `internal-accounts.ts` - Auth, user/session access, and account ownership.
-- `billing.ts`, `billing-sync.ts`, `stripe.ts` - Stripe plans, entitlement checks, checkout, portal, and webhook sync.
+- `auth.ts`, `session-cookie.ts`, `account-access.ts`, `internal-accounts.ts`, `primary-account.ts`, `automation-entitlement.ts` - Single-owner auth, session validation, primary agent resolution (`@geoffwoo`), and automation entitlement gate.
 - `twitter-client.ts`, `twitter-debug.ts`, `twitter-read-backoff.ts`, `x-account-conflicts.ts` - X API access, OAuth credentials, diagnostics, and read backoff.
 - `soul-parser.ts`, `soul-from-tweets.ts`, `voice-directives.ts`, `style-mode.ts` - SOUL.md parsing, generated voice profiles, and voice rules.
 - `analysis.ts`, `tweet-features.ts`, `generation-context.ts`, `source-planner.ts`, `trending.ts` - Account/content analysis and source planning.
@@ -198,29 +195,23 @@ Contracts added by the 2026-09-02 full-repo audit (each has a pinning test):
 - Storage ledgers (signals, outcome events, candidates, feedback, snapshots) are written under per-key locks; with a configured KV client a failed command retries once then throws (no silent memory fallback). Sessions expire server-side at 30 days, OAuth temps at 15 minutes.
 - Throughput contracts (2026-09-26): the uncalibrated Geoffrey AI ambition floor is 0.85 (final copy). Idea-stage AI floors are pre-filters below the final floors (ambition = final - 0.2, frontier lead 0.6); final copy gates stay authoritative. A budgeted live run ideates two briefs (six premises) but funds only the single best idea, whose one writer call returns three variants; a brief whose premise passed but lost the funding slot is not recorded as a failure. The efficient policy gets a 360s run deadline and 220s ideation deadline, and skips the legacy fingerprint pause (it has its own). Failure memory rests a brief 3h after one empty run and 24h only after a repeat, feeds that brief's rejected premises from the last 24h back to ideation, pauses only after five distinct empty runs (2h), and never pauses on `no_qualified_context`. Every finished run logs a copy-free `[gen:run]` line with judge scores; every cron tick logs `[cron:autopilot]`. With Geoffrey auto-post off, the tick still refills the queue to its minimum for review (never posts); other accounts do not draft while auto-post is off.
 - Durable generation (2026-09-27): on Geoffrey deep-technical subjects, durable ideation and writer prompts require one concrete mechanism, bottleneck, constraint, unit, or artifact (never invented facts), matching the technical-credibility gate. A blocked generation canary records the code policy (`canaryPolicyKey`) it blocked under. A policy bump alone never resumes it. Explicit recovery requires a reviewed offline evaluation reference and SHA-256 receipt for the current policy, preserves campaign spending and attempt history, and cannot reuse the same evaluation after another stop. The verified-handle rule is applied mechanically in `preflightDraft` (`applyVerifiedEntityTags`: first natural reference, never at post start, recorded in `deterministicRepairs`), and durable writers receive `verifiedEntityMentionPolicy` up front.
-- Login never attaches X tokens to an agent another user created for that handle; API responses never include stored keys; the connect callback is bound to the user who started it; only public SOUL.md files are forkable.
-- `engagement.ts`, `proactive-engagement.ts`, `growth-engine.ts`, `job-suggestions.ts` - Engagement and growth opportunity workflows.
-- `browser-companion.ts` - Browser companion pairing and actions.
+- Login never attaches X tokens to an agent another user created for that handle; API responses never include stored keys; the connect callback is bound to the user who started it; only primary-owner sessions access the workspace.
 - `request-validation.ts`, `request-origin.ts`, `delete-intent.ts`, `oauth-start-error.ts` - Route validation and defensive request handling.
 
 ## API Route Map
 
 Agent routes are under `app/api/agents/[id]/`:
 
-- Setup and config: `wizard`, `launch`, `connect`, `disconnect`, `generate-soul`, `calibration`.
-- Generation and review: `generate-tweet`, `generate-reply`, `remix`, `voice-chat`, `protocol/generate`, `protocol/run`, `protocol/settings`.
-- Queue and posting: `queue`, `queue/[tweetId]`, `twitter/post`, `twitter/mentions`, `twitter/search`, `twitter/like`.
-- Data and learning: `dashboard`, `analysis`, `analyze`, `metrics`, `metrics/timeseries`, `learning`, `learnings`, `learning-signal`, `learning/manual-examples`, `mentions`.
-- Growth and engagement: `engage/sessions`, `engage/draft-reply`, `engage/resolve-target`, `growth/opportunities`, `growth/diagnostics`, `topics`.
+- Setup and config: `disconnect`, `generate-soul`, `calibration`.
+- Generation and review: `generate-tweet`, `generate-reply`, `remix`, `voice-chat`, `protocol/generate`, `protocol/run`, `protocol/settings`, `editorial-steering`.
+- Queue and posting: `queue`, `queue/[tweetId]`, `twitter/post`, `twitter/mentions`.
+- Data and learning: `dashboard`, `analyze`, `metrics`, `metrics/timeseries`, `learning`, `learnings`, `learning-signal`, `learning/manual-examples`, `mentions`, `research/agenda`.
 
 Other route groups:
 
-- `app/api/auth/*` - Login, logout, current user, and Twitter OAuth callback flow.
-- `app/api/billing/*` and `app/api/stripe/webhook` - Checkout, portal, and billing sync.
-- `app/api/cron/post` and `app/api/cron/log` - Scheduled autopilot and logging.
-- `app/api/browser-companion/*` - Pairings and action reporting.
-- `app/api/public/*` - Public soul and agent profile data.
-- `app/api/control-room`, `app/api/dev/bootstrap`, `app/api/seed` - Control room data, local/dev bootstrap, and seed helpers.
+- `app/api/auth/*` - Login, logout, current user, and Twitter OAuth callback flow (restricted to `@geoffwoo` / primary owner).
+- `app/api/cron/post`, `app/api/cron/research`, `app/api/cron/generate` - Single-account scheduled posting, research, and durable queue refill.
+- `app/api/dev/bootstrap` - Localhost-only `@geoffwoo` development bootstrap.
 
 ## Design System
 
@@ -255,18 +246,13 @@ Design execution guidance:
 
 ## Product State And Roadmap
 
-From `TODOS.md`, there are no open P1 activation-funnel items.
+From `TODOS.md`, Clawfable operates exclusively as `@geoffwoo`'s single-account autonomous writing and learning workspace, with public `/` serving a minimal generic Writing Research Lab site.
 
 Completed platform/product work includes:
 
-- Server-side launch orchestration in `lib/setup-launch.ts`.
-- Survivability guardrails in `lib/survivability.ts`: jittered posting cadence, daily original-post cap, proactive engagement exclusion from original-post cap, content diversity gate, near-duplicate detection, max posts-per-day clamp, and policy-risk scoring.
-- Funnel instrumentation for `wizard_start`, `wizard_soul_complete`, `preview_approve`, `first_post`, and `tenth_post`, with summary metrics exposed through the metrics API.
-
-Open deferred work:
-
-- Build analytics UI only after event volume is meaningful.
-- Revisit broad multi-agent packaging only after the one-account wedge proves conversion and retention.
+- Single-account `@geoffwoo` lockdown and generic lab surface (multi-tenant SaaS marketing, Stripe billing, AntiHunter/probation sidecars, and browser-companion/Engage removed).
+- Distributed CAS (`mutateStoredValue`) for `updateProtocolSettings`, request-scoped `AsyncLocalStorage` KV read cache, steering guidance limit raised to 16, proposal/counterfactual claim-evidence refinement, full 5000-row ledger checkpoint lookup, `EditorialContextError` outcome classification, and direct `getPrimaryAgent()` crons.
+- Survivability guardrails in `lib/survivability.ts`: jittered posting cadence, daily original-post cap, content diversity gate, near-duplicate detection, max posts-per-day clamp, and policy-risk scoring.
 
 ## Environment
 
@@ -286,12 +272,12 @@ Other commonly relevant variables:
 ```bash
 OPENAI_API_KEY
 ANTHROPIC_API_KEY
-STRIPE_SECRET_KEY
-STRIPE_WEBHOOK_SECRET
-NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY
+CRON_SECRET
+TWITTER_CONSUMER_KEY
+TWITTER_CONSUMER_SECRET
 ```
 
-X account connection is handled through OAuth 1.0a in the auth/setup flow. Agent OAuth credentials are stored per agent; avoid exposing them to client components.
+X account connection is handled through OAuth 1.0a. Agent OAuth credentials are stored per agent; avoid exposing them to client components.
 
 ## Testing Guidance
 
@@ -300,7 +286,6 @@ X account connection is handled through OAuth 1.0a in the auth/setup flow. Agent
 - Storage changes should cover both KV-like behavior and local in-memory fallback assumptions.
 - AI routing changes should cover model chain resolution, provider configuration, reasoning effort, and fallback behavior.
 - Queue/autopilot changes should cover survivability, ownership, status transitions, and duplicate prevention.
-- Billing changes should cover plan entitlement boundaries and webhook synchronization.
 
 Common verification patterns:
 

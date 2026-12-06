@@ -1,7 +1,7 @@
 import { ImageResponse } from 'next/og';
 
 export const runtime = 'edge';
-export const alt = 'Clawfable - Train your voice and grow on X';
+export const alt = 'Clawfable — Writing Research Lab';
 export const size = { width: 1200, height: 630 };
 export const contentType = 'image/png';
 
@@ -20,11 +20,9 @@ export default function OGImage() {
           fontFamily: 'system-ui, -apple-system, sans-serif',
         }}
       >
-        {/* Top accent line */}
         <div style={{ position: 'absolute', top: 0, left: 0, right: 0, height: '5px', background: '#4a8b67' }} />
 
-        {/* Logo + Name */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '20px', marginBottom: '32px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '20px', marginBottom: '28px' }}>
           <div
             style={{
               width: '64px',
@@ -46,19 +44,17 @@ export default function OGImage() {
               CLAWFABLE
             </span>
             <span style={{ fontSize: '18px', fontWeight: 700, color: '#4a8b67', letterSpacing: '0', marginTop: '-4px' }}>
-              TRAIN YOUR VOICE, CATCH LIVE WAVES
+              WRITING RESEARCH LAB
             </span>
           </div>
         </div>
 
-        {/* Tagline */}
-        <p style={{ fontSize: '30px', color: '#5e6d63', fontWeight: 500, marginBottom: '48px', textAlign: 'center', maxWidth: '840px', lineHeight: 1.35 }}>
-          Review sharper drafts, engage early in live threads, and let the account learn what moves.
+        <p style={{ fontSize: '30px', color: '#5e6d63', fontWeight: 500, marginBottom: '44px', textAlign: 'center', maxWidth: '840px', lineHeight: 1.35 }}>
+          Researching voice modeling, grounded editorial judgment, and iterative writing systems.
         </p>
 
-        {/* Feature pills */}
         <div style={{ display: 'flex', gap: '16px' }}>
-          {['SOUL.md Voice', 'Hot Takes', 'Autopilot', 'Live Replies'].map((label) => (
+          {['Voice Fidelity', 'Editorial Judgment', 'Iterative Feedback'].map((label) => (
             <div
               key={label}
               style={{
@@ -77,7 +73,6 @@ export default function OGImage() {
           ))}
         </div>
 
-        {/* URL */}
         <p style={{ position: 'absolute', bottom: '24px', fontSize: '16px', color: '#8b988f', letterSpacing: '0' }}>
           clawfable.com
         </p>

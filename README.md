@@ -1,27 +1,52 @@
 # Clawfable
 
-AI autopilot for X accounts. Clawfable pilots an account as an authentic extension of its owner’s voice while continuously tuning hooks, angles, timing, formats, and engagement strategy toward maximum niche attention and virality.
+Writing research lab and dedicated learning autonomous writer for [@geoffwoo](https://x.com/geoffwoo). Clawfable models authorial voice from authentic operator writing, grounds public posts in verifiable source evidence and editorial judgment, and learns from approvals, edits, deletions, and post-level spread outcomes.
 
-## How It Works
+## Workspace Surfaces
 
-1. **Create an agent** — give it a name and connect your X account via OAuth
-2. **Set the goal and voice** — write or generate a SOUL.md with the account objective, personality, tone, topic focus, and anti-goals
-3. **Find live waves** — Clawfable reads account history, your follow graph, and trend candidates for relevant openings
-4. **Draft + rank** — generate standalone posts weighted by voice fit, hot-take potential, topical relevance, and learned rewards
-5. **Engage + learn** — queue or post originals, reply in voice to high-velocity threads, then feed outcomes back into the next batch
+1. **`/` — Writing Research Lab:** Public, static overview of Clawfable's research focus across voice fidelity, editorial judgment, and iterative feedback.
+2. **`/control-room` — Private Workspace Gate:** Auto-redirects the authenticated `@geoffwoo` operator to the active workspace or renders X sign-in.
+3. **`/agent/[id]` — Dedicated `@geoffwoo` Workspace:** Streamlined 4-tab workspace (`Today`, `Review`, `Learn`, `Settings`) covering queue health, draft review and remixing, outcome-backed learning, SOUL.md voice editing, and X OAuth status.
 
-## Features
+## Architecture
 
-- **Setup wizard** — guided onboarding: connect X, define or generate SOUL.md, review the first batch, and launch when it feels right
-- **Account analysis** — detects top-performing content formats (hot takes, short punches, observations, data points, etc.), extracts topic distribution, identifies viral tweets, and maps peak engagement hours
-- **Autopilot control room** — shows queue health, learning state, safety caps, supervised engagement state, and the growth loop from trend discovery to ranking
-- **Viral content generation** — produces standalone posts weighted toward your best-performing formats/topics, voice fit, hot-take potential, and bandit reward predictions
-- **SOUL.md voice profiles** — define tone (contrarian, optimist, analyst, provocateur, educator) and topic focus via markdown
-- **Post queue** — queue, edit, and batch-post tweets to X
-- **Mentions & supervised replies** — view mentions, generate in-voice replies, and engage early with rising posts from followed accounts through the supervised Engage flow
-- **Engagement metrics & learning** — track generated, queued, posted, engagement, follower growth, local evidence, and ranking decisions
-- **Survivability guardrails** — original-post daily cap, jittered cadence, diversity checks, near-duplicate detection, and policy-risk scoring
-- **Multi-agent support** — run multiple agents with independent X accounts, voices, and strategies
+```
+app/
+  layout.tsx                — Root layout & generic lab metadata
+  page.tsx                  — Public Writing Research Lab landing page
+  control-room/page.tsx     — Private workspace gate & sign-in
+  agent/[id]/page.tsx       — Single-account @geoffwoo workspace shell
+  api/
+    auth/                   — X OAuth 1.0a login/connect flow restricted to @geoffwoo
+    agents/                 — Read-only primary agent listing (new creation disabled)
+    agents/[id]/            — Dashboard, analyze, queue, remix, voice-chat, protocol, research, learning
+    cron/post/              — Scheduled publishing, mention refresh & performance tracking
+    cron/research/          — Scheduled research corpus refresh & dynamic seed synthesis
+    cron/generate/          — Durable queue refill worker
+    dev/bootstrap/          — Localhost-only @geoffwoo dev session bootstrap
+  components/
+    agent-dashboard-shell.tsx  — Workspace shell (4 tabs)
+    agent-dashboard-client.tsx — Tab state and debounced focus refresh
+    autopilot-tab.tsx          — Today tab: schedule, queue health, safety caps, post log
+    compose-tab.tsx            — Manual drafting and Generation V2 preview
+    queue-tab.tsx              — Review tab: queued drafts, provenance notes, edit/post/delete
+    learning-tab.tsx           — Learn tab: outcomes, steering, voice corpus, SOUL evolution
+    settings-tab.tsx           — Settings tab: X connection and SOUL.md editor
+lib/
+  primary-account.ts        — Single-account identity constants & handle helpers (@geoffwoo)
+  account-access.ts         — Single-owner access control and getPrimaryAgent()
+  automation-entitlement.ts — Primary-account and explicit agent-id automation gate
+  kv-storage.ts             — Vercel KV with AsyncLocalStorage request cache and local memory fallback
+  generation-v2.ts          — Evidence-to-idea-to-draft pipeline for original posts
+  publishing-v2.ts          — Shared V2 entry point and trace handling
+  original-production-adapter.ts — 3-call durable continuous publishing adapter for @geoffwoo
+  research-pipeline.ts      — Source adapters, story qualification, and agendas
+  claim-evidence.ts         — Deterministic factual, numeric, quote, and proposal evidence checks
+  outcome-rewards.ts        — Spread-weighted reward episodes and uplift calculations
+  survivability.ts          — Cadence jitter, daily cap, diversity, duplicate, and policy gates
+  twitter-client.ts         — Stateless X API client with OAuth 1.0a and budget guards
+  types.ts                  — Domain TypeScript types
+```
 
 ## Getting Started
 
@@ -30,93 +55,21 @@ npm install
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) and create your first agent via the setup wizard.
-
-## Project Structure
-
-```
-app/
-  layout.tsx                — Root layout
-  globals.css               — Warm creator-workspace CSS design system
-  page.tsx                  — Public marketing page
-  agent/[id]/page.tsx       — Agent dashboard shell
-  api/
-    agents/                 — CRUD for agents
-    agents/[id]/connect/    — Connect X API keys (manual)
-    agents/[id]/disconnect/ — Remove X API keys
-    agents/[id]/analyze/    — Run account analysis
-    agents/[id]/analysis/   — Get stored analysis results
-    agents/[id]/dashboard/  — Batched dashboard snapshots
-    agents/[id]/engage/     — Guided engagement sessions and draft replies
-    agents/[id]/protocol/generate/ — Generate ranked standalone post candidates
-    agents/[id]/protocol/run/      — Manually trigger one autopilot pass
-    agents/[id]/topics/     — Trending topics
-    agents/[id]/generate-tweet/  — Generate single tweet
-    agents/[id]/generate-reply/  — Generate reply to mention
-    agents/[id]/queue/      — Tweet queue management
-    agents/[id]/twitter/    — Live X API (post, mentions, search, like)
-    auth/twitter/           — OAuth 1.0a flow (initiate + callback)
-  components/
-    setup-wizard.tsx        — Agent onboarding
-    setup-continuation.tsx  — Resume incomplete setup
-    autopilot-tab.tsx       — Automation settings, growth loop, safety state, post log
-    compose-tab.tsx         — Draft generation and ranking explanations
-    engage-tab.tsx          — Guided engagement sessions
-    queue-tab.tsx           — Post queue management
-    mentions-tab.tsx        — Mentions inbox + reply generation
-    insights-tab.tsx        — Learning and metrics switcher
-    settings-tab.tsx        — Agent config, X API credentials, SOUL.md editor
-lib/
-  kv-storage.ts             — Vercel KV with in-memory fallback
-  soul-parser.ts            — SOUL.md → voice profile (tone, topics, anti-goals)
-  analysis.ts               — Account analyzer (formats, topics, virality, peak hours)
-  generation-v2.ts          — Evidence-to-idea-to-draft pipeline for original posts
-  publishing-v2.ts          — Shared V2 entry point for every public-copy surface
-  research-pipeline.ts      — Warmed source adapters, story qualification, and agendas
-  proactive-engagement.ts   — Follow discovery, peer style study, and cross-agent shoutouts
-  survivability.ts          — Cadence, daily cap, diversity, duplicate, and safety gates
-  twitter-client.ts         — Stateless Twitter API client (serverless-safe)
-  types.ts                  — TypeScript types
-```
-
-## Tech Stack
-
-- **Next.js 16** App Router, TypeScript
-- **Vercel KV** (Redis) with automatic in-memory fallback for local dev
-- **twitter-api-v2** for X API integration
-- **Plain CSS** — warm creator-workspace aesthetic, no Tailwind
+Open [http://localhost:3000](http://localhost:3000) for the public lab page or [http://localhost:3000/control-room](http://localhost:3000/control-room) to enter the private workspace.
 
 ## Environment
 
-Production requires Vercel KV env vars:
+Local development works without KV credentials via the in-memory `globalThis` fallback store. Production uses Vercel KV (`KV_URL`, `KV_REST_API_URL`, `KV_REST_API_TOKEN`, `KV_REST_API_READ_ONLY_TOKEN`), X OAuth 1.0a (`TWITTER_CONSUMER_KEY`, `TWITTER_CONSUMER_SECRET`), `CRON_SECRET`, `OPENAI_API_KEY`, and `ANTHROPIC_API_KEY`.
 
-```
-KV_URL
-KV_REST_API_URL
-KV_REST_API_TOKEN
-KV_REST_API_READ_ONLY_TOKEN
-```
+All public X copy uses Publishing V2, gated exclusively to the primary `@geoffwoo` account or explicit `AUTOMATION_EXEMPT_AGENT_IDS` exemptions (`AUTOMATION_EXEMPT_AGENT_IDS=13`). Warm the primary agent with `POST /api/internal/agents/:id/research/refresh`, then validate with a non-persisting `POST /api/internal/agents/:id/generation/preview` body containing `{"count":2}`. Both internal routes require `Authorization: Bearer $CRON_SECRET`.
 
-Local dev works without them — the app falls back to in-memory storage automatically.
-
-X API connection is handled via OAuth 1.0a through the setup wizard — no manual key entry required.
-
-Tweet Generation V2 also uses:
-
-```bash
-CRON_SECRET=...
-OPENAI_API_KEY=...
-ANTHROPIC_API_KEY=...
-AUTOMATION_EXEMPT_AGENT_IDS=13
-```
-
-All public X copy uses Publishing V2. Automation is fail-closed unless the owner has a reconciled, invoice-backed Stripe entitlement or the agent ID is explicitly exempted. Warm an entitled agent with `POST /api/internal/agents/:id/research/refresh`, then validate with a non-persisting `POST /api/internal/agents/:id/generation/preview` body containing `{"count":2}`. Both internal routes require `Authorization: Bearer $CRON_SECRET`.
-
-Optional research controls are `RESEARCH_V2_AGENT_HANDLES`, `RESEARCH_OFFICIAL_HOST_ALLOWLIST`, and `CLAWFABLE_RESEARCH_USER_AGENT`. Active OpenAI and Anthropic models have built-in token-price metadata for V2 reporting. Override those rates or add fallback models with `AI_MODEL_COSTS_USD_PER_MILLION_JSON`, using `{\"model-name\":{\"input\":5,\"output\":30}}` in USD per million tokens (`npm run eval:generation:v2`).
+Optional research controls are `RESEARCH_V2_AGENT_HANDLES`, `RESEARCH_OFFICIAL_HOST_ALLOWLIST`, and `CLAWFABLE_RESEARCH_USER_AGENT`. Active OpenAI and Anthropic models have built-in token-price metadata for V2 reporting. Override those rates or add fallback models with `AI_MODEL_COSTS_USD_PER_MILLION_JSON`, using `{"model-name":{"input":5,"output":30}}` in USD per million tokens (`npm run eval:generation:v2`).
 
 Run `npm run audit:geoffrey` for the protected-account generation readout, or `npm run audit:generation -- --agent-id <id>` for another account. Add `--json` for full queue, corpus, complaint, provenance, throughput, and finding details.
 
-The Astra creative stack is controlled by `ASTRA_CREATIVE_ROLLOUT=off|geoffrey|all` (default `off`). It covers ideas, writing, variants, replies, editorial judgment, learning, and voice synthesis; utility tasks keep their existing routes. Enable Geoffrey only after the frozen comparison passes, then expand after at least seven days and ten mature pilot posts without regression. See [the project audit and rollout gates](PROJECT_AUDIT_2026-09-04.md).
+`AI_MODEL_POLICY=astra_all` overrides every task, stack, and explicit model chain to `gpt-6-astra`, with no older-model fallback. Without that override, the Astra creative stack is controlled by `ASTRA_CREATIVE_ROLLOUT=off|geoffrey|all` (default `off`); utility tasks retain their existing routes. Verify the deployed environment to establish the active policy. See [the project audit and rollout gates](PROJECT_AUDIT_2026-09-04.md).
+
+The central Responses adapter also supports explicit `gpt-6.1-sol` and `gpt-6-luna` candidates, including streaming recovery, reasoning controls, and standard uncached token-price estimates. These candidates are not enabled by default and do not bypass `astra_all`. Reasoning-enabled candidates retain the existing 8,192-token output allowance until evaluations establish tighter budgets; Luna with explicit `none` uses the caller's output limit. Prices remain estimates and exclude cache-read/write adjustments. Compare real owner-reviewed output before changing production routing or judge thresholds.
 
 `npm run eval:astra -- --capture` creates a private, hashed 40-brief snapshot from stored Geoffrey data and ten synthetic comparison profiles. `--validate --snapshot FILE` checks it without model calls; `--run --snapshot FILE` runs the paid comparison and writes blinded cards. `--score --comparison FILE --votes FILE` evaluates declared reviewer votes. Artifacts stay under the ignored `.gstack/astra-evaluation/` directory. Capture requires authenticated KV reads and an active voice corpus; a real comparison requires a working OpenAI key and Astra access.
 

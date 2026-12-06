@@ -1,0 +1,92 @@
+# Codex Driver Guide (`@geoffwoo`)
+
+Use Codex as the interactive editorial driver while Clawfable's backend handles topic discovery, editorial qualification, voice/claim-evidence/slop gating, queue lineage, X posting receipts, and outcome learning.
+
+## 1. Two Modes of Operation
+
+### Remote Production (`https://clawfable.com`)
+Codex authenticates directly via Bearer token (`CLAWFABLE_OPERATOR_TOKEN` preferred, falling back to `CRON_SECRET`) against `POST /api/internal/operator` and `GET /api/internal/operator?action=...`.
+
+```bash
+export CLAWFABLE_URL=https://clawfable.com
+export CLAWFABLE_OPERATOR_TOKEN="$CRON_SECRET"
+
+npm run clawfable -- briefing --json
+```
+
+### Local / Direct KV
+When `--url` / `CLAWFABLE_URL` is unset (or `--local` is passed), the CLI calls `lib/operator-driver.ts` directly against local/in-memory KV or `--env-file`:
+
+```bash
+npm run clawfable -- --env-file .env.local briefing
+```
+
+## 2. Standard 5-Step Codex Editorial Loop
+
+1. **Inspect current state & queue health**
+   ```bash
+   npm run clawfable -- briefing --json
+   ```
+   Check autopilot status, daily AI budget, queued drafts, quarantined drafts, X deletions needing reasons, active steering directives, and recent post performance.
+
+2. **Find topics & story packets using Clawfable logic**
+   ```bash
+   npm run clawfable -- topics --json
+   # Force fresh X network intelligence + RSS/GitHub/Exa research + dynamic seeds:
+   npm run clawfable -- topics --refresh --count 6 --json
+   ```
+   Inspect `plannedBriefs` (prioritized by Clawfable's subject planner and outcome priors), qualified `stories` (with verified source claims/URLs), `trending` momentum, `seeds`, and active `steering` / `agenda`.
+
+3. **Draft with Geoff or preview Clawfable V2 candidates, then preflight**
+   ```bash
+   npm run clawfable -- preview --topic "custom ASIC packaging bottlenecks" --count 2 --json
+   npm run clawfable -- check --text "Your draft here" --story-id "<storyId>" --strict
+   ```
+   `check` runs zero-LLM deterministic and editorial gates: length/completeness, Anti Fund portfolio policy, autopost @mention rules, curated entity handles, claim-evidence grounding, AI-slop writing-pattern detectors, taste risk, near-duplicate check, Geoffrey content mix windows, and original-repetition comparators.
+
+4. **Enqueue, edit, reject, refill, or publish cleanly**
+   ```bash
+   # Add a Codex/operator-written draft to the queue
+   npm run clawfable -- queue add --text "..." --topic "..." --story-id "..."
+
+   # Edit an existing draft (automatically creates immutable child lineage for V2 drafts)
+   npm run clawfable -- queue edit --id "<tweetId>" --text "..."
+
+   # Delete/reject a draft with feedback so semantic blocks and bandit/taste weights update
+   npm run clawfable -- queue delete --id "<tweetId>" --reason "Too generic" --reason-code bad_writing
+
+   # Refill via Clawfable's durable/autopilot pipeline
+   npm run clawfable -- queue refill --count 2
+
+   # Dry-run preflight by default; ONLY publish live to X with explicit confirmation
+   npm run clawfable -- queue post --id "<tweetId>"
+   npm run clawfable -- queue post --id "<tweetId>" --confirm-post
+   ```
+
+5. **Compound taste, steering, agenda, and SOUL**
+   ```bash
+   # Steer future generation runs (one-off or standing)
+   npm run clawfable -- steer add --kind topic --scope standing --instruction "Favor concrete lab/infra bottlenecks over abstract AI commentary"
+   npm run clawfable -- steer list
+   npm run clawfable -- steer revoke --id "<recordId>"
+
+   # Tune research agenda without losing existing entries
+   npm run clawfable -- agenda get
+   npm run clawfable -- agenda update --add-topic "robotics actuation" --pin-question "Where is actuator supply actually tight?" --block-topic "token launches"
+
+   # Inspect outcome learning, topic priors, and optional audit findings
+   npm run clawfable -- learn --json
+   npm run clawfable -- learn --refresh --audit --json
+
+   # Manage autopilot settings & SOUL.md
+   npm run clawfable -- settings update --enabled true --posts-per-day 3 --min-queue-size 5 --autonomy-mode balanced
+   npm run clawfable -- soul proposals
+   npm run clawfable -- soul approve --reason "Matches recent voice edits"
+   ```
+
+## 3. Safety Rules for Agents Driving Clawfable
+
+- **Never run `queue post --confirm-post` without explicit Geoff confirmation** for that specific post (and always run dry-run `queue post` or `check` first).
+- **Always pass `--reason` / `--reason-code` on deletions and `queue edit` for rewrites** instead of bypassing KV directly, so `lib/queue-mutations.ts` records immutable V2 lineage, `acceptedEdit` deltas, and semantic blocks.
+- **Never read or print `.env*.local` secrets or agent OAuth keys.**
+- **Wait for `/api/internal/operator` Bearer token** via `CLAWFABLE_OPERATOR_TOKEN` or `CRON_SECRET`; if neither is configured on the server, HTTP requests fail closed with `503`.

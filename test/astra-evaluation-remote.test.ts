@@ -11,6 +11,7 @@ import { POST } from '@/app/api/internal/generation/evaluation/route';
 import type { GenerateTweetBatchV2Input } from '@/lib/generation-v2';
 import type { GenerationRunTrace } from '@/lib/types';
 import * as storage from '@/lib/kv-storage';
+import * as budget from '@/lib/ai-budget';
 
 const mocks = vi.hoisted(() => ({ generate: vi.fn() }));
 vi.mock('@/lib/generation-v2', async (importOriginal) => ({
@@ -96,6 +97,54 @@ describe('protected frozen evaluation remote adapter (mocked model calls)', () =
     for (const spy of spies) expect(spy).not.toHaveBeenCalled();
   });
 
+  it.each(['publishing_v2_gpt_control', 'publishing_v2_astra'] as const)('rejects a collapsed remote pair before funding or executing its %s arm', async (stack) => {
+    vi.stubEnv('AI_MODEL_POLICY', 'astra_all');
+    vi.stubEnv('NODE_ENV', 'production');
+    const reserve = vi.spyOn(budget, 'evaluationSpendContext');
+    const response = await POST(request({ ...envelope(), stack, pairedComparison: true }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: expect.stringContaining('collapses both arms') });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(mocks.generate).not.toHaveBeenCalled();
+  });
+
+  it('allows individual remote Astra diagnostics under the all-Astra policy', async () => {
+    vi.stubEnv('AI_MODEL_POLICY', 'astra_all');
+    expect((await POST(request(envelope()))).status).toBe(200);
+    expect(mocks.generate).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces paired routing at the remote boundary even when the caller has another policy', async () => {
+    vi.stubEnv('AI_MODEL_POLICY', 'standard');
+    const value = envelope();
+    const send = vi.fn(async (url, init) => {
+      vi.stubEnv('AI_MODEL_POLICY', 'astra_all');
+      return POST(new Request(url, init));
+    });
+    const run = createRemoteEvaluationRunner({ version: value.version, capturedAt: value.capturedAt, hash: value.snapshotHash },
+      { origin: 'https://clawfable.com', secret, fetch: send as typeof fetch });
+    await expect(run(value.packet, value.stack, { pairedComparison: true })).rejects.toThrow('HTTP 409');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(mocks.generate).not.toHaveBeenCalled();
+  });
+
+  it('requires the remote response to acknowledge the paired routing check', async () => {
+    vi.stubEnv('AI_MODEL_POLICY', 'standard');
+    const value = envelope();
+    let dropAcknowledgement = false;
+    const run = createRemoteEvaluationRunner({ version: value.version, capturedAt: value.capturedAt, hash: value.snapshotHash }, {
+      origin: 'https://clawfable.com', secret, fetch: async (url, init) => {
+        const response = await POST(new Request(url, init));
+        const result = await response.json();
+        if (dropAcknowledgement) delete result.pairedComparison;
+        return Response.json(result);
+      },
+    });
+    expect((await run(value.packet, value.stack, { pairedComparison: true })).validPrimaryModels).toBe(true);
+    dropAcknowledgement = true;
+    await expect(run(value.packet, value.stack, { pairedComparison: true })).rejects.toThrow('does not match');
+  });
+
   it.each([
     ['hash mismatch', (value: any) => { value.packet.subject = 'changed'; }],
     ['persisting mode', (value: any) => { value.packet.input.persistArtifacts = true; }],
@@ -104,6 +153,7 @@ describe('protected frozen evaluation remote adapter (mocked model calls)', () =
     ['multiple drafts', (value: any) => { value.packet.input.count = 2; }],
     ['missing frozen context', (value: any) => { delete value.packet.input.previewContext; }],
     ['unknown stack', (value: any) => { value.stack = 'default'; }],
+    ['invalid comparison marker', (value: any) => { value.pairedComparison = 'true'; }],
     ['unknown judge stack', (value: any) => { value.packet.input.previewJudgeModelStack = 'standard'; value.packetHash = evaluationHash(value.packet); }],
     ['runtime callback', (value: any) => { value.packet.input.onTrace = 'inject'; }],
     ['credential field', (value: any) => { value.packet.input.analysis.apiKey = 'not-a-real-key'; }],

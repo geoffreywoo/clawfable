@@ -62,15 +62,14 @@ function evidence(id: string, kind: GenerationEvidenceReference['kind'], content
     content,
     publishedAt: '2026-08-01T00:00:00.000Z',
     verifiedAt: '2026-08-02T00:00:00.000Z',
-    expiresAt: kind === 'product_fact' ? '2099-01-01T00:00:00.000Z' : null,
-    trustTier: kind === 'product_fact' ? 'primary' : 'trusted',
+    expiresAt: null,
+    trustTier: 'trusted',
   };
 }
 
 const target = evidence('target-1', 'target_post', 'The target post argues that deployment logs reveal retry behavior during provider outages.');
 const original = evidence('original-1', 'original_post', 'A qualified artifact should survive delivery retries without changing its claim.');
 const performance = evidence('performance-1', 'performance_snapshot', 'The original post received useful operator replies about idempotent delivery.');
-const productFact = evidence('fact-1', 'product_fact', 'Clawfable stores evidence, intent, and draft lineage for generated public posts.');
 const parent = evidence('parent-1', 'remix_parent', 'Retries should reuse the same qualified artifact instead of generating replacement copy.');
 
 const input = {
@@ -105,15 +104,10 @@ const input = {
   modelStack: 'publishing_v2_quality',
   mode: 'manual',
   entitlement: {
-    source: 'stripe_paid',
+    source: 'primary_account',
     eligible: true,
-    reason: 'paid',
+    reason: 'primary account',
     verifiedAt: '2026-08-02T00:00:00.000Z',
-    paidThrough: '2099-01-01T00:00:00.000Z',
-    paidInvoiceId: 'in_paid',
-    paidInvoiceSubscriptionId: 'sub_paid',
-    paidAmountCents: 9900,
-    paidCurrency: 'usd',
   },
 } as any;
 
@@ -122,7 +116,6 @@ function requests(): PublishingGenerationRequest[] {
     { surface: 'reply', triggerId: 'reply-1', targetPost: target, threadContext: [] },
     { surface: 'followup', triggerId: 'followup-1', originalPost: original, performance },
     { surface: 'remix', triggerId: 'remix-1', parentTweetId: 'tweet-1', parentIdeaId: 'idea-parent', parentDraftId: 'draft-parent', direction: 'Develop a newly qualified opposing judgment.', changesClaim: true, inheritedEvidence: [parent] },
-    { surface: 'marketing', triggerId: 'marketing-1', productFacts: [productFact] },
     { surface: 'relationship', triggerId: 'relationship-1', targetPost: target, targetHandle: 'example' },
   ];
 }
@@ -454,8 +447,8 @@ describe('V2 publishing surfaces', () => {
     try {
       vi.setSystemTime(new Date('2026-08-13T00:00:00.000Z'));
       let finalTrace: any = null;
-      const expiringFact = { ...productFact, expiresAt: '2026-08-14T00:00:00.000Z' };
-      const request = { surface: 'marketing', triggerId: 'marketing-expiry', productFacts: [expiringFact] } as const;
+      const expiringTarget = { ...target, expiresAt: '2026-08-14T00:00:00.000Z' };
+      const request = { surface: 'relationship', triggerId: 'relationship-expiry', targetPost: expiringTarget, targetHandle: 'example' } as const;
       await generatePublishingBatchV2({
         ...input,
         request,
@@ -518,17 +511,6 @@ describe('V2 publishing surfaces', () => {
       },
     });
     expect(mocks.generateText).toHaveBeenCalled();
-  });
-
-  it('disables marketing when no current ProductFact exists', async () => {
-    const drafts = await generatePublishingBatchV2({
-      ...input,
-      request: { surface: 'marketing', triggerId: 'marketing-empty', productFacts: [] },
-    });
-
-    expect(drafts).toEqual([]);
-    expect(mocks.generateText).not.toHaveBeenCalled();
-    expect(mocks.saveGenerationRun.mock.calls.at(-1)?.[1]).toMatchObject({ outcomeCode: 'no_qualified_context' });
   });
 
   it('fails closed before replay or model calls when live entitlement is absent', async () => {

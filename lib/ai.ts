@@ -123,6 +123,11 @@ async function withTimeout<T>(
 const IS_TEST_ENV = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
 const OPENAI_COPY_MODEL = 'gpt-5.6';
 export const OPENAI_ASTRA_MODEL = 'gpt-6-astra';
+const OPENAI_GPT6_CAPABILITIES = new Map<string, { reasoningEfforts: readonly OpenAiReasoningEffort[]; minReasoningOutputTokens: number }>([
+  ['gpt-6-astra', { reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], minReasoningOutputTokens: 8192 }],
+  ['gpt-6.1-sol', { reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], minReasoningOutputTokens: 8192 }],
+  ['gpt-6-luna', { reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], minReasoningOutputTokens: 8192 }],
+]);
 const OPENAI_QUALITY_MODEL = 'gpt-5.5';
 const ANTHROPIC_FABLE_MODEL = 'claude-fable-5';
 const ANTHROPIC_QUALITY_MODEL = 'claude-sonnet-4-6';
@@ -138,7 +143,7 @@ const ASTRA_JUDGE_TASKS = new Set<AiTask>(['idea_judgment', 'copy_judgment', 'bu
 // Byte-level tokenization uses no more tokens than UTF-8 bytes for literal
 // request text. Reserve extra room for provider framing/schema representation;
 // this is a conservative estimate, not a contractual billing maximum.
-const ASTRA_RESERVATION_FRAMING_TOKENS = 16_384;
+const OPENAI_RESERVATION_FRAMING_TOKENS = 16_384;
 
 const OAI_COPY: AiModelTarget = { provider: 'openai', model: OPENAI_COPY_MODEL };
 const OAI_QUALITY: AiModelTarget = { provider: 'openai', model: OPENAI_QUALITY_MODEL };
@@ -317,7 +322,8 @@ function readOpenAiReasoningEffort(value: string | undefined): OpenAiReasoningEf
 
 function getAllowedOpenAiReasoningEfforts(model: string): Set<OpenAiReasoningEffort> {
   const normalized = normalizeOpenAiModelName(model);
-  if (normalized === OPENAI_ASTRA_MODEL) return new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+  const capabilities = OPENAI_GPT6_CAPABILITIES.get(normalized);
+  if (capabilities) return new Set(capabilities.reasoningEfforts);
   if (/^gpt-5-pro(?:[.-]|$)/.test(normalized)) return new Set(['high']);
   if (/^o[1-9]/.test(normalized)) return new Set(['minimal', 'low', 'medium', 'high', 'xhigh']);
   if (!/^gpt-5(?:[.-]|$)/.test(normalized)) return new Set();
@@ -351,8 +357,8 @@ function getOpenAiReasoning(options: GenerateTextOptions, model: string): { effo
   if (allowed.size === 0) return undefined;
 
   const configured = getConfiguredOpenAiReasoningEffort(options);
-  if (normalizeOpenAiModelName(model) === OPENAI_ASTRA_MODEL) {
-    const effort = configured === 'none' || configured === 'minimal'
+  if (OPENAI_GPT6_CAPABILITIES.has(normalizeOpenAiModelName(model))) {
+    const effort = configured === 'minimal' || (configured === 'none' && !allowed.has('none'))
       ? 'low'
       : configured || (options.task && ASTRA_UTILITY_TASKS.has(options.task) ? 'low' : options.task && ASTRA_JUDGE_TASKS.has(options.task) ? 'medium' : 'high');
     return { effort };
@@ -360,6 +366,15 @@ function getOpenAiReasoning(options: GenerateTextOptions, model: string): { effo
   const effort = configured || getDefaultOpenAiReasoningEffort(model);
   if (!effort || !allowed.has(effort)) return undefined;
   return { effort };
+}
+
+function getOpenAiOutputTokenLimit(options: GenerateTextOptions, model: string): number {
+  const capabilities = OPENAI_GPT6_CAPABILITIES.get(normalizeOpenAiModelName(model));
+  // Preserve the existing Astra allowance for reasoning-enabled candidates until
+  // measured evaluations justify tighter limits. Luna without reasoning needs no floor.
+  return capabilities && getOpenAiReasoning(options, model)?.effort !== 'none'
+    ? Math.max(options.maxTokens, capabilities.minReasoningOutputTokens)
+    : options.maxTokens;
 }
 
 function isProviderConfigured(provider: AiProvider): boolean {
@@ -427,7 +442,7 @@ async function generateWithOpenAi(
     input: getInputMessages(options),
     // Reasoning consumes the output budget too. Short visible tweet budgets
     // must leave room for thinking, while request deadlines remain bounded.
-    max_output_tokens: model === OPENAI_ASTRA_MODEL ? Math.max(options.maxTokens, 8192) : options.maxTokens,
+    max_output_tokens: getOpenAiOutputTokenLimit(options, model),
     ...(options.jsonSchema ? {
       text: {
         format: {
@@ -445,22 +460,22 @@ async function generateWithOpenAi(
     // GPT-5 reasoning models reject temperature unless reasoning is off, so an
     // operator raising OPENAI_REASONING_EFFORT must not turn every copy call
     // into a 400. Dropping the sampling knob is the documented tradeoff.
-    ...(model !== OPENAI_ASTRA_MODEL && typeof options.temperature === 'number' && (!reasoning || reasoning.effort === 'none')
+    ...(typeof options.temperature === 'number' && (!reasoning || reasoning.effort === 'none')
       ? { temperature: options.temperature }
       : {}),
   };
-  const astraRequest = model === OPENAI_ASTRA_MODEL ? { ...request, stream: true as const } : null;
-  if (astraRequest && progress) {
-    progress.requestBytes = Buffer.byteLength(JSON.stringify(astraRequest), 'utf8');
-    progress.framingTokenAllowance = ASTRA_RESERVATION_FRAMING_TOKENS;
-    progress.inputTokenUpperEstimate = progress.requestBytes + ASTRA_RESERVATION_FRAMING_TOKENS;
-    progress.outputTokenLimit = astraRequest.max_output_tokens;
+  const streamRequest = OPENAI_GPT6_CAPABILITIES.has(normalizeOpenAiModelName(model)) ? { ...request, stream: true as const } : null;
+  if (streamRequest && progress) {
+    progress.requestBytes = Buffer.byteLength(JSON.stringify(streamRequest), 'utf8');
+    progress.framingTokenAllowance = OPENAI_RESERVATION_FRAMING_TOKENS;
+    progress.inputTokenUpperEstimate = progress.requestBytes + OPENAI_RESERVATION_FRAMING_TOKENS;
+    progress.outputTokenLimit = streamRequest.max_output_tokens;
     progress.estimatedMaxCostUsd = estimateAiUsageCostUsd(model, progress.inputTokenUpperEstimate, progress.outputTokenLimit);
   }
   // The explicit model chain owns retries and provenance for every provider.
-  const response = model === OPENAI_ASTRA_MODEL
-    ? await consumeAstraResponseStream(
-        await openai.responses.create(astraRequest!, { ...(signal ? { signal } : {}), maxRetries: 0 }),
+  const response = streamRequest
+    ? await consumeOpenAiResponseStream(
+        await openai.responses.create(streamRequest, { ...(signal ? { signal } : {}), maxRetries: 0 }),
         progress!, startedAt, signal, options.onResponseId,
       )
     : signal
@@ -482,7 +497,7 @@ async function generateWithOpenAi(
   };
 }
 
-async function consumeAstraResponseStream(
+async function consumeOpenAiResponseStream(
   stream: AsyncIterable<OpenAI.Responses.ResponseStreamEvent>,
   progress: GenerationResponseProgress,
   startedAt: number,
@@ -691,12 +706,12 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
     const remainingMs = deadlineAt === null ? null : deadlineAt - Date.now();
     if (remainingMs !== null && remainingMs <= 0) break;
     const abortController = deadlineAt === null ? null : new AbortController();
-    const responseProgress: GenerationResponseProgress | undefined = target.provider === 'openai' && target.model === OPENAI_ASTRA_MODEL
+    const responseProgress: GenerationResponseProgress | undefined = target.provider === 'openai' && OPENAI_GPT6_CAPABILITIES.has(normalizeOpenAiModelName(target.model))
       ? { responseId: null, providerModel: null, status: null, firstEventMs: null, firstOutputMs: null, lastEventMs: null, eventCount: 0 }
       : undefined;
     const reservation = options.spendContext && (!IS_TEST_ENV || process.env.AI_BUDGET_TEST_ENFORCE === 'true') ? await reserveAiAttempt({ ...options.spendContext, task: options.task }, target,
       Buffer.byteLength(JSON.stringify({ system: options.system, messages: getInputMessages(options), schema: options.jsonSchema }), 'utf8'),
-      target.model === OPENAI_ASTRA_MODEL ? Math.max(options.maxTokens, 8192)
+      target.provider === 'openai' ? getOpenAiOutputTokenLimit(options, target.model)
         : target.model === ANTHROPIC_FABLE_MODEL ? Math.max(options.maxTokens, ANTHROPIC_FABLE_MIN_MAX_TOKENS) : options.maxTokens) : null;
     boundedAccount ||= reservation !== null;
     await updateAiAttempt(reservation, { state: 'dispatched' });

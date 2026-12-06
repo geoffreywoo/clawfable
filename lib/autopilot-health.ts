@@ -188,7 +188,7 @@ export async function refreshAutopilotHealth(
   const shouldPreserveExternalBlocker = Boolean(
     !options.clearExternalBlockers
     && previous?.status === 'blocked'
-    && (previous.externalBlocker === 'x_auth' || previous.externalBlocker === 'x_api' || previous.externalBlocker === 'billing')
+    && (previous.externalBlocker === 'x_auth' || previous.externalBlocker === 'x_api' || previous.externalBlocker === 'entitlement')
     && Number.isFinite(previousCheckedAt)
     && Date.now() - previousCheckedAt < RECENT_EXTERNAL_BLOCKER_MS
   );
@@ -322,4 +322,69 @@ export async function runAutopilotWatchdog(
   }
 
   return setAutopilotHealth(healedHealth);
+}
+
+export interface AgentHealthAlert {
+  level: 'error' | 'warning';
+  message: string;
+  cta?: { label: string; tab: string };
+}
+
+export function buildAgentHealthAlerts({
+  agent,
+  settings,
+  autopilotHealth,
+  postLog,
+  queuedCount,
+}: {
+  agent: Pick<Agent, 'isConnected'>;
+  settings: Pick<ProtocolSettings, 'enabled'>;
+  autopilotHealth: AutopilotHealthSnapshot | null | undefined;
+  postLog: PostLogEntry[];
+  queuedCount?: number;
+}): AgentHealthAlert[] {
+  const health: AgentHealthAlert[] = [];
+
+  if (settings.enabled && !agent.isConnected) {
+    health.push({
+      level: 'error',
+      message: 'X API disconnected. Autopilot cannot post.',
+      cta: { label: 'Reconnect', tab: 'settings' },
+    });
+  }
+
+  if (settings.enabled && autopilotHealth && autopilotHealth.status !== 'healthy') {
+    health.push({
+      level: autopilotHealth.status === 'blocked' ? 'error' : 'warning',
+      message: autopilotHealth.reason,
+      cta: {
+        label: autopilotHealth.externalBlocker === 'x_auth' ? 'Reconnect' : 'Check automation',
+        tab: autopilotHealth.externalBlocker === 'x_auth' ? 'settings' : 'automation',
+      },
+    });
+  }
+
+  const postedEntries = postLog.filter((e) => e.action === 'posted' || (!e.action && e.tweetId));
+  const lastPosted = postedEntries[0]?.postedAt;
+  if (settings.enabled && lastPosted) {
+    const hoursSince = (Date.now() - new Date(lastPosted).getTime()) / (1000 * 60 * 60);
+    if (hoursSince > 48) {
+      health.push({
+        level: 'error',
+        message: 'No posts in 48 hours despite autopilot enabled.',
+        cta: { label: 'Check Autopilot', tab: 'autopilot' },
+      });
+    }
+  }
+
+  const effectiveQueueDepth = queuedCount ?? autopilotHealth?.queueDepth ?? 0;
+  if (settings.enabled && effectiveQueueDepth === 0) {
+    health.push({
+      level: 'warning',
+      message: 'Queue empty. Generate content to keep autopilot running.',
+      cta: { label: 'Compose', tab: 'compose' },
+    });
+  }
+
+  return health;
 }

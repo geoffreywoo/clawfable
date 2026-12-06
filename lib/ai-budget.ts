@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { AI_PRICING_VERSION, getAiModelPricing, estimateAiUsageCostUsd } from './ai-pricing';
 import { getAgent, getQueuedTweets, getProtocolSettings, getAiOperationalState, mutateAiOperationalState } from './kv-storage';
-import { ANTIHUNTER_AGENT_ID, budgetPolicy, getOperatorGrowth } from './antihunter-operator-state';
 
 export const AI_BUDGET_VERSION = 'account-budget-1';
 export const GEOFFREY_DAILY_AI_LIMIT_USD = 20;
@@ -74,8 +73,15 @@ export class AiBudgetError extends Error {
     super(code); this.name = 'AiBudgetError';
   }
 }
+const PACIFIC_DAY_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Los_Angeles',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 export function aiBudgetDay(now = new Date()): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+  return PACIFIC_DAY_FORMATTER.format(now);
 }
 /** First instant of the next Pacific budget day, including 23/25-hour DST days. */
 export function nextAiBudgetDayAt(now = Date.now()): number {
@@ -119,10 +125,11 @@ export function summarizeAiSpend(ledger: AiSpendLedger | null, dailyLimitUsd = G
   const baseDailyLimitUsd = dailyLimitUsd;
   const topUpUsd = generationTopUpUsd(ledger);
   dailyLimitUsd += topUpUsd;
-  const attempts = Object.values(ledger?.attempts || {}).filter(a => a.day === aiBudgetDay());
-  const openingUnresolvedUsd = ledger?.openingBalance?.day === aiBudgetDay() ? ledger.openingBalance.unresolvedUsd : 0;
-  const outputs = new Set(Object.values(ledger?.outputs || {}).filter(o=>o.day===aiBudgetDay()).map(o=>o.contentHash)).size;
-  const completionReservedUsd = Object.values(ledger?.completionHolds || {}).filter(h=>h.day===aiBudgetDay()).reduce((n,h)=>n+h.usd,0);
+  const today = aiBudgetDay();
+  const attempts = Object.values(ledger?.attempts || {}).filter(a => a.day === today);
+  const openingUnresolvedUsd = ledger?.openingBalance?.day === today ? ledger.openingBalance.unresolvedUsd : 0;
+  const outputs = new Set(Object.values(ledger?.outputs || {}).filter(o => o.day === today).map(o => o.contentHash)).size;
+  const completionReservedUsd = Object.values(ledger?.completionHolds || {}).filter(h => h.day === today).reduce((n, h) => n + h.usd, 0);
   return { openingUnresolvedUsd, openingReason: openingUnresolvedUsd ? ledger?.openingBalance?.reason : null, completionReservedUsd, remainingUsd: Math.max(0,dailyLimitUsd-openingUnresolvedUsd-completionReservedUsd-attempts.reduce((n,a)=>n+committedAiSpend(a),0)), autopostReadyTweets: outputs, costPerAutopostReadyTweetUsd: outputs ? attempts.reduce((n,a)=>n+committedAiSpend(a),0)/outputs : null, version: AI_BUDGET_VERSION, day: aiBudgetDay(), dailyLimitUsd, baseDailyLimitUsd, topUpUsd,
     observedUsd: attempts.reduce((n, a) => n + (a.observedUsd ?? 0), 0),
     unresolvedUsd: attempts.filter(a => a.state !== 'released' && a.observedUsd === null).reduce((n, a) => n + a.reservedUsd, 0),
@@ -149,26 +156,14 @@ export function reserveAiSpendInLedger(ledger: AiSpendLedger | null, context: Ai
   if (run + attempt.reservedUsd + downstream > (context.runLimitUsd ?? dailyLimitUsd) + 1e-9) throw new AiBudgetError('budget_exhausted', 'job');
   return { ...value, day, completionHolds: { ...value.completionHolds, [context.runId]: { day, usd: downstream } }, attempts: { ...value.attempts, [attempt.id]: attempt } };
 }
-export function resolveAccountDailyAiLimit(handle: string, configuredAntiHunterLimit = process.env.ANTIHUNTER_DAILY_AI_LIMIT_USD): number | null {
-  const normalized = handle.replace(/^@/, '').toLowerCase();
-  if (['geoffwoo', 'geoffreywoo'].includes(normalized)) return GEOFFREY_DAILY_AI_LIMIT_USD;
-  if (normalized !== 'antihunterai') return null;
-  // No configured budget means no paid generation, including background learning.
-  if (!configuredAntiHunterLimit?.trim()) return 0;
-  const limit = Number(configuredAntiHunterLimit);
-  if (!Number.isFinite(limit) || limit < 0) throw new AiBudgetError('budget_unavailable');
-  return limit;
+export function resolveAccountDailyAiLimit(handle: string): number | null {
+  const normalized = handle.replace(/^@/, '').trim().toLowerCase();
+  return ['geoffwoo', 'geoffreywoo'].includes(normalized) ? GEOFFREY_DAILY_AI_LIMIT_USD : null;
 }
 export async function getAccountDailyAiLimit(agentId: string): Promise<number | null> {
   const agent = await getAgent(agentId);
   if (!agent) throw new AiBudgetError('attribution_missing');
-  const configured = resolveAccountDailyAiLimit(agent.handle);
-  if (String(agentId) !== ANTIHUNTER_AGENT_ID || agent.handle.replace(/^@/, '').toLowerCase() !== 'antihunterai') return configured;
-  if (configured === null || configured <= 0) return configured;
-  const policy = budgetPolicy(await getOperatorGrowth());
-  // A smaller operator/env cap stays binding. Only the authorized $24 normal
-  // allowance enables the recorded, same-Pacific-day $38 exception.
-  return Math.min(configured < 24 ? configured : policy.aiLimitUsd, policy.aiLimitUsd);
+  return resolveAccountDailyAiLimit(agent.handle);
 }
 export async function isBudgetAccount(agentId: string): Promise<boolean> {
   return (await getAccountDailyAiLimit(agentId)) !== null;
@@ -247,13 +242,30 @@ export async function recordAutopostReadyOutput(agentId: string, tweet: { id:str
 }
 
 export async function evaluationSpendContext(campaignId: string, campaignLimitUsd = 12): Promise<AiSpendContext> {
-  const {getAgents}=await import('./kv-storage');
-  const accounts=(await getAgents()).filter(a=>['geoffwoo','geoffreywoo'].includes(a.handle.replace(/^@/,'').toLowerCase()) && a.xUserId);
-  if(accounts.length!==1)throw new AiBudgetError('attribution_missing');
-  const {buildGenerationQualityAudit}=await import('./generation-quality-audit');
-  const audit=await buildGenerationQualityAudit(accounts[0]);
-  if(audit.queue.qualityEligibleCount<audit.autopost.minQueueSize)throw new AiBudgetError('evaluation_deferred');
-  return {...aiSpendContext(accounts[0].id,'evaluation',undefined,3),evaluation:true,campaignId,campaignLimitUsd};
+  const { getAgents, getQueuedTweets, getProtocolSettings } = await import('./kv-storage');
+  const { hasCurrentProductionEditorialReceipt } = await import('./original-assessment-receipt');
+  const accounts = (await getAgents()).filter(
+    (a) => ['geoffwoo', 'geoffreywoo'].includes(a.handle.replace(/^@/, '').toLowerCase()) && a.xUserId,
+  );
+  if (accounts.length !== 1) throw new AiBudgetError('attribution_missing');
+  const primary = accounts[0];
+  const [queued, settings] = await Promise.all([
+    getQueuedTweets(primary.id),
+    getProtocolSettings(primary.id),
+  ]);
+  const qualityEligibleCount = queued.filter((tweet) => (
+    !tweet.quarantinedAt
+    && tweet.type !== 'reply'
+    && !tweet.followupForTweetId
+    && (
+      tweet.contentProvenance === 'operator_written'
+      || hasCurrentProductionEditorialReceipt(tweet, { agentId: primary.id })
+    )
+  )).length;
+  if (qualityEligibleCount < Math.max(1, settings.minQueueSize || 5)) {
+    throw new AiBudgetError('evaluation_deferred');
+  }
+  return { ...aiSpendContext(primary.id, 'evaluation', undefined, 3), evaluation: true, campaignId, campaignLimitUsd };
 }
 
 /** Release only undispatched completion capacity. Unknown provider reservations remain charged. */

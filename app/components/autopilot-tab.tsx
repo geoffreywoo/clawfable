@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import type { AutopilotHealthSnapshot, BillingSummary, ProtocolSettings, PostLogEntry, Metric } from '@/lib/types';
+import type { AutopilotHealthSnapshot, ProtocolSettings, PostLogEntry, Metric } from '@/lib/types';
 import type { LearningSnapshot } from '@/lib/learning-snapshot';
 
 interface AutopilotTabProps {
@@ -10,7 +10,6 @@ interface AutopilotTabProps {
     agentConnected: boolean;
     agentHandle: string;
     settings: ProtocolSettings;
-    billing: BillingSummary;
     postLog: PostLogEntry[];
     metrics: Metric[];
     autopilotHealth?: AutopilotHealthSnapshot | null;
@@ -40,14 +39,12 @@ function getHealthTone(status: AutopilotHealthSnapshot['status'] | undefined): {
 
 export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
   const [settings, setSettings] = useState<ProtocolSettings | null>(null);
-  const [billing, setBilling] = useState<BillingSummary | null>(null);
   const [postLog, setPostLog] = useState<PostLogEntry[]>([]);
   const [metrics, setMetrics] = useState<Metric[]>([]);
   const [autopilotHealth, setAutopilotHealth] = useState<AutopilotHealthSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [runningAutopilot, setRunningAutopilot] = useState(false);
   const [connectingX, setConnectingX] = useState(false);
-  const [billingLoading, setBillingLoading] = useState<'checkout' | 'portal' | null>(null);
   const [agentConnected, setAgentConnected] = useState(false);
   const [agentHandle, setAgentHandle] = useState('');
   const [toast, setToast] = useState<string | null>(null);
@@ -71,7 +68,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
       setAgentConnected(initialData.agentConnected);
       setAgentHandle(initialData.agentHandle);
       setSettings(initialData.settings);
-      setBilling(initialData.billing);
       setPostLog(initialData.postLog);
       setMetrics(initialData.metrics);
       setAutopilotHealth(initialData.autopilotHealth || null);
@@ -88,7 +84,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
         setAgentHandle(data.agent?.handle || '');
         if (data.protocol) {
           setSettings(data.protocol.settings);
-          setBilling(data.protocol.billing || null);
           setPostLog(data.protocol.postLog || []);
           setAutopilotHealth(data.protocol.autopilotHealth || null);
         }
@@ -141,13 +136,12 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
     };
   }, [agentId, initialData]);
 
-  // A bfcache restore (Back from X's authorize page or Stripe) revives React
-  // state, so the redirect-in-flight flags must reset or the CTAs stay disabled.
+  // A bfcache restore (Back from X's authorize page) revives React state, so
+  // the redirect-in-flight flag must reset or the CTA does not stay disabled.
   useEffect(() => {
     const onPageShow = (event: PageTransitionEvent) => {
       if (!event.persisted) return;
       setConnectingX(false);
-      setBillingLoading(null);
     };
     window.addEventListener('pageshow', onPageShow);
     return () => window.removeEventListener('pageshow', onPageShow);
@@ -200,7 +194,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
       setSettings(data.settings || data);
-      if (data.billing) setBilling(data.billing);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Update failed');
     }
@@ -223,7 +216,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
         setAgentHandle(snapshot.agent?.handle || '');
         if (snapshot.protocol) {
           setSettings(snapshot.protocol.settings);
-          setBilling(snapshot.protocol.billing || null);
           setPostLog(snapshot.protocol.postLog || []);
           setAutopilotHealth(snapshot.protocol.autopilotHealth || null);
         }
@@ -233,36 +225,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
       showToast(err instanceof Error ? err.message : 'Run failed');
     } finally {
       setRunningAutopilot(false);
-    }
-  };
-
-  const handleCheckout = async () => {
-    setBillingLoading('checkout');
-    try {
-      const res = await fetch('/api/billing/checkout', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plan: 'pro' }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to open checkout');
-      window.location.href = data.url;
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Billing failed');
-      setBillingLoading(null);
-    }
-  };
-
-  const handlePortal = async () => {
-    setBillingLoading('portal');
-    try {
-      const res = await fetch('/api/billing/portal', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to open billing portal');
-      window.location.href = data.url;
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Billing failed');
-      setBillingLoading(null);
     }
   };
 
@@ -305,7 +267,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
   const whyNoPosts = (): string[] => {
     const reasons: string[] = [];
     if (!agentConnected) reasons.push('X is not connected.');
-    if (automationLocked) reasons.push('Automation is locked by the current billing plan.');
     if (!settings?.enabled) reasons.push('Auto-posting is off.');
     if (getMetricValue('tweets_queued') === 0) reasons.push('Queue is empty.');
     if (autopilotHealth?.externalBlocker) reasons.push(autopilotHealth.reason);
@@ -318,8 +279,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
     }
     return [...new Set(reasons)].slice(0, 5);
   };
-
-  const automationLocked = billing ? !billing.canUseAutopilot : false;
 
   if (loading) {
     return (
@@ -346,8 +305,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
           { key: 'tweets_posted', label: 'Posted', value: getMetricValue('tweets_posted'), color: '#22c55e' },
           { key: 'tweets_queued', label: 'Approved', value: getMetricValue('tweets_queued'), color: 'var(--primary)' },
           { key: 'auto_posted', label: 'Auto-posted', value: getMetricValue('auto_posted'), color: '#22c55e' },
-          { key: 'auto_replied', label: 'Auto-replied', value: getMetricValue('auto_replied'), color: '#3b82f6' },
-          { key: 'mentions', label: 'Mentions', value: getMetricValue('mentions'), color: '#3b82f6' },
         ].map((m) => (
           <div key={m.label} className="protocol-stat">
             <span className="protocol-stat-value" style={m.color ? { color: m.color } : undefined}>{m.value}</span>
@@ -442,56 +399,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
         </div>
       )}
 
-      {automationLocked && billing && (
-        <div style={{
-          padding: '14px 16px',
-          borderRadius: '10px',
-          border: '1px solid rgba(245, 158, 11, 0.25)',
-          background: 'rgba(245, 158, 11, 0.06)',
-        }}>
-          <p style={{
-            fontFamily: 'var(--font-mono)',
-            fontSize: '10px',
-            fontWeight: 700,
-            letterSpacing: '0',
-            color: '#f59e0b',
-            marginBottom: '6px',
-          }}>
-            Automation is a paid layer
-          </p>
-          <p style={{
-            fontFamily: 'var(--font-body)',
-            fontSize: '13px',
-            color: 'var(--text)',
-            lineHeight: 1.6,
-          }}>
-            {billing.grandfathered
-              ? 'This account has grandfathered full access. Automation stays unlocked without an active paid subscription.'
-              : 'Free keeps manual compose, queue review, and the learning surfaces open. Paid plans unlock auto-posting, auto-replies, supervised engagement workflows, and hands-off queue execution.'}
-          </p>
-          <p style={{
-            fontFamily: 'var(--font-mono)',
-            fontSize: '10px',
-            color: 'var(--text-dim)',
-            marginTop: '8px',
-          }}>
-            Current access: {billing.label} · {billing.agentCount}/{billing.maxAgents} agents
-          </p>
-          <div style={{ display: 'flex', gap: '8px', marginTop: '12px', flexWrap: 'wrap' }}>
-            {billing.checkoutReady && (
-              <button className="btn btn-sm" onClick={handleCheckout} disabled={billingLoading !== null}>
-                {billingLoading === 'checkout' ? 'Loading...' : 'Unlock automation'}
-              </button>
-            )}
-            {billing.portalReady && (
-              <button className="btn btn-outline btn-sm" onClick={handlePortal} disabled={billingLoading !== null}>
-                {billingLoading === 'portal' ? 'Loading...' : 'Manage billing'}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
       {settings && (
         <div className="control-room-intro">
           <div className="control-room-intro-head">
@@ -527,7 +434,7 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
               <p className="growth-loop-kicker">Growth loop</p>
               <h2>Catch live attention, publish a sharper take, then double down on what moves.</h2>
             </div>
-            <span className="growth-loop-mode">Engagement manual</span>
+            <span className="growth-loop-mode">Originals focus</span>
           </div>
           <div className="growth-loop-grid">
             {[
@@ -547,9 +454,9 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
               },
               {
                 step: '3',
-                label: 'Engage early',
-                value: 'Browser supervised',
-                copy: 'Use Engage for supervised visibility in live threads. Direct API replies into arbitrary conversations are blocked by X.',
+                label: 'Review & gate',
+                value: 'Evidence checked',
+                copy: 'Each batch is checked for voice fit, originality, duplicate prevention, and verifiable grounding before queuing.',
               },
               {
                 step: '4',
@@ -626,14 +533,14 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
           <div className="section-header">
             <div className="section-title">
               <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
-                <circle cx="8" cy="8" r="6" stroke={settings.enabled || settings.autoReply ? '#22c55e' : 'var(--primary)'} strokeWidth="1.5" />
-                <circle cx="8" cy="8" r="2" fill={settings.enabled || settings.autoReply ? '#22c55e' : 'var(--text-dim)'} />
+                <circle cx="8" cy="8" r="6" stroke={settings.enabled ? '#22c55e' : 'var(--primary)'} strokeWidth="1.5" />
+                <circle cx="8" cy="8" r="2" fill={settings.enabled ? '#22c55e' : 'var(--text-dim)'} />
               </svg>
               <h2>Publishing automation</h2>
               <span className="section-count">runs every 10 min</span>
             </div>
             <button className="btn btn-outline btn-sm" onClick={handleRunAutopilot}
-              disabled={automationLocked || runningAutopilot || (!settings.enabled && !settings.autoReply)}
+              disabled={runningAutopilot || !settings.enabled}
             >
               {runningAutopilot ? 'Running...' : 'Run now'}
             </button>
@@ -649,7 +556,7 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
                     color: settings.enabled ? '#fff' : 'var(--text-muted)',
                     border: `1px solid ${settings.enabled ? '#22c55e' : 'var(--border)'}`,
                     minWidth: '40px',
-                  }} disabled={automationLocked} onClick={() => handleUpdateSettings({ enabled: !settings.enabled })}>
+                  }} onClick={() => handleUpdateSettings({ enabled: !settings.enabled })}>
                     {settings.enabled ? 'On' : 'Off'}
                   </button>
                   <div>
@@ -665,7 +572,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px' }}>
                   <div className="field"><label>Posts per day</label>
                     <select className="input" style={{ fontSize: '11px', padding: '4px 6px' }} value={settings.postsPerDay}
-                      disabled={automationLocked}
                       onChange={(e) => handleUpdateSettings({ postsPerDay: Number(e.target.value) })}>
                       {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{n}{n === 5 ? ' (max)' : ''}</option>)}
                       {settings.postsPerDay > 5 && <option value={settings.postsPerDay}>{settings.postsPerDay} (capped to 5 automated posts)</option>}
@@ -673,7 +579,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
                   </div>
                   <div className="field"><label>Minimum queue</label>
                     <select className="input" style={{ fontSize: '11px', padding: '4px 6px' }} value={settings.minQueueSize}
-                      disabled={automationLocked}
                       onChange={(e) => handleUpdateSettings({ minQueueSize: Number(e.target.value) })}>
                       {[3, 5, 10, 15, 20].map((n) => <option key={n} value={n}>{n}</option>)}
                     </select>
@@ -682,192 +587,11 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
               )}
             </div>
 
-            {/* Auto-Reply */}
-            <div className="protocol-card" style={{ padding: '12px 14px' }}>
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <button className="btn btn-sm" style={{
-                    background: settings.autoReply ? '#22c55e' : 'var(--surface-2)',
-                    color: settings.autoReply ? '#fff' : 'var(--text-muted)',
-                    border: `1px solid ${settings.autoReply ? '#22c55e' : 'var(--border)'}`,
-                    minWidth: '40px',
-                  }} disabled={automationLocked} onClick={() => handleUpdateSettings({ autoReply: !settings.autoReply })}>
-                    {settings.autoReply ? 'On' : 'Off'}
-                  </button>
-                  <div>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', fontWeight: 600, color: 'var(--text)' }}>Auto-replies</p>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-dim)' }}>
-                      Watch mentions and answer on schedule · {settings.totalAutoReplied || 0} replied
-                      {settings.lastRepliedAt && ` · last ${getTimeAgo(settings.lastRepliedAt)}`}
-                    </p>
-                  </div>
-                </div>
-              </div>
-              {settings.autoReply && (
-                <>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px', marginTop: '8px' }}>
-                    <div className="field">
-                      <label>Check every</label>
-                      <select className="input" style={{ fontSize: '11px', padding: '4px 6px' }}
-                        value={settings.replyIntervalMins || 30}
-                        disabled={automationLocked}
-                        onChange={(e) => handleUpdateSettings({ replyIntervalMins: Number(e.target.value) })}>
-                        {[
-                          { v: 10, l: '10 min' },
-                          { v: 30, l: '30 min' },
-                          { v: 60, l: '1 hour' },
-                          { v: 120, l: '2 hours' },
-                          { v: 240, l: '4 hours' },
-                          { v: 480, l: '8 hours' },
-                          { v: 720, l: '12 hours' },
-                        ].map((o) => <option key={o.v} value={o.v}>{o.l}</option>)}
-                      </select>
-                    </div>
-                    <div className="field">
-                      <label>Max replies per run</label>
-                      <select className="input" style={{ fontSize: '11px', padding: '4px 6px' }}
-                        value={settings.maxRepliesPerRun || 3}
-                        disabled={automationLocked}
-                        onChange={(e) => handleUpdateSettings({ maxRepliesPerRun: Number(e.target.value) })}>
-                        {[1, 2, 3, 5, 10].map((n) => <option key={n} value={n}>{n}</option>)}
-                      </select>
-                    </div>
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1.25fr 0.75fr', gap: '8px', marginTop: '8px' }}>
-                    <div className="field">
-                      <label>Reply mode</label>
-                      <button className="btn btn-sm" style={{
-                        width: '100%',
-                        justifyContent: 'center',
-                        background: settings.highValueReplyMode ? 'var(--primary-soft)' : 'var(--surface-2)',
-                        color: settings.highValueReplyMode ? 'var(--primary)' : 'var(--text-muted)',
-                        border: `1px solid ${settings.highValueReplyMode ? 'var(--primary-border)' : 'var(--border)'}`,
-                      }} disabled={automationLocked} onClick={() => handleUpdateSettings({ highValueReplyMode: !settings.highValueReplyMode })}>
-                        {settings.highValueReplyMode ? 'High-value only' : 'All mentions'}
-                      </button>
-                    </div>
-                    <div className="field">
-                      <label>Quality bar</label>
-                      <select className="input" style={{ fontSize: '11px', padding: '4px 6px' }}
-                        value={settings.minReplyValueScore ?? 0.58}
-                        disabled={automationLocked || !settings.highValueReplyMode}
-                        onChange={(e) => handleUpdateSettings({ minReplyValueScore: Number(e.target.value) })}>
-                        {[
-                          { v: 0.5, l: 'Loose' },
-                          { v: 0.58, l: 'Balanced' },
-                          { v: 0.68, l: 'Strict' },
-                          { v: 0.78, l: 'Elite' },
-                        ].map((o) => <option key={o.v} value={o.v}>{o.l}</option>)}
-                      </select>
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-
-            {/* Growth Loops */}
-            <div className="protocol-card" style={{ padding: '12px 14px' }}>
-              <div className="flex items-center justify-between" style={{ marginBottom: '8px' }}>
-                <div>
-                  <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', fontWeight: 600, color: 'var(--text)' }}>Growth helpers</p>
-                  <p style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-dim)' }}>
-                    Balance portfolio roles, surface opportunities, and draft follow-ups from momentum
-                  </p>
-                </div>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '8px' }}>
-                {[
-                  { key: 'portfolioOptimizerEnabled', label: 'Portfolio', on: settings.portfolioOptimizerEnabled !== false },
-                  { key: 'earlyVelocityFollowups', label: 'Follow-ups', on: settings.earlyVelocityFollowups !== false },
-                  { key: 'supervisedTrendDesk', label: 'Trend desk', on: settings.supervisedTrendDesk !== false },
-                  { key: 'relationshipQueueEnabled', label: 'Relationships', on: settings.relationshipQueueEnabled !== false },
-                ].map((item) => (
-                  <button
-                    key={item.key}
-                    className="btn btn-sm"
-                    style={{
-                      justifyContent: 'center',
-                      background: item.on ? 'var(--primary-soft)' : 'var(--surface-2)',
-                      color: item.on ? 'var(--primary)' : 'var(--text-muted)',
-                      border: `1px solid ${item.on ? 'var(--primary-border)' : 'var(--border)'}`,
-                    }}
-                    disabled={automationLocked}
-                    onClick={() => handleUpdateSettings({ [item.key]: !item.on } as Partial<ProtocolSettings>)}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-              <div className="field" style={{ marginTop: '8px' }}>
-                <label>Media test rate</label>
-                <select
-                  className="input"
-                  style={{ fontSize: '11px', padding: '4px 6px' }}
-                  value={settings.mediaExperimentRate ?? 15}
-                  disabled={automationLocked || settings.portfolioOptimizerEnabled === false}
-                  onChange={(e) => handleUpdateSettings({ mediaExperimentRate: Number(e.target.value) })}
-                >
-                  {[
-                    { v: 0, l: 'Off' },
-                    { v: 10, l: '10%' },
-                    { v: 15, l: '15%' },
-                    { v: 25, l: '25%' },
-                    { v: 35, l: '35%' },
-                    { v: 50, l: '50%' },
-                  ].map((option) => <option key={option.v} value={option.v}>{option.l}</option>)}
-                </select>
-              </div>
-            </div>
-
-            {/* Marketing Track — only for spokesperson accounts */}
-            {['antihunterai', 'clawfable'].includes(agentHandle.toLowerCase()) && (
-            <div className="protocol-card" style={{ padding: '12px 14px' }}>
-              <div className="flex items-center justify-between" style={{ marginBottom: settings.marketingEnabled ? '8px' : '0' }}>
-                <div className="flex items-center gap-3">
-                  <button className="btn btn-sm" style={{
-                    background: settings.marketingEnabled ? '#22c55e' : 'var(--surface-2)',
-                    color: settings.marketingEnabled ? '#fff' : 'var(--text-muted)',
-                    border: `1px solid ${settings.marketingEnabled ? '#22c55e' : 'var(--border)'}`,
-                    minWidth: '40px',
-                  }} onClick={() => handleUpdateSettings({ marketingEnabled: !settings.marketingEnabled })}>
-                    {settings.marketingEnabled ? 'On' : 'Off'}
-                  </button>
-                  <div>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', fontWeight: 600, color: 'var(--text)' }}>Marketing</p>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-dim)' }}>
-                      Auto-generate promotional tweets for clawfable.com
-                    </p>
-                  </div>
-                </div>
-              </div>
-              {settings.marketingEnabled && (
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '8px' }}>
-                  <div className="field"><label>Mix</label>
-                    <select className="input" style={{ fontSize: '11px', padding: '4px 6px' }}
-                      value={settings.marketingMix || 20}
-                      onChange={(e) => handleUpdateSettings({ marketingMix: Number(e.target.value) })}>
-                      {[10, 20, 30, 40, 50].map((n) => <option key={n} value={n}>{n}% promotional</option>)}
-                    </select>
-                  </div>
-                  <div className="field"><label>Role</label>
-                    <select className="input" style={{ fontSize: '11px', padding: '4px 6px' }}
-                      value={settings.marketingRole || 'product'}
-                      onChange={(e) => handleUpdateSettings({ marketingRole: e.target.value })}>
-                      <option value="ceo">CEO / Founder</option>
-                      <option value="service">Official Product</option>
-                      <option value="product">Product Evangelist</option>
-                    </select>
-                  </div>
-                </div>
-              )}
-            </div>
-            )}
-
             {/* Always-on jobs */}
             <div className="protocol-card" style={{ padding: '10px 14px', display: 'flex', gap: '12px' }}>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', fontWeight: 600, color: '#22c55e' }}>Always on</span>
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-dim)' }}>
-                Mention sync (every 10 min) · Self-learning (daily)
+                Generation worker (every 10 min) · Research &amp; learning refresh (hourly)
               </span>
             </div>
           </div>
@@ -1091,110 +815,6 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
                 ))}
               </div>
             )}
-          </div>
-        </div>
-      )}
-
-      {/* ─── Proactive Engagement ──────────────────────────────────────── */}
-      {settings && agentConnected && (
-        <div>
-          <div className="section-header">
-            <div className="section-title">
-              <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
-                <path d="M8 1l2.5 5H15l-4 3.5L12.5 15 8 11.5 3.5 15 5 9.5 1 6h4.5L8 1z" stroke="var(--primary)" strokeWidth="1.3" fill="none" />
-              </svg>
-              <h2>Audience growth</h2>
-            </div>
-          </div>
-          <div className="space-y-2" style={{ marginTop: '8px' }}>
-            {/* Proactive replies */}
-            <div className="protocol-card" style={{ padding: '10px 14px' }}>
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <button className="btn btn-sm" style={{
-                    background: 'var(--surface-2)',
-                    color: 'var(--text-muted)',
-                    border: '1px solid var(--border)',
-                    minWidth: '40px',
-                  }} disabled>
-                    Off
-                  </button>
-                  <div>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', fontWeight: 600, color: 'var(--text)' }}>Reply to outside threads</p>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-dim)' }}>
-                      API replies are disabled because X blocks arbitrary conversation replies. Use Engage for supervised replies.
-                    </p>
-                  </div>
-                </div>
-                <span className="learning-source-chip">API disabled</span>
-              </div>
-            </div>
-
-            {/* Proactive likes */}
-            <div className="protocol-card" style={{ padding: '10px 14px' }}>
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <button className="btn btn-sm" style={{
-                    background: 'var(--surface-2)',
-                    color: 'var(--text-muted)',
-                    border: '1px solid var(--border)',
-                    minWidth: '40px',
-                  }} disabled>
-                    Off
-                  </button>
-                  <div>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', fontWeight: 600, color: 'var(--text)' }}>Auto-like unavailable</p>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-dim)' }}>
-                      X blocks the API like endpoint for this app. Use supervised Engage likes through the browser companion.
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Auto-follow */}
-            <div className="protocol-card" style={{ padding: '10px 14px' }}>
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <button className="btn btn-sm" style={{
-                    background: settings.autoFollow ? '#22c55e' : 'var(--surface-2)',
-                    color: settings.autoFollow ? '#fff' : 'var(--text-muted)',
-                    border: `1px solid ${settings.autoFollow ? '#22c55e' : 'var(--border)'}`,
-                    minWidth: '40px',
-                  }} disabled={automationLocked} onClick={() => handleUpdateSettings({ autoFollow: !settings.autoFollow })}>
-                    {settings.autoFollow ? 'On' : 'Off'}
-                  </button>
-                  <div>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', fontWeight: 600, color: 'var(--text)' }}>Follow for better signals</p>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-dim)' }}>
-                      Follow relevant accounts for better trending data and inspiration (max 3/run)
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Agent shoutouts */}
-            <div className="protocol-card" style={{ padding: '10px 14px' }}>
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <button className="btn btn-sm" style={{
-                    background: settings.agentShoutouts ? '#22c55e' : 'var(--surface-2)',
-                    color: settings.agentShoutouts ? '#fff' : 'var(--text-muted)',
-                    border: `1px solid ${settings.agentShoutouts ? '#22c55e' : 'var(--border)'}`,
-                    minWidth: '40px',
-                  }} disabled={automationLocked} onClick={() => handleUpdateSettings({ agentShoutouts: !settings.agentShoutouts })}>
-                    {settings.agentShoutouts ? 'On' : 'Off'}
-                  </button>
-                  <div>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', fontWeight: 600, color: 'var(--text)' }}>Cross-promote agents</p>
-                    <p style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--text-dim)' }}>
-                      Cross-promote other Clawfable agents (~15% chance per queue refill)
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
           </div>
         </div>
       )}
@@ -1543,7 +1163,7 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
         {postLog.length === 0 ? (
           <div style={{ padding: '24px 16px', textAlign: 'center', background: 'var(--surface)', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border)' }}>
             <p style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-muted)', lineHeight: '1.7' }}>
-              No activity yet. Enable auto-posting or auto-replies, or run automation now.
+              No activity yet. Enable auto-posting or run automation now.
             </p>
           </div>
         ) : (
@@ -1552,9 +1172,7 @@ export function AutopilotTab({ agentId, initialData }: AutopilotTabProps) {
               const isPost = entry.action === 'posted' || (!entry.action && entry.xTweetId);
               const tagLabel = entry.source === 'cron' ? 'Cron' : entry.source === 'autopilot' ? 'Auto' : 'Manual';
               const tagColor = entry.action === 'posted' ? '#22c55e'
-                : entry.action === 'replied' ? '#3b82f6'
                 : entry.action === 'error' ? '#ef4444'
-                : entry.action === 'mentions_refreshed' ? '#3b82f6'
                 : entry.action === 'skipped' ? 'var(--text-dim)'
                 : isPost ? '#22c55e' : 'var(--text-dim)';
 

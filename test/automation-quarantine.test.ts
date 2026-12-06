@@ -24,16 +24,6 @@ describe('automation quarantine', () => {
     } as any);
     await updateProtocolSettings(agent.id, {
       enabled: true,
-      autoReply: true,
-      proactiveReplies: true,
-      proactiveLikes: true,
-      autoFollow: true,
-      agentShoutouts: true,
-      earlyVelocityFollowups: true,
-      supervisedTrendDesk: true,
-      relationshipQueueEnabled: true,
-      portfolioOptimizerEnabled: true,
-      marketingEnabled: true,
     });
     const generated = await createTweet({
       agentId: agent.id,
@@ -75,16 +65,6 @@ describe('automation quarantine', () => {
     expect(result).toEqual({ generatedQuarantined: 1, operatorDraftsReturned: 1 });
     expect(settings).toMatchObject({
       enabled: false,
-      autoReply: false,
-      proactiveReplies: false,
-      proactiveLikes: false,
-      autoFollow: false,
-      agentShoutouts: false,
-      earlyVelocityFollowups: false,
-      supervisedTrendDesk: false,
-      relationshipQueueEnabled: false,
-      portfolioOptimizerEnabled: false,
-      marketingEnabled: false,
     });
     expect(generatedAfter).toMatchObject({
       status: 'quarantined',
