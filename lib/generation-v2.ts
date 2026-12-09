@@ -64,15 +64,19 @@ import {
   usedVerifiedMentionHandles,
   type VerifiedEntityMention,
 } from './entity-mentions';
+import { createHash } from 'node:crypto';
 import {
   estimateAiUsageCostUsd,
   generateText,
-  getModelChainForTask, usesTournamentRouting,
+  getModelChainForTask,
+  resolveTournamentBlindCriticTarget,
+  usesTournamentRouting,
   hasTextGenerationProvider,
   PUBLISHING_V2_CONTROL_MODEL_STACK,
   PUBLISHING_V2_GPT_CONTROL_MODEL_STACK,
   PUBLISHING_V2_MODEL_STACK,
   PUBLISHING_V2_ASTRA_MODEL_STACK,
+  type AiProvider,
   type GenerateTextOptions,
   type GenerateTextResult,
 } from './ai';
@@ -7352,7 +7356,8 @@ function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleCon
       noveltyCoverage: assessment.dimensions.originality.score, riskPenalty: 0 } };
 }
 
-type ApprovedContender = Pick<DraftCandidate, 'id' | 'editorialDecision' | 'rewardPrediction' | 'scoreProvenance' | 'localPriorWeight' | 'globalPriorWeight'>;
+type ApprovedContender = Pick<DraftCandidate, 'id' | 'editorialDecision' | 'rewardPrediction' | 'scoreProvenance' | 'localPriorWeight' | 'globalPriorWeight'>
+  & { generationProvider?: string | null };
 
 /** Compare predicted outcomes within five points of the best eligible editorial score. */
 export function rankContinuousContenders<T>(entries: T[], editorial: (entry: T) => number, outcome: (entry: T) => number): T[] {
@@ -7376,17 +7381,38 @@ function compareApprovedContenders<T>(entries: T[], describe: (entry: T) => Appr
     if (!groups.has(row.critic)) groups.set(row.critic, []);
     groups.get(row.critic)!.push(row);
   }
+  const writerProviders = new Set(contenders.map(row => row.draft.generationProvider).filter(Boolean));
   let comparison: TournamentComparison | undefined;
-  if (tournament && groups.size > 1) {
+  if (tournament && groups.size === 1 && writerProviders.size > 1) {
+    comparison = {
+      method: 'blind_third_party_critic',
+      contenders: contenders.map(row => {
+        const breakout = row.measures[row.measures.length - 1];
+        return {
+          draftId: row.draft.id,
+          provider: row.decision.provider,
+          model: row.decision.model,
+          criticGroupSize: contenders.length,
+          rawEditorial: row.editorial,
+          adjustedEditorial: row.editorial,
+          rawBreakout: breakout,
+          adjustedBreakout: breakout,
+          rawOutcome: row.outcome,
+          adjustedOutcome: row.outcome,
+        };
+      }),
+    };
+  } else if (tournament && groups.size > 1 && [...groups.values()].every(group => group.length >= 2)) {
     comparison = { method: 'critic_mean_centering', contenders: [] };
     const means = (rows: typeof contenders) =>
       rows[0].measures.map((_, i) => rows.reduce((sum, row) => sum + row.measures[i], 0) / rows.length);
     const common = means(contenders);
     for (const group of groups.values()) {
       const center = means(group);
+      const shrinkage = group.length / (group.length + 2);
       for (const row of group) {
-        // The last measure is the weighted sum of the critic dimensions, before the explicit copy penalty.
-        const adjusted = row.measures.map((v, i) => v - center[i] + common[i]);
+        // Shrink each critic's offset toward zero by n/(n+2) so small groups do not over-correct.
+        const adjusted = row.measures.map((v, i) => v - shrinkage * (center[i] - common[i]));
         const adjustedBreakout = adjusted.pop()!;
         const rawBreakout = row.measures[row.measures.length - 1];
         const provenance = row.draft.scoreProvenance;
@@ -7434,28 +7460,44 @@ export function selectContinuousTournamentWinner(pool: RankedProtocolTweet[], mo
 }
 
 async function assessContinuousGroup(eligible: DraftEvaluation[], input: GenerateTweetBatchV2Input, calls: GenerationModelCallTrace[]) {
-  const first = eligible[0];
+  const writerProviders = [...new Set(
+    eligible.map(entry => entry.draft.generationProvider).filter((provider): provider is AiProvider => Boolean(provider)),
+  )];
+  const orderedEligible = usesTournamentRouting() && writerProviders.length > 1
+    ? [...eligible].sort((left, right) => (
+      createHash('sha256').update(`${left.draft.generationRunId}:${left.draft.id}`).digest('hex')
+        .localeCompare(createHash('sha256').update(`${right.draft.generationRunId}:${right.draft.id}`).digest('hex'))
+    ))
+    : eligible;
+  const first = orderedEligible[0];
   const supplied = (first.brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext ?? input.originalEditorialContext;
   if (!supplied) throw new Error('original_editorial_context_required');
   const context = first.idea.contentMode && first.idea.contentMode !== supplied.contentMode
     ? contextForOriginalMode(supplied, first.idea.contentMode) : supplied;
   const chain = getModelChainForTask('copy_judgment', input.modelStack);
-  const critic = usesTournamentRouting() ? chain.find(target => target.provider !== first.draft.generationProvider) : undefined;
+  const independentChain = usesTournamentRouting() && writerProviders.length > 0
+    ? chain.filter(target => !writerProviders.includes(target.provider))
+    : chain;
+  if (usesTournamentRouting() && writerProviders.length > 0 && independentChain.length === 0) {
+    throw new Error('copy_judgment_failed');
+  }
+  const critic = usesTournamentRouting() ? independentChain[0] : undefined;
   const model = (critic || chain[0])?.model;
   if (!model) throw new Error('copy_judgment_failed');
   const repetitionContext = input.originalRepetitionContext;
-  const assessmentContext = originalAssessmentContext(context, first, repetitionContext, eligible.map(entry => entry.draft));
+  const assessmentContext = originalAssessmentContext(context, first, repetitionContext, orderedEligible.map(entry => entry.draft));
   const request = editorialAssessmentRequest({ stage: 'final', context,
-    variants: eligible.map(entry => ({ id: entry.draft.id, content: entry.draft.content })), model, assessmentContext });
+    variants: orderedEligible.map(entry => ({ id: entry.draft.id, content: entry.draft.content })), model, assessmentContext });
   const repetitionGuidance = repetitionContext ? `\nFor every candidate, return repetition: {verdict: fresh|repeat|uncertain, matchedTweetIds: [], explanation: string}. Compare its underlying judgment and consequence against repetitionContext.comparators, including paraphrases with different words. Shared topics alone are not the same take. List every supplied prior ID expressing the same core take. A new company wrapper, example, housing expense or synonym does not make the same conclusion fresh. Fresh requires no same-core matches. A repeat needs at least one matched reuseEligible proven winner. List all same-core matches: the server checks every match and its latest family publication for spacing, deleted status and queue reservations. Other returns need not themselves become viral again. The server verifies the winner’s mature measured performance and return capacity. Missing performance is not proof of virality. Otherwise mark substantive_duplicate regardless of a high editorial score. Uncertain comparison cannot authorize publication. Comparators supply no facts, experience or permission to copy wording. A returning take must still satisfy the current evidence and owner restrictions.` : '';
   const system = `${request.system}\nAssess whether each variant is worthwhile, naturally on voice and ready to publish. Return each supplied id exactly once. ${ORIGINAL_EDITORIAL_CRITIC_VERSION}.${repetitionGuidance}`;
   const requestKey = editorialHash([system, request.prompt, model]);
-  const result = await input.originalModelCall!('copy_judgment', { task: 'copy_judgment', modelStack: input.modelStack, ...(critic ? { modelChain: [critic] } : {}),
-    system, prompt: request.prompt, openAiReasoningEffort: 'medium', maxTokens: 2200, timeoutMs: 90_000,
+  const result = await input.originalModelCall!('copy_judgment', { task: 'copy_judgment', modelStack: input.modelStack,
+    ...(usesTournamentRouting() && writerProviders.length > 0 ? { modelChain: independentChain, excludeProviders: writerProviders } : critic ? { modelChain: [critic] } : {}),
+    system, prompt: request.prompt, openAiReasoningEffort: 'medium', maxTokens: orderedEligible.length > 3 ? 3600 : 2200, timeoutMs: 90_000,
     jsonSchema: { type: 'object', additionalProperties: false, required: ['assessments'], properties: {
-      assessments: { type: 'array', minItems: eligible.length, maxItems: eligible.length,
+      assessments: { type: 'array', minItems: orderedEligible.length, maxItems: orderedEligible.length,
         items: { type: 'object', additionalProperties: false, required: ['id', 'assessment', ...(repetitionContext ? ['repetition'] : [])],
-          properties: { id: { type: 'string', enum: eligible.map(entry => entry.draft.id) }, assessment: EDITORIAL_ASSESSMENT_SCHEMA,
+          properties: { id: { type: 'string', enum: orderedEligible.map(entry => entry.draft.id) }, assessment: EDITORIAL_ASSESSMENT_SCHEMA,
             ...(repetitionContext ? { repetition: { type: 'object', additionalProperties: false,
               required: ['verdict', 'matchedTweetIds', 'explanation'], properties: {
                 verdict: { type: 'string', enum: ['fresh', 'repeat', 'uncertain'] },
@@ -7465,17 +7507,20 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
               } } } : {}) } } },
     } },
   }, calls);
+  if (usesTournamentRouting() && writerProviders.includes(result.provider)) {
+    throw new Error('copy_judgment_failed');
+  }
   const judgedModel = usesTournamentRouting() ? result.providerModel || result.model : result.model;
   const raw = parseJsonRoot(result.text)?.assessments;
-  const complete = Array.isArray(raw) && raw.length === eligible.length
-    && eligible.every(entry => raw.filter(row => row?.id === entry.draft.id).length === 1);
-  const assessments = eligible.map(entry => {
+  const complete = Array.isArray(raw) && raw.length === orderedEligible.length
+    && orderedEligible.every(entry => raw.filter(row => row?.id === entry.draft.id).length === 1);
+  const assessments = orderedEligible.map(entry => {
     const row = complete ? raw.find(row => row.id === entry.draft.id) : null;
     return { entry, assessment: parseEditorialAssessment(row?.assessment),
       repetition: repetitionContext ? parseOriginalRepetitionAssessment(row?.repetition) : null };
   });
   if (assessments.some(row => !row.assessment || repetitionContext && !row.repetition)) {
-    for (const entry of eligible) {
+    for (const entry of orderedEligible) {
       entry.draft.status = 'pending_assessment'; entry.draft.failureCategory = 'malformed_assessment';
       entry.draft.rejectionCodes = ['malformed_copy_judgment'];
     }
@@ -7515,9 +7560,19 @@ export async function qualifyContinuousOriginalDrafts({ evaluations, input, call
 }): Promise<RankedProtocolTweet[]> {
   if (input.agentId !== '13' || !input.originalModelCall || input.originalEditorialPolicy !== ORIGINAL_EDITORIAL_POLICY_VERSION)
     throw new Error('original_editorial_context_required');
+  const active = evaluations.filter(row => row.draft.status !== 'rejected');
+  const distinctIdeas = new Set(active.map(row => `${row.brief.id}:${row.idea.id}`));
+  const writerProviders = [...new Set(
+    active.map(row => row.draft.generationProvider).filter((provider): provider is AiProvider => Boolean(provider)),
+  )];
+  const blindCritic = usesTournamentRouting() && distinctIdeas.size === 1 && writerProviders.length > 1
+    ? resolveTournamentBlindCriticTarget(writerProviders)
+    : null;
   const groups = new Map<string, DraftEvaluation[]>();
-  for (const entry of evaluations.filter(row => row.draft.status !== 'rejected')) {
-    const key = JSON.stringify([entry.brief.id, entry.idea.id, usesTournamentRouting() ? entry.draft.generationProvider : null]);
+  for (const entry of active) {
+    const key = blindCritic
+      ? JSON.stringify([entry.brief.id, entry.idea.id, 'blind_shootout'])
+      : JSON.stringify([entry.brief.id, entry.idea.id, usesTournamentRouting() ? entry.draft.generationProvider : null]);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(entry);
   }

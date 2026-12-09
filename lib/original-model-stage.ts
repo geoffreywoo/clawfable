@@ -30,10 +30,11 @@ export function originalModelRequestKey(stage: Stage, options: OriginalModelOpti
   return `call:${stage}:${jobFingerprint({
     version: 'original-model-stage-1', stage, request,
     routing: {
-      taskChain: getModelChainForTask(stage, options.modelStack),
+      taskChain: options.modelChain?.length ? options.modelChain : getModelChainForTask(stage, options.modelStack),
       modelPolicy: activeAiModelPolicy(),
       globalReasoning: process.env.OPENAI_REASONING_EFFORT || '',
       taskReasoning: process.env[`OPENAI_REASONING_EFFORT_${stage.toUpperCase()}`] || '',
+      geminiThinking: process.env.GEMINI_THINKING_LEVEL || '',
     },
   })}`;
 }

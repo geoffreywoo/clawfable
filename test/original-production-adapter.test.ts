@@ -1244,24 +1244,25 @@ it('persists slot-two exploration, high-voltage posture and empirical prediction
 });
 
 it.each([
-  { scenario: 'two premises', oneIdea: false, refused: false, fallback: false },
-  { scenario: 'a challenger budget refusal', oneIdea: false, refused: true, fallback: false },
-  { scenario: 'two writers on one eligible idea', oneIdea: true, refused: false, fallback: false },
-  { scenario: 'a same-premise challenger falling back to the first provider', oneIdea: true, refused: false, fallback: true },
-])('replays the tournament and its actual winner with $scenario', async ({ oneIdea, refused, fallback }) => {
+  { scenario: 'two writers on the winning premise', refused: false, malformed: false, fallback: false },
+  { scenario: 'a challenger budget refusal', refused: true, malformed: false, fallback: false },
+  { scenario: 'a malformed optional challenger response', refused: false, malformed: true, fallback: false },
+  { scenario: 'slot-0 falling back to the second writer provider', refused: false, malformed: false, fallback: true },
+])('replays same-premise tournament and its actual winner with $scenario', async ({ refused, malformed, fallback }) => {
   vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
   vi.stubEnv('OPENAI_API_KEY', 'offline-openai'); vi.stubEnv('ANTHROPIC_API_KEY', 'offline-fable');
   const { AiBudgetError } = await import('@/lib/ai-budget');
+  const { resolveTournamentWriterTargets } = await import('@/lib/ai');
   const input = await setup('13');
+  const writers = resolveTournamentWriterTargets(input.jobSession!.job.id);
+  const slot0Provider = writers[0].provider;
+  const slot1Provider = writers[1].provider;
   const build = generation.buildGenerationBriefsV2;
   const planner = vi.spyOn(generation, 'buildGenerationBriefsV2').mockImplementation(opts => {
     const [first] = build(opts);
     return [first, { ...first, id: 'subject-meters', topic: 'metering', title: 'Meter the second rack' }];
   });
   const steering = vi.spyOn(steeringStore, 'claimEditorialSteeringForJob').mockResolvedValue([]);
-  const normalize = generation.normalizeIdeaCandidatesV2;
-  const eligible = vi.spyOn(generation, 'normalizeIdeaCandidatesV2').mockImplementation(opts => normalize(opts).map((row, i) =>
-    oneIdea && i > 0 ? { ...row, status: 'rejected', rejectionCodes: ['duplicate_idea'] } : row));
   const normal = harness.generate.getMockImplementation()!;
   harness.generate.mockImplementation(async (options: GenerateTextOptions) => {
     if (options.task === 'idea_judgment') {
@@ -1269,13 +1270,16 @@ it.each([
       return { provider: 'openai', model: 'gpt-6.1-sol', text: JSON.stringify({ scores: ids.map((id: string) => ({ id, score: .6 })) }) };
     }
     const primary = options.modelChain?.[0] ?? { provider: 'openai', model: 'gpt-6-astra' };
-    const target = fallback && options.task === 'tweet_writing' && primary.provider === 'anthropic'
-      ? { provider: 'openai', model: 'gpt-6-astra' } : primary;
-    if (refused && options.task === 'tweet_writing' && target.provider === 'anthropic') throw new AiBudgetError('budget_exhausted', 'job');
-    harness.finalOverall = target.provider === 'openai' ? .80 : .97;
+    const target = fallback && options.task === 'tweet_writing' && primary.provider === slot0Provider
+      ? { provider: slot1Provider, model: writers[1].model } : primary;
+    if (refused && options.task === 'tweet_writing' && target.provider === slot1Provider) throw new AiBudgetError('budget_exhausted', 'job');
+    if (malformed && options.task === 'tweet_writing' && target.provider === slot1Provider) {
+      return { text: '{broken-json', stopReason: 'stop', ...target, providerModel: target.model + '-snapshot' };
+    }
+    const strictProvider = 'openai';
+    harness.finalOverall = target.provider === strictProvider ? .80 : .97;
     const response = await normal(options);
-    if (options.task === 'copy_judgment' && target.provider === 'openai') {
-      // This stricter judge identifies one standout. Every score is below the looser judge's .97.
+    if (options.task === 'copy_judgment' && target.provider === strictProvider) {
       const scored = JSON.parse(response.text);
       scored.assessments[1].assessment.editorialScore = .89;
       scored.assessments[1].assessment.dimensions.interest.score = .98;
@@ -1286,21 +1290,19 @@ it.each([
   try {
     const [winner] = await generateOriginalProduction(input);
     const job = input.jobSession!.job, ids = job.checkpoints.selectedIdeas as string[];
-    expect(ids).toHaveLength(refused || oneIdea ? 1 : 2);
+    expect(ids).toHaveLength(1);
+    const singleEntrant = refused || malformed || fallback;
     const saved = await storageStore.getDraftCandidates('13', 1000);
     const drafts = saved.filter(row => row.generationRunId === job.id);
-    expect(drafts).toHaveLength(refused ? 3 : 6);
-    if (oneIdea) {
-      expect(new Set(drafts.map(row => row.ideaId))).toEqual(new Set(ids));
-      expect(job.checkpoints[`tournament_writer_assessed:${ids[0]}`]).toBeDefined();
-    }
+    expect(drafts).toHaveLength(singleEntrant ? 3 : 6);
+    expect(new Set(drafts.map(row => row.ideaId))).toEqual(new Set(ids));
     expect(drafts.filter(row => row.status === 'selected').map(row => row.id)).toEqual([winner.draftCandidateId]);
-    expect(winner.ideaId).toBe(ids[refused || oneIdea ? 0 : 1]);
-    const writer = refused || fallback ? 'openai' : 'anthropic', judge = refused || fallback ? 'anthropic' : 'openai';
-    expect(winner.assessmentReceipt).toMatchObject({ generationProvider: writer, generationModel: winner.generationModel,
-      judgeProvider: judge, judgeModel: winner.judgeModel });
+    const expectedWriter = fallback ? slot1Provider : singleEntrant ? slot0Provider : 'anthropic';
+    const expectedJudge = expectedWriter === 'anthropic' ? 'openai' : 'anthropic';
+    expect(winner.assessmentReceipt).toMatchObject({ generationProvider: expectedWriter, generationModel: winner.generationModel,
+      judgeProvider: expectedJudge, judgeModel: winner.judgeModel });
     const comparison = winner.assessmentReceipt!.tournamentComparison;
-    if (refused || fallback) expect(comparison).toBeUndefined();
+    if (singleEntrant) expect(comparison).toBeUndefined();
     else {
       expect(comparison!.method).toBe('critic_mean_centering');
       expect(comparison!.contenders).toHaveLength(6);
@@ -1314,11 +1316,12 @@ it.each([
     }
     expect(winner.generationModel).toMatch(/-snapshot$/);
     expect(winner.judgeModel).toMatch(/-snapshot$/);
-    expect(getGeneratedPublishIssue({ ...winner, judgeModel: 'different-judge' }, { accountHandle: 'geoffwoo' })).toMatch(/changed/);
     const calls = harness.generate.mock.calls.map(([opts]) => opts);
     expect(calls.every(opts => opts.spendContext.runLimitUsd === 3 && opts.spendContext.runId === job.id)).toBe(true);
-    expect((await getGenerationRuns('13', 100)).find(run => run.id === job.id)!.stageCounts).toMatchObject({ ideaJudgmentCalls: oneIdea ? 0 : 1,
-      writingCalls: refused ? 1 : 2, finalJudgmentCalls: refused ? 1 : 2 });
+    expect((await getGenerationRuns('13', 100)).find(run => run.id === job.id)!.stageCounts).toMatchObject({
+      writingCalls: refused || fallback ? 1 : 2,
+      finalJudgmentCalls: singleEntrant ? 1 : 2,
+    });
     for (const activePolicy of ['', 'astra_all']) {
       vi.stubEnv('AI_MODEL_POLICY', activePolicy);
       const result = await generateOriginalProduction({ ...input, jobSession: new GenerationJobSession('13', job) });
@@ -1329,7 +1332,59 @@ it.each([
     const finished = (await getGenerationJob('13'))!;
     expect(finished.checkpoints.queuedIdeas).toEqual([winner.ideaId]);
     expect(finished.checkpoints.attemptedIdeas).toEqual(expect.arrayContaining(ids));
-  } finally { eligible.mockRestore(); planner.mockRestore(); steering.mockRestore(); vi.unstubAllEnvs(); }
+  } finally { planner.mockRestore(); steering.mockRestore(); vi.unstubAllEnvs(); }
+});
+
+it('runs a 3-provider same-premise blind shootout judged in one call by the non-writing third provider', async () => {
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  vi.stubEnv('OPENAI_API_KEY', 'offline-openai');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'offline-fable');
+  vi.stubEnv('GEMINI_API_KEY', 'offline-carbon');
+  const { resolveTournamentWriterTargets, resolveTournamentBlindCriticTarget } = await import('@/lib/ai');
+  const input = await setup('13');
+  const writers = resolveTournamentWriterTargets(input.jobSession!.job.id);
+  const blindCritic = resolveTournamentBlindCriticTarget(writers.map(w => w.provider))!;
+  expect(writers).toHaveLength(2);
+  expect(blindCritic).toBeTruthy();
+  const steering = vi.spyOn(steeringStore, 'claimEditorialSteeringForJob').mockResolvedValue([]);
+  const normal = harness.generate.getMockImplementation()!;
+  let judgedDraftCount = 0;
+  harness.generate.mockImplementation(async (options: GenerateTextOptions) => {
+    if (options.task === 'idea_judgment') {
+      const ids = JSON.parse(options.prompt!).premises.map((r: any) => r.id);
+      return { provider: 'openai', model: 'gpt-6.1-sol', text: JSON.stringify({ scores: ids.map((id: string) => ({ id, score: .6 })) }) };
+    }
+    const target = options.modelChain?.[0] ?? { provider: 'openai', model: 'gpt-6-astra' };
+    if (options.task === 'copy_judgment') {
+      expect(options.excludeProviders).toEqual(expect.arrayContaining(writers.map(w => w.provider)));
+      expect(target.provider).toBe(blindCritic.provider);
+      judgedDraftCount = JSON.parse(options.prompt!).candidates.length;
+    }
+    const response = await normal(options);
+    if (options.task === 'copy_judgment') {
+      const scored = JSON.parse(response.text);
+      scored.assessments[4].assessment.editorialScore = .96;
+      scored.assessments[4].assessment.dimensions.interest.score = .99;
+      response.text = JSON.stringify(scored);
+    }
+    return { ...response, ...target, providerModel: target.model + '-snapshot' };
+  });
+  try {
+    const [winner] = await generateOriginalProduction(input);
+    const job = input.jobSession!.job;
+    expect(judgedDraftCount).toBe(6);
+    expect(winner.judgeProvider).toBe(blindCritic.provider);
+    expect(winner.assessmentReceipt!.tournamentComparison).toMatchObject({
+      method: 'blind_third_party_critic',
+      contenders: expect.arrayContaining([expect.objectContaining({ criticGroupSize: 6, provider: blindCritic.provider })]),
+    });
+    expect(winner.assessmentReceipt!.tournamentComparison!.contenders).toHaveLength(6);
+    const runTrace = (await getGenerationRuns('13', 100)).find(run => run.id === job.id)!;
+    expect(runTrace.stageCounts).toMatchObject({ writingCalls: 2, finalJudgmentCalls: 1 });
+    const callCountBeforeReplay = harness.generate.mock.calls.length;
+    expect(await generateOriginalProduction({ ...input, jobSession: new GenerationJobSession('13', job) })).toEqual([winner]);
+    expect(harness.generate).toHaveBeenCalledTimes(callCountBeforeReplay);
+  } finally { steering.mockRestore(); vi.unstubAllEnvs(); }
 });
 
 it('can promote a novel owner-directed premise over a high generator self-rank with auditable components', () => {

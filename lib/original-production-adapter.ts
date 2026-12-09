@@ -1,4 +1,12 @@
-import { activeAiModelPolicy, resolveTournamentWriterTargets, TOURNAMENT_ROUTING_POLICY, usesTournamentRouting, withOriginalModelPolicy, type AiModelTarget } from './ai';
+import {
+  activeAiModelPolicy,
+  resolveTournamentIdeationTargets,
+  resolveTournamentWriterTargets,
+  TOURNAMENT_ROUTING_POLICY,
+  usesTournamentRouting,
+  withOriginalModelPolicy,
+  type AiModelTarget,
+} from './ai';
 import { textCalibratorSignals } from './outcome-calibrator';
 import type { TweetPerformance } from './types';
 import { loadEditorialPerformance, observedEditorialExamples, editorialExamplesForTopic } from './editorial-performance';
@@ -287,7 +295,31 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         ideas_ready: recoveredIdeas, ...paidDrafts, paidRecoveryIdeaIds: recoveryIds, paidRecoveryPolicy: job.policy,
         [ORIGINAL_PAID_RECOVERY_KEY]: { ...recovery, excludedIdeaIds: [...excluded] } } }));
     }
+    const ideationTargets = tournament
+      ? await session.checkpoint('tournament_ideation_targets', async () => resolveTournamentIdeationTargets(runId))
+      : [];
     const writers = tournament ? await session.checkpoint('tournament_writer_targets', async () => resolveTournamentWriterTargets(runId)) : [];
+    const loadRepetitionContextForAssessment = async (
+      idea: IdeaCandidate,
+      subject: Subject,
+      evaluations: DraftEvaluation[],
+      repetitionKey: string,
+    ) => {
+      if (!continuous || legacyPendingJudgmentIdea === idea.id) return undefined;
+      return session.checkpoint(repetitionKey, async () => {
+        // Paid generation can outlive a request-scoped history read. Only
+        // a new comparison checkpoint refreshes; retries reuse its bytes.
+        resetReadCache();
+        const [tweets, performance] = await Promise.all([
+          getTweets(input.agentId), loadEditorialPerformance(input.agentId),
+        ]);
+        return buildOriginalRepetitionContext({
+          tweets, performance, agentId: input.agentId, priorWinningPostId: subject.priorWinningPostId,
+          query: [idea.publicMove || idea.claim, ...evaluations.map(entry => entry.draft.content)].join('\n'),
+          now: Date.now(), viralLikesThreshold: input.analysis?.engagementPatterns?.viralThreshold,
+        });
+      });
+    };
     const result = await runOriginalProduction<Subject, DraftEvaluation>({ session, deps: {
       tournamentWriters: writers,
       loadSubjects: async () => {
@@ -339,8 +371,15 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         const prompt = buildOriginalIdeationPrompt(subjects.map(subject => ({
           briefId: subject.id, context: subject.editorialContext, ideaCues: originalIdeaCues(subject),
         })));
-        const response = await call('idea_generation', { ...prompt, modelStack: input.modelStack,
-          openAiReasoningEffort: 'medium', timeoutMs: 120_000, maxTokens: 2200, temperature: .8 });
+        const response = await call('idea_generation', {
+          ...prompt,
+          ...(ideationTargets.length ? { modelChain: ideationTargets } : {}),
+          modelStack: input.modelStack,
+          openAiReasoningEffort: 'medium',
+          timeoutMs: 120_000,
+          maxTokens: 2200,
+          temperature: .8,
+        });
         const raw = parseArray(response.text, 'ideas');
         if (!Array.isArray(raw) || raw.length !== subjects.length * 3
           || subjects.some(s => raw.filter(i => i.briefId === s.id && s.subjectPacket!.permittedModes.includes(i.contentMode) && Array.isArray(i.evidenceIds) && i.evidenceIds.every(id => s.sourceDocumentIds.includes(id))).length !== 3)) throw new Error('malformed_output');
@@ -404,20 +443,33 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         const originalEditorialContext = contextForOriginalMode(subject.editorialContext, idea.contentMode || subject.editorialContext.contentMode);
         const samePremiseWriter = slot === 1 && session.job.checkpoints[`tournament:${idea.id}`] === idea.id;
         const repetitionKey = `repetition_context:${idea.id}${samePremiseWriter ? ':second_writer' : ''}`;
-        const originalRepetitionContext = !continuous || legacyPendingJudgmentIdea === idea.id ? undefined
-          : await session.checkpoint(repetitionKey, async () => {
-            // Paid generation can outlive a request-scoped history read. Only
-            // a new comparison checkpoint refreshes; retries reuse its bytes.
-            resetReadCache();
-            const [tweets, performance] = await Promise.all([
-              getTweets(input.agentId), loadEditorialPerformance(input.agentId),
-            ]);
-            return buildOriginalRepetitionContext({ tweets, performance, agentId: input.agentId, priorWinningPostId: subject.priorWinningPostId,
-              query: [idea.publicMove || idea.claim, ...evaluations.map(entry => entry.draft.content)].join('\n'), now: Date.now(),
-              viralLikesThreshold: input.analysis?.engagementPatterns?.viralThreshold });
-          });
+        const originalRepetitionContext = await loadRepetitionContextForAssessment(idea, subject, evaluations, repetitionKey);
         const selected = await qualifyOriginalDrafts({ evaluations, input: { ...assessmentInput, originalEditorialContext, includeTournamentReserves: includeReserves,
           ...(originalRepetitionContext ? { originalRepetitionContext } : {}) }, calls: [], blocks });
+        if (evaluations.some(e => e.draft.rejectionCodes.includes('malformed_copy_judgment'))) throw new Error('malformed_output');
+        if (evaluations.some(e => e.draft.rejectionCodes.includes('copy_judge_unavailable'))) throw new Error('copy_judgment_failed');
+        return selected;
+      },
+      assessBlindTournament: async (evaluations, idea, subjects) => {
+        const subject = subjects.find(row => row.id === idea.briefId)!;
+        const originalEditorialContext = contextForOriginalMode(subject.editorialContext, idea.contentMode || subject.editorialContext.contentMode);
+        const originalRepetitionContext = await loadRepetitionContextForAssessment(
+          idea,
+          subject,
+          evaluations,
+          `repetition_context:${idea.id}`,
+        );
+        const selected = await qualifyOriginalDrafts({
+          evaluations,
+          input: {
+            ...assessmentInput,
+            originalEditorialContext,
+            includeTournamentReserves: true,
+            ...(originalRepetitionContext ? { originalRepetitionContext } : {}),
+          },
+          calls: [],
+          blocks,
+        });
         if (evaluations.some(e => e.draft.rejectionCodes.includes('malformed_copy_judgment'))) throw new Error('malformed_output');
         if (evaluations.some(e => e.draft.rejectionCodes.includes('copy_judge_unavailable'))) throw new Error('copy_judgment_failed');
         return selected;

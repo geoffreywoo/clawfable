@@ -1448,8 +1448,14 @@ describe('Google Gemini 4 Carbon third tournament arm', () => {
     }
   });
 
-  it('rotates deterministic writer pairs when all 3 providers are configured and includes Gemini in tournament chains', async () => {
-    const { getModelChainForTask, resolveTournamentWriterTargets, TOURNAMENT_ROUTING_POLICY } = await loadDefaultRouter();
+  it('rotates deterministic writer pairs and ideation targets across all 3 providers, enforces Google finishReason, excludes providers, and advances replays', async () => {
+    const {
+      getModelChainForTask,
+      resolveTournamentWriterTargets,
+      resolveTournamentIdeationTargets,
+      resolveTournamentBlindCriticTarget,
+      TOURNAMENT_ROUTING_POLICY,
+    } = await loadDefaultRouter();
     process.env.AI_MODEL_POLICY = TOURNAMENT_ROUTING_POLICY;
     process.env.OPENAI_API_KEY = 'oai';
     process.env.ANTHROPIC_API_KEY = 'ant';
@@ -1460,24 +1466,126 @@ describe('Google Gemini 4 Carbon third tournament arm', () => {
     expect(getModelChainForTask('idea_judgment').map(t => t.model)).toEqual(['gpt-6.1-sol', 'gemini-4-carbon', 'gpt-6-astra', 'claude-fable-5']);
 
     const seenPairs = new Set<string>();
-    for (let i = 0; i < 30; i++) {
+    const seenIdeators = new Set<string>();
+    for (let i = 0; i < 40; i++) {
       const targets = resolveTournamentWriterTargets(`run-${i}`);
       expect(targets).toHaveLength(2);
       seenPairs.add(targets.map(t => t.model).join(','));
+      const ideators = resolveTournamentIdeationTargets(`run-${i}`);
+      expect(ideators).toHaveLength(3);
+      seenIdeators.add(ideators[0].model);
     }
     expect(seenPairs).toEqual(new Set([
       'gpt-6-astra,gemini-4-carbon',
+      'gemini-4-carbon,gpt-6-astra',
       'claude-fable-5,gemini-4-carbon',
+      'gemini-4-carbon,claude-fable-5',
       'gpt-6-astra,claude-fable-5',
+      'claude-fable-5,gpt-6-astra',
     ]));
+    expect(seenIdeators).toEqual(new Set(['gpt-6-astra', 'claude-fable-5', 'gemini-4-carbon']));
     expect(resolveTournamentWriterTargets('run-stable')).toEqual(resolveTournamentWriterTargets('run-stable'));
+    expect(resolveTournamentBlindCriticTarget(['openai', 'google'])?.provider).toBe('anthropic');
+    expect(resolveTournamentBlindCriticTarget(['anthropic', 'google'])?.provider).toBe('openai');
+    expect(resolveTournamentBlindCriticTarget(['openai', 'anthropic'])?.provider).toBe('google');
 
     delete process.env.ANTHROPIC_API_KEY;
-    expect(resolveTournamentWriterTargets('any').map(t => t.model)).toEqual(['gpt-6-astra', 'gemini-4-carbon']);
+    expect(resolveTournamentWriterTargets().map(t => t.model)).toEqual(['gpt-6-astra', 'gemini-4-carbon']);
+    expect(resolveTournamentBlindCriticTarget(['openai', 'google'])).toBeNull();
 
     const { estimateAiUsageCostUsd } = await import('@/lib/ai-pricing');
     expect(estimateAiUsageCostUsd('gemini-4-carbon', 1_000_000, 1_000_000)).toBe(24);
     expect(estimateAiUsageCostUsd('gemini-4-carbon', 300_000, 0)).toBe(1.2);
     expect(estimateAiUsageCostUsd('gemini-4-neon', 1_000_000, 1_000_000)).toBe(18);
+  });
+
+  it('rejects Google responses with missing or non-STOP finishReason and skips already-tried replay models', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: '{"partial":true}' }] } }],
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+    }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const openai = vi.fn().mockResolvedValue({ status: 'completed', output_text: '{"ok":"openai_fallback"}', usage: { input_tokens: 10, output_tokens: 5 } });
+    const anthropic = vi.fn().mockResolvedValue({ content: [{ type: 'text', text: '{"ok":"excluded_skipped"}' }], stop_reason: 'end_turn' });
+    const ai = await loadGeneratorWithAiMocks(openai, anthropic);
+    process.env.GEMINI_API_KEY = 'gem';
+    process.env.AI_MODEL_POLICY = 'tournament_v1';
+
+    const missingFinish = await ai.generateText({
+      task: 'copy_judgment',
+      modelChain: [
+        { provider: 'google', model: 'gemini-4-carbon' },
+        { provider: 'anthropic', model: 'claude-fable-5' },
+        { provider: 'openai', model: 'gpt-6-astra' },
+      ],
+      excludeProviders: ['anthropic'],
+      system: 'Judge.',
+      prompt: 'Drafts.',
+      maxTokens: 1000,
+    });
+    expect(missingFinish.provider).toBe('openai');
+    expect(missingFinish.fallbackAttempts?.[0]).toMatchObject({ provider: 'google', reason: 'incomplete', stopReason: 'incomplete' });
+    expect(anthropic).not.toHaveBeenCalled();
+
+    const { mutateAiOperationalState } = await import('@/lib/kv-storage');
+    await mutateAiOperationalState('replay-agent', 'spend', () => ({
+      value: {
+        version: 'account-budget-1',
+        day: '2026-12-08',
+        attempts: {
+          att1: {
+            id: 'att1',
+            runId: 'run-replay-1',
+            requestKey: 'stage-key-1',
+            operation: 'generation',
+            provider: 'openai',
+            model: 'gpt-6-astra',
+            reservedUsd: 0.5,
+            observedUsd: 0.2,
+            state: 'settled',
+            reason: 'incomplete',
+            createdAt: '2026-12-08T10:00:00Z',
+            day: '2026-12-08',
+          },
+          att2: {
+            id: 'att2',
+            runId: 'run-replay-1',
+            requestKey: 'stage-key-1',
+            operation: 'generation',
+            provider: 'anthropic',
+            model: 'claude-fable-5',
+            reservedUsd: 0.5,
+            observedUsd: 0.2,
+            state: 'settled',
+            reason: 'incomplete',
+            createdAt: '2026-12-08T10:00:10Z',
+            day: '2026-12-08',
+          },
+        },
+      },
+      result: undefined,
+    }));
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"ok":"carbon_won_on_replay"}' }] } }],
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+    }), { status: 200 }));
+    openai.mockClear();
+    anthropic.mockClear();
+    const replayed = await ai.generateText({
+      task: 'idea_generation',
+      modelChain: [
+        { provider: 'openai', model: 'gpt-6-astra' },
+        { provider: 'anthropic', model: 'claude-fable-5' },
+        { provider: 'google', model: 'gemini-4-carbon' },
+      ],
+      system: 'Ideate.',
+      prompt: 'Topic.',
+      maxTokens: 1000,
+      spendContext: { agentId: 'replay-agent', operation: 'generation', runId: 'run-replay-1', requestKey: 'stage-key-1', runLimitUsd: 3 },
+    });
+    expect(replayed.provider).toBe('google');
+    expect(replayed.text).toBe('{"ok":"carbon_won_on_replay"}');
+    expect(openai).not.toHaveBeenCalled();
+    expect(anthropic).not.toHaveBeenCalled();
   });
 });

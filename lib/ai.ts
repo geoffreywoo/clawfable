@@ -49,6 +49,7 @@ export interface GenerateTextOptions {
   messages?: AiMessage[];
   task?: AiTask;
   modelChain?: AiModelTarget[];
+  excludeProviders?: AiProvider[];
   maxTokens: number;
   temperature?: number;
   jsonSchema?: Record<string, unknown>;
@@ -192,18 +193,47 @@ function getGeminiApiKey(): string | null {
   return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null;
 }
 
-/** Capacity for distinct writer slots. Rotates pairs deterministically when 3 providers are configured. */
+/** Rotate ideation across all configured frontier providers so premise supply is not single-provider bottlenecked. */
+export function resolveTournamentIdeationTargets(seed?: string): AiModelTarget[] {
+  if (!usesTournamentRouting()) return [];
+  const configured = [OAI_ASTRA, CLAUDE_FABLE, GOOGLE_CARBON].filter(target => isProviderConfigured(target.provider));
+  if (configured.length <= 1) return configured;
+  const offset = seed ? createHash('sha256').update(`${seed}:ideation`).digest()[0] % configured.length : 0;
+  return [...configured.slice(offset), ...configured.slice(0, offset)];
+}
+
+/** Capacity for distinct writer slots. Rotates ordered permutations deterministically across configured providers. */
 export function resolveTournamentWriterTargets(seed?: string): AiModelTarget[] {
   if (!usesTournamentRouting()) return [];
   const configured = [OAI_ASTRA, CLAUDE_FABLE, GOOGLE_CARBON].filter(target => isProviderConfigured(target.provider));
-  if (configured.length <= 2) return configured;
+  if (configured.length <= 1) return configured;
+  if (configured.length === 2) {
+    if (!seed) return configured;
+    const pairs: AiModelTarget[][] = [
+      [configured[0], configured[1]],
+      [configured[1], configured[0]],
+    ];
+    return pairs[createHash('sha256').update(seed).digest()[0] % pairs.length];
+  }
   const pairs: AiModelTarget[][] = [
     [OAI_ASTRA, GOOGLE_CARBON],
+    [GOOGLE_CARBON, OAI_ASTRA],
     [CLAUDE_FABLE, GOOGLE_CARBON],
+    [GOOGLE_CARBON, CLAUDE_FABLE],
     [OAI_ASTRA, CLAUDE_FABLE],
+    [CLAUDE_FABLE, OAI_ASTRA],
   ];
   const index = seed ? createHash('sha256').update(seed).digest()[0] % pairs.length : 0;
   return pairs[index];
+}
+
+/** Pick the first configured copy-judgment target outside writerProviders, or null if none exists. */
+export function resolveTournamentBlindCriticTarget(writerProviders: AiProvider[]): AiModelTarget | null {
+  if (!usesTournamentRouting()) return null;
+  const excluded = new Set(writerProviders);
+  return getModelChainForTask('copy_judgment').find(
+    target => !excluded.has(target.provider) && isProviderConfigured(target.provider),
+  ) || null;
 }
 
 const DEFAULT_TASK_TIMEOUT_MS: Record<AiTask, number> = {
@@ -479,16 +509,20 @@ function resolveModelChain(options: GenerateTextOptions): AiModelTarget[] {
   // Preserve paid jobs' request identities. The live override applies to every new dispatch,
   // including explicit writer targets and fallbacks from an already-frozen tournament.
   if (process.env.AI_MODEL_POLICY === 'astra_all' || usesAstraForAllTasks()) return [OAI_ASTRA];
+  const excluded = new Set(options.excludeProviders || []);
+  const allow = (targets: AiModelTarget[]) => excluded.size > 0
+    ? targets.filter(target => !excluded.has(target.provider))
+    : targets;
   if (options.modelChain?.length) {
     const taskFallbacks = options.task
       ? getModelChainForTask(options.task, options.modelStack)
       : [];
     // An explicit primary must actually be attempted first. Task routing still
     // supplies the ordinary fallbacks, under the same deadline and quality gates.
-    return dedupeTargets([...options.modelChain, ...taskFallbacks]);
+    return allow(dedupeTargets([...options.modelChain, ...taskFallbacks]));
   }
-  if (options.task) return getModelChainForTask(options.task, options.modelStack);
-  return getModelChainForTask('default_quality');
+  if (options.task) return allow(getModelChainForTask(options.task, options.modelStack));
+  return allow(getModelChainForTask('default_quality'));
 }
 
 async function generateWithOpenAi(
@@ -760,7 +794,7 @@ async function generateWithGoogle(
         ? 'content_filter'
         : rawFinish
           ? rawFinish.toLowerCase()
-          : null;
+          : 'incomplete';
   const usage = data?.usageMetadata;
   const inputTokens = typeof usage?.promptTokenCount === 'number' ? usage.promptTokenCount : null;
   const candidatesTokens = typeof usage?.candidatesTokenCount === 'number' ? usage.candidatesTokenCount : null;
@@ -850,12 +884,17 @@ function annotateGenerationFailure(
 
 export async function generateText(options: GenerateTextOptions): Promise<GenerateTextResult> {
   if ((!options.spendContext?.agentId || !options.spendContext?.runId || !options.spendContext?.operation) && (!IS_TEST_ENV || process.env.AI_BUDGET_TEST_ENFORCE === 'true')) throw new AiBudgetError('attribution_missing');
+  let priorTriedModels = new Set<string>();
+  let priorPaidCount = 0;
   if (options.spendContext?.requestKey) {
     const ledger = await getAiOperationalState<AiSpendLedger>(options.spendContext.agentId,'spend');
     const attempts = Object.values(ledger?.attempts || {}).filter(a=>a.runId===options.spendContext!.runId && a.requestKey===options.spendContext!.requestKey);
     const recovered = attempts.find(a=>a.recoveredResult);
     if (recovered?.recoveredResult) return recovered.recoveredResult;
     if (attempts.some(a=>a.state==='dispatched' && (a.reconciliationState !== 'unavailable' || !a.reconciliationReason))) throw new Error('provider_pending');
+    const committedPrior = attempts.filter(a => a.state !== 'released');
+    priorTriedModels = new Set(committedPrior.map(a => `${a.provider}:${a.model}`));
+    priorPaidCount = committedPrior.length;
   }
   const callStartedAt = Date.now();
   const requestedChain = resolveModelChain(options);
@@ -872,11 +911,14 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
     ? options.timeoutMs
     : DEFAULT_TASK_TIMEOUT_MS[options.task || 'default_quality'];
   const deadlineAt = timeoutMs > 0 ? Date.now() + timeoutMs : null;
-  let paidAttempts = 0;
+  let paidAttempts = priorPaidCount;
+  const configuredTargets = modelChain.filter(target => isProviderConfigured(target.provider)).length;
+  const maxPaidAttempts = usesTournamentRouting() ? Math.max(2, Math.min(3, configuredTargets)) : 2;
   let boundedAccount = false;
   for (let index = 0; index < modelChain.length; index++) {
     const target = modelChain[index];
-    if (boundedAccount && paidAttempts >= 2) break;
+    if (priorTriedModels.has(`${target.provider}:${target.model}`)) continue;
+    if ((boundedAccount || priorPaidCount > 0) && paidAttempts >= maxPaidAttempts) break;
     if (!isProviderConfigured(target.provider)) {
       fallbackAttempts.push({ provider: target.provider, model: target.model, reason: 'provider_unconfigured',
         stopReason: null, statusCode: null, errorType: null, inputTokens: null, outputTokens: null,
@@ -933,7 +975,8 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
             new AiGenerationTimeoutError(target.provider, target.model, attemptTimeoutMs),
             () => abortController?.abort(),
           );
-      const incomplete = ['max_tokens', 'content_filter', 'failed', 'incomplete', 'cancelled', 'queued', 'in_progress', 'pause_turn', 'tool_use', 'refusal'].includes(result.stopReason || '');
+      const incomplete = ['max_tokens', 'content_filter', 'failed', 'incomplete', 'cancelled', 'queued', 'in_progress', 'pause_turn', 'tool_use', 'refusal'].includes(result.stopReason || '')
+        || (target.provider === 'google' && result.stopReason !== 'stop');
       const observedUsd = estimateAiUsageCostUsd(target.model, result.inputTokens, result.outputTokens);
       await updateAiAttempt(reservation, { state: observedUsd === null ? 'dispatched' : 'settled', observedUsd,
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, reasoningEffort: result.reasoningEffort, cachedInputTokens: result.cachedInputTokens, reasoningTokens: result.reasoningTokens, actualModel: result.providerModel || result.model,

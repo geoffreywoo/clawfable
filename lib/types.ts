@@ -424,7 +424,7 @@ export interface GenerationSelectionTrace {
 }
 
 export interface TournamentComparison {
-  method: 'critic_mean_centering';
+  method: 'critic_mean_centering' | 'blind_third_party_critic';
   contenders: Array<{
     draftId: string; provider: string; model: string; criticGroupSize: number;
     rawEditorial: number; adjustedEditorial: number; rawBreakout: number; adjustedBreakout: number;

@@ -435,29 +435,63 @@ it('judges mixed premises against their own facts and compares every approved dr
   expect(winner.assessmentReceipt!.editorialDecision!.contextHash).not.toBe(a.draft.editorialDecision.contextHash);
 });
 
-it('normalizes the editorial band and dimensional rank across actual tournament critics', async () => {
+it('normalizes the editorial band with shrinkage across balanced critics and skips singleton centering', async () => {
   vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
   try {
-    const { input, evaluations, assessments } = fixture([.79, .83, .96]);
+    const f = fixture([.78, .86, .93]);
+    const thirdDraft = {
+      ...f.evaluations[2],
+      draft: {
+        ...f.evaluations[2].draft,
+        id: 'draft-3',
+        content: 'small startups win when they move before committee meetings end.',
+        generationProvider: 'anthropic' as const,
+      },
+    };
+    const evaluations = [...f.evaluations, thirdDraft];
+    const assessments = [
+      ...f.assessments,
+      {
+        ...f.assessments[2],
+        editorialScore: .89,
+        dimensions: {
+          ...f.assessments[2].dimensions,
+          interest: { score: .85, explanation: 'Dimension diagnosis.' },
+          conviction: { score: .89, explanation: 'Dimension diagnosis.' },
+        },
+      },
+    ];
     evaluations[2].draft.generationProvider = 'anthropic';
-    assessments[0].dimensions.interest.score = .72;
-    assessments[1].dimensions.interest.score = .84;
-    assessments[2].dimensions.interest.score = .99;
-    input.originalModelCall = async (_stage, options) => {
+    assessments[0].dimensions.interest.score = .70;
+    assessments[0].dimensions.conviction.score = .78;
+    assessments[1].dimensions.interest.score = .94;
+    assessments[1].dimensions.conviction.score = .86;
+    assessments[2].dimensions.interest.score = .93;
+    assessments[2].dimensions.conviction.score = .93;
+    f.input.originalModelCall = async (_stage, options) => {
       const ids = JSON.parse(options.prompt!).candidates.map((row: { id: string }) => row.id);
       const strict = ids.includes('draft-0');
       return { provider: strict ? 'anthropic' : 'openai', model: strict ? 'fable' : 'astra', stopReason: 'stop',
         text: JSON.stringify({ assessments: ids.map((id: string) => ({ id, assessment: assessments[Number(id.slice(-1))] })) }) };
     };
-    const [winner] = await qualifyContinuousOriginalDrafts({ evaluations, input, calls: [] });
+    const [winner] = await qualifyContinuousOriginalDrafts({ evaluations, input: f.input, calls: [] });
     expect(winner.draftCandidateId).toBe('draft-1');
-    expect(winner.scoreProvenance.calibratorFeatures![0]).toBe(.83);
+    expect(winner.scoreProvenance.calibratorFeatures![0]).toBe(.86);
     expect(winner.assessmentReceipt!.editorialDecision!.assessment).toEqual(assessments[1]);
     const comparison = winner.assessmentReceipt!.tournamentComparison!.contenders;
     const strict = comparison.find(r => r.draftId === 'draft-1')!, loose = comparison.find(r => r.draftId === 'draft-2')!;
-    expect([strict.criticGroupSize, loose.criticGroupSize]).toEqual([2, 1]);
+    expect([strict.criticGroupSize, loose.criticGroupSize]).toEqual([2, 2]);
     expect(strict.rawOutcome).toBeLessThan(loose.rawOutcome);
     expect(strict.adjustedOutcome).toBeGreaterThan(loose.adjustedOutcome);
+
+    // When a critic group has fewer than 2 drafts, shrinkage centering is skipped cleanly.
+    const singleGroupFixture = fixture([.79, .83, .96]);
+    singleGroupFixture.evaluations[2].draft.generationProvider = 'anthropic';
+    singleGroupFixture.assessments[1].dimensions.interest.score = .95;
+    singleGroupFixture.input.originalModelCall = f.input.originalModelCall;
+    const [singletonWinner] = await qualifyContinuousOriginalDrafts({ evaluations: singleGroupFixture.evaluations, input: singleGroupFixture.input, calls: [] });
+    expect(singletonWinner.assessmentReceipt!.tournamentComparison).toBeUndefined();
+    expect(singletonWinner.draftCandidateId).toBe('draft-2');
   } finally { vi.unstubAllEnvs(); }
 });
 
@@ -505,28 +539,64 @@ it('persists fitted probabilities on the winning draft while leaving the voice, 
   expect(evaluations.slice(1).map(r => r.draft.status)).toEqual(['rejected', 'rejected']);
 });
 
-it('accepts google gemini-4-carbon as tournament writer and critic on editorial receipts', async () => {
+it('accepts google gemini-4-carbon as tournament writer and critic on editorial receipts while rejecting self-judgment', async () => {
   vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  vi.stubEnv('OPENAI_API_KEY', 'oai');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'ant');
+  vi.stubEnv('GEMINI_API_KEY', 'gem');
   try {
-    const { input, evaluations, assessments } = fixture([.84, .88, .82]);
-    for (const row of evaluations) {
+    // Google writer judged independently by Anthropic
+    const writerCase = fixture([.84, .88, .82]);
+    for (const row of writerCase.evaluations) {
       row.draft.generationProvider = 'google';
       row.draft.generationModel = 'gemini-4-carbon';
     }
-    input.originalModelCall = async (_stage, options) => {
+    writerCase.input.originalModelCall = async (_stage, options) => {
+      expect(options.excludeProviders).toEqual(['google']);
+      const ids = JSON.parse(options.prompt!).candidates.map((row: { id: string }) => row.id);
+      return {
+        provider: 'anthropic',
+        model: 'claude-fable-5',
+        stopReason: 'stop',
+        text: JSON.stringify({ assessments: ids.map((id: string) => ({ id, assessment: writerCase.assessments[Number(id.slice(-1))] })) }),
+      };
+    };
+    const [writerWinner] = await qualifyContinuousOriginalDrafts({ input: writerCase.input, evaluations: writerCase.evaluations, calls: [] });
+    expect(writerWinner.generationProvider).toBe('google');
+    expect(writerWinner.judgeProvider).toBe('anthropic');
+    expect(isCurrentOriginalEditorialDecision(writerWinner.assessmentReceipt!.editorialDecision)).toBe(true);
+
+    // OpenAI writer judged independently by Google critic
+    const criticCase = fixture([.84, .88, .82]);
+    criticCase.input.originalModelCall = async (_stage, options) => {
+      expect(options.excludeProviders).toEqual(['openai']);
       const ids = JSON.parse(options.prompt!).candidates.map((row: { id: string }) => row.id);
       return {
         provider: 'google',
         model: 'gemini-4-carbon',
         stopReason: 'stop',
-        text: JSON.stringify({ assessments: ids.map((id: string) => ({ id, assessment: assessments[Number(id.slice(-1))] })) }),
+        text: JSON.stringify({ assessments: ids.map((id: string) => ({ id, assessment: criticCase.assessments[Number(id.slice(-1))] })) }),
       };
     };
-    const [winner] = await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] });
-    expect(winner.generationProvider).toBe('google');
-    expect(winner.judgeProvider).toBe('google');
-    expect(isCurrentOriginalEditorialDecision(winner.assessmentReceipt!.editorialDecision)).toBe(true);
-    const rebuilt = createOriginalAssessmentReceipt({ ...winner, agentId: '13' }, winner.assessmentReceipt!);
-    expect(getOriginalAssessmentReceiptIssue({ ...winner, agentId: '13', assessmentReceipt: rebuilt })).toBeNull();
+    const [criticWinner] = await qualifyContinuousOriginalDrafts({ input: criticCase.input, evaluations: criticCase.evaluations, calls: [] });
+    expect(criticWinner.generationProvider).toBe('openai');
+    expect(criticWinner.judgeProvider).toBe('google');
+    expect(isCurrentOriginalEditorialDecision(criticWinner.assessmentReceipt!.editorialDecision)).toBe(true);
+    const rebuilt = createOriginalAssessmentReceipt({ ...criticWinner, agentId: '13' }, criticWinner.assessmentReceipt!);
+    expect(getOriginalAssessmentReceiptIssue({ ...criticWinner, agentId: '13', assessmentReceipt: rebuilt })).toBeNull();
+
+    // Self-judgment is rejected even if a mock tries to return the writer's provider.
+    const selfJudge = fixture([.84, .88, .82]);
+    selfJudge.input.originalModelCall = async (_stage, options) => {
+      const ids = JSON.parse(options.prompt!).candidates.map((row: { id: string }) => row.id);
+      return {
+        provider: 'openai',
+        model: 'gpt-6-astra',
+        stopReason: 'stop',
+        text: JSON.stringify({ assessments: ids.map((id: string) => ({ id, assessment: selfJudge.assessments[Number(id.slice(-1))] })) }),
+      };
+    };
+    await expect(qualifyContinuousOriginalDrafts({ input: selfJudge.input, evaluations: selfJudge.evaluations, calls: [] }))
+      .rejects.toThrow('copy_judgment_failed');
   } finally { vi.unstubAllEnvs(); }
 });

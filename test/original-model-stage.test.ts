@@ -124,6 +124,13 @@ describe('explicit original model stages', () => {
       { modelChain: [{ provider: 'anthropic' as const, model: 'changed-model' }] }]) {
       expect(originalModelRequestKey('idea_generation', { ...options, ...change })).not.toBe(original);
     }
+    const frozenChain = { ...options, modelChain: [{ provider: 'openai' as const, model: 'gpt-6-astra' }] };
+    const frozenKey = originalModelRequestKey('idea_generation', frozenChain);
+    vi.stubEnv('GEMINI_API_KEY', 'live-key');
+    expect(originalModelRequestKey('idea_generation', frozenChain)).toBe(frozenKey);
+    vi.stubEnv('GEMINI_THINKING_LEVEL', 'HIGH');
+    expect(originalModelRequestKey('idea_generation', frozenChain)).not.toBe(frozenKey);
+    vi.unstubAllEnvs();
   });
 
   it('keeps medium ideation paid output reusable without treating high effort as the same request', async () => {
