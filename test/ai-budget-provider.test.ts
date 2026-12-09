@@ -44,3 +44,23 @@ it('keeps the model task in the durable reservation so generation spend remains 
  await generate({...options,task:'idea_generation'});
  expect(reserve).toHaveBeenCalledWith(expect.objectContaining({operation:'generation',task:'idea_generation'}),expect.anything(),expect.any(Number),expect.any(Number));
 });
+
+it('releases unbilled 400 rejections and falls back to the next provider even with requestKey', async () => {
+ const generate = await setup();
+ create
+  .mockRejectedValueOnce(Object.assign(new Error('Your credit balance is too low'), { status: 400, error: { error: { type: 'invalid_request_error' } } }))
+  .mockResolvedValueOnce({ status: 'completed', output_text: 'Recovered', usage: { input_tokens: 100, output_tokens: 20 } });
+ const result = await generate({ ...options, spendContext: { ...reservation.context, requestKey: 'req-400-fallback' } });
+ expect(result.text).toBe('Recovered');
+ expect(result.model).toBe('gpt-5.5');
+ expect(create).toHaveBeenCalledTimes(2);
+ expect(update).toHaveBeenCalledWith(reservation, expect.objectContaining({ state: 'released', observedUsd: 0, reason: 'provider_error' }));
+});
+
+it('keeps ambiguous 500 errors fenced when requestKey is set', async () => {
+ const generate = await setup();
+ create.mockRejectedValueOnce(Object.assign(new Error('Upstream error'), { status: 500 }));
+ await expect(generate({ ...options, spendContext: { ...reservation.context, requestKey: 'req-500-fence' } })).rejects.toThrow('Upstream error');
+ expect(create).toHaveBeenCalledTimes(1);
+ expect(update).not.toHaveBeenCalledWith(reservation, expect.objectContaining({ state: 'released' }));
+});

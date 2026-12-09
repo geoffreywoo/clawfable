@@ -812,9 +812,14 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
       return completed;
     } catch (error) {
       if (error instanceof AiBudgetError) throw error;
-      await updateAiAttempt(reservation, { reason: error instanceof AiGenerationTimeoutError ? 'timeout' : 'provider_error', latencyMs: Date.now() - attemptStartedAt });
-      lastError = error;
       const providerError = readProviderError(error);
+      const definiteUnbilledRejection = providerError.statusCode !== null && [400, 401, 402, 403].includes(providerError.statusCode);
+      await updateAiAttempt(reservation, {
+        ...(definiteUnbilledRejection ? { state: 'released', observedUsd: 0 } : {}),
+        reason: error instanceof AiGenerationTimeoutError ? 'timeout' : 'provider_error',
+        latencyMs: Date.now() - attemptStartedAt,
+      });
+      lastError = error;
       fallbackAttempts.push({
         provider: target.provider,
         model: target.model,
@@ -828,8 +833,9 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
         ...(responseProgress ? { responseProgress: { ...responseProgress } } : {}),
       });
       // A durable request must reconcile an unknown dispatched attempt before
-      // purchasing replacement output, including within this same call.
-      if (reservation && options.spendContext?.requestKey) break;
+      // purchasing replacement output, unless the provider explicitly rejected
+      // the request unbilled (400-403).
+      if (reservation && options.spendContext?.requestKey && !definiteUnbilledRejection) break;
       if (!IS_TEST_ENV) {
         const detail = providerError.statusCode || providerError.errorType
           ? ` (${[providerError.statusCode, providerError.errorType].filter(Boolean).join('/')})`
