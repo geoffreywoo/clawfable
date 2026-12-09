@@ -283,7 +283,9 @@ describe('research adapters', () => {
     });
 
     expect(fetchMock).toHaveBeenCalledOnce();
-    expect(String(fetchMock.mock.calls[0][0])).toContain('when%3A14d');
+    const requestUrl = String(fetchMock.mock.calls[0][0]);
+    expect(requestUrl).toContain('when%3A3d');
+    expect(decodeURIComponent(requestUrl).replace(/\+/g, ' ')).toContain('hybrid (bonding OR alignment OR yield OR chiplet)');
     expect(result.errors).toEqual([]);
     expect(result.documents).toEqual([
       expect.objectContaining({
@@ -312,7 +314,7 @@ describe('research adapters', () => {
     });
 
     const requestUrl = new URL(String(fetchMock.mock.calls[0][0]));
-    expect(requestUrl.searchParams.get('q')).toBe('"Cognition AI" when:14d');
+    expect(requestUrl.searchParams.get('q')).toBe('"Cognition AI" when:3d');
     expect(result.documents).toEqual([
       expect.objectContaining({
         title: 'Cognition AI discusses a new financing round',

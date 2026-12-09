@@ -82,11 +82,11 @@ import {
 } from './antifund-portfolio';
 
 const RESEARCH_INTERVAL_MS: Partial<Record<ResearchSourceType, number>> = {
-  x: 4 * 60 * 60 * 1000,
-  hacker_news: 4 * 60 * 60 * 1000,
-  rss_atom: 4 * 60 * 60 * 1000,
-  news_search: 4 * 60 * 60 * 1000,
-  official: 4 * 60 * 60 * 1000,
+  x: 55 * 60 * 1000,
+  hacker_news: 55 * 60 * 1000,
+  rss_atom: 55 * 60 * 1000,
+  news_search: 55 * 60 * 1000,
+  official: 55 * 60 * 1000,
   official_publications: 12 * 60 * 60 * 1000,
   sec_edgar: 4 * 60 * 60 * 1000,
   arxiv: 12 * 60 * 60 * 1000,
@@ -363,6 +363,9 @@ export function buildResearchAgenda({
     ...historicalTopics.slice(0, 30),
   ];
 
+  const mergedFeeds = [...(current?.rssFeeds || []), ...DEFAULT_RESEARCH_FEEDS]
+    .filter((feed, index, entries) => entries.findIndex((candidate) => candidate.id === feed.id || candidate.url === feed.url) === index)
+    .filter((feed) => !(agent.id === '13' || isGeoffreyAccount(agent.handle)) || !['nasa-jpl', 'nasa-technology'].includes(feed.id));
   return {
     schemaVersion: 2,
     agentId: agent.id,
@@ -372,8 +375,7 @@ export function buildResearchAgenda({
     blockedTopics,
     blockedStoryKeys: current?.blockedStoryKeys || [],
     domainWeights: buildDomainWeights(weightedValues),
-    rssFeeds: (current?.rssFeeds?.length ? current.rssFeeds : DEFAULT_RESEARCH_FEEDS)
-      .filter(feed => !(agent.id === '13' || isGeoffreyAccount(agent.handle)) || !['nasa-jpl', 'nasa-technology'].includes(feed.id)),
+    rssFeeds: mergedFeeds,
     githubRepositories: (current?.githubRepositories?.length ? current.githubRepositories : DEFAULT_RESEARCH_GITHUB_REPOSITORIES)
       .filter(repo => !(agent.id === '13' || isGeoffreyAccount(agent.handle)) || !DEFAULT_RESEARCH_GITHUB_REPOSITORIES.includes(repo)),
     updatedAt: new Date().toISOString(),
@@ -407,7 +409,7 @@ function parseJsonObjects(text: string): Array<Record<string, unknown>> {
 
 const SOURCE_EXTRACTION_SCHEMA = {
   type: 'object', additionalProperties: false, required: ['items'],
-  properties: { items: { type: 'array', maxItems: 8, items: {
+  properties: { items: { type: 'array', maxItems: 16, items: {
     type: 'object', additionalProperties: false, required: ['id', 'entities', 'claims'],
     properties: {
       id: { type: 'string' }, entities: { type: 'array', maxItems: 12, items: { type: 'string' } },
@@ -473,7 +475,7 @@ async function enrichSourceDocumentsUncached(
   agentId?: string,
 ): Promise<SourceDocument[]> {
   if (documents.length === 0 || !hasTextGenerationProvider()) return documents;
-  const selected = selectSourceDocumentsForEnrichment(documents, 8);
+  const selected = selectSourceDocumentsForEnrichment(documents, 16);
   const startedAt = Date.now();
   let result: Awaited<ReturnType<typeof generateText>>;
   try {
@@ -672,11 +674,11 @@ export function consequenceScore(documents: SourceDocument[]): number {
     && text.toLowerCase().includes(entity.toLowerCase())));
   const decision = causalChange || marketTransaction || /\b(?:approv|ban|launch|deploy|switch|adopt|order|cancel|replac|export|open.source|commit|sign|default|ship)\w*/i.test(text);
   const stake = marketOutcome || currencyMagnitude || /\b(?:power|ownership|market share|access|capital|license|jobs|control|payroll|budget|compute)\b/i.test(text);
-  const consequential = actor && decision && stake;
+  const consequential = (actor && decision && stake) || measuredOutcomeFloor > 0 || transactionMagnitudeFloor > 0;
   if (documents.every(doc => doc.sourceType === 'github_releases' || /\b(?:sdk|changelog|bugfix|release notes|dependency bump)\b/i.test(doc.title))
-    && !(consequential && (measuredMagnitude || currencyMagnitude))) return .25;
+    && !((actor && decision && stake) && (measuredMagnitude || currencyMagnitude))) return .25;
   return clampResearchScore(Math.min(consequential ? 1 : .5, Math.max(
-    .22 + hits * .13, measuredOutcomeFloor, transactionMagnitudeFloor, consequential ? .58 : 0,
+    .22 + hits * .13, measuredOutcomeFloor, transactionMagnitudeFloor, (actor && decision && stake) ? .58 : 0,
   )));
 }
 
@@ -899,14 +901,21 @@ export function clusterAndQualifySources({
       networkMomentum: clampResearchScore(networkMomentum),
       total: 0,
     };
-    scores.total = clampResearchScore(
-      scores.identityFit * .19
+    const baseTotal = scores.identityFit * .19
       + scores.evidenceStrength * .19
       + scores.consequence * .23
       + scores.freshness * .08
       + scores.novelty * .05
-      + scores.networkMomentum * .20 + scores.ownerAlignment * .035 + scores.topicBreakout * .025,
-    );
+      + scores.ownerAlignment * .035
+      + scores.topicBreakout * .025;
+    // External news sources (RSS, Google News, SEC, HN) have no X networkMomentum.
+    // Re-normalize over the 0.80 active non-network weight so major world news is not
+    // structurally locked below V2_MIN_STORY_TOTAL (0.58) while keeping X-momentum upside monotonic.
+    scores.total = !group.every(doc => doc.sourceType === 'x')
+      ? (scores.networkMomentum === 0
+        ? clampResearchScore(baseTotal / .80)
+        : clampResearchScore(Math.max(baseTotal / .80, baseTotal + scores.networkMomentum * .20)))
+      : clampResearchScore(baseTotal + scores.networkMomentum * .20);
     const block = blockForStory(semanticKey, topic, storyId, agenda, blocks);
     const prior = existingClusters.find((entry) => entry.id === storyId);
     const observedNow = !observedDocumentIds || group.some((document) => observedDocumentIds.has(document.id));
@@ -1057,13 +1066,20 @@ export async function refreshAgentResearch(
 
     let trending = Array.isArray(trendSnapshot?.data) ? trendSnapshot.data as TrendingTopic[] : [];
     const errors: string[] = [];
+    const cachedAtMs = Date.parse(trendSnapshot?.cachedAt || '');
+    const ingestedXAtMs = Date.parse(previousState?.adapterRefreshedAt.x || '');
+    const cacheNewerThanIngestion = Boolean(
+      trending.length > 0
+      && Number.isFinite(cachedAtMs)
+      && (!Number.isFinite(ingestedXAtMs) || cachedAtMs > ingestedXAtMs),
+    );
     const dueNetwork = adapterDue(previousState, 'x', now.getTime(), force)
       || adapterDue(previousState, 'hacker_news', now.getTime(), force);
     if (dueNetwork && agent.isConnected) {
       const refresh = await refreshAgentTopicIntelligence(agent, { force });
       trending = refresh.topics;
       if (refresh.error) errors.push(`network: ${refresh.error instanceof Error ? refresh.error.message : String(refresh.error)}`);
-      else {
+      else if (refresh.refreshed || cacheNewerThanIngestion) {
         runningState.adapterRefreshedAt.x = now.toISOString();
         runningState.adapterRefreshedAt.hacker_news = now.toISOString();
       }
@@ -1100,7 +1116,12 @@ export async function refreshAgentResearch(
       now,
     };
     const external = await refreshExternalSources(adapterContext, previousState, force);
-    const trendDocuments = dueNetwork ? sourceDocumentsFromTrending(agent.id, trending, now) : [];
+    const shouldIngestTrending = (dueNetwork || cacheNewerThanIngestion) && trending.length > 0;
+    const trendDocuments = shouldIngestTrending ? sourceDocumentsFromTrending(agent.id, trending, now) : [];
+    if (shouldIngestTrending && !runningState.adapterRefreshedAt.x) {
+      runningState.adapterRefreshedAt.x = now.toISOString();
+      runningState.adapterRefreshedAt.hacker_news = now.toISOString();
+    }
     const fetchedDocuments = [...trendDocuments, ...external.flatMap((result) => result.documents)];
     errors.push(...external.flatMap((result) => result.errors));
     for (const result of external) {
@@ -1140,7 +1161,14 @@ export async function refreshAgentResearch(
       now,
     });
     const storedClusters = await upsertStoryClusters(agent.id, clusters);
-    const qualified = storedClusters.filter((cluster) => isStoryClusterEligibleForGeneration(cluster, now.getTime()));
+    const minConsequence = agent.id === '13' || isGeoffreyAccount(agent.handle) ? 0.55 : 0.45;
+    const qualified = storedClusters.filter((cluster) => (
+      isStoryClusterEligibleForGeneration(cluster, now.getTime())
+      && cluster.scores.total >= 0.58
+      && cluster.scores.consequence >= minConsequence
+      && cluster.scores.identityFit >= 0.35
+      && cluster.scores.freshness >= 0.12
+    ));
     const completedState: ResearchRefreshState = {
       ...runningState,
       lastCompletedAt: new Date().toISOString(),

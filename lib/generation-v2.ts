@@ -1805,17 +1805,20 @@ export function prioritizeCurrentInterestBriefsV2<T extends {
   storyClusterId?: string | null;
   identityScore?: number;
   explorationReserved?: boolean;
+  portfolioCompanyContext?: unknown;
 }>(briefs: T[], runId: string, durable = false): T[] {
   if (durable) {
     // A sourced current interest wins; otherwise compare a research packet
-    // against an interest/opinion packet before funding one writer.
+    // against a portfolio/interest/opinion packet before funding one writer.
     const sourced = briefs.filter(b => b.storyClusterId);
     const exploratory = (b: T) => Boolean(b.trendTopicId) && b.identityScore !== undefined && b.identityScore < .45;
     const ordered = [...briefs.filter(b => !exploratory(b)), ...briefs.filter(exploratory)];
     const opinion = ordered.filter(b => !b.storyClusterId);
     const first = sourced.find(b => b.trendTopicId) || sourced[0];
     const reservedExploration = briefs.find((b) => b.explorationReserved && b !== first);
+    const reservedPortfolio = briefs.find((b) => b.portfolioCompanyContext && b !== first);
     const second = reservedExploration
+      || reservedPortfolio
       || opinion.find(b => b.trendTopicId && !exploratory(b))
       || sourced.find(b => b !== first)
       || opinion[0];
@@ -1834,6 +1837,7 @@ export function rankOriginalSubjects(build: (requested?: string | null) => Gener
   const { requestedTopic, durable, runId, style } = options;
   const eligible = (brief: GenerationBriefV2) => !durable || (brief.evidenceMode === 'operator_opinion'
     ? brief.sourceLane === 'banger_return' || brief.sourceLane === 'manual_core_exploit' && brief.identityScore >= .68
+      || Boolean(brief.portfolioCompanyContext)
       || Boolean(brief.networkTopicId) && ['trend_aligned_exploit', 'trend_adjacent_explore'].includes(brief.sourceLane)
     : brief.sourceDocumentIds.length > 0 && brief.qualifiedClaimIds.length > 0);
   const ranked = prioritizeCurrentInterestBriefsV2(build(requestedTopic).filter(eligible), runId, durable);
@@ -1843,8 +1847,9 @@ export function rankOriginalSubjects(build: (requested?: string | null) => Gener
   const ordinary = [...ranked.filter(b => !b.explorationReserved), ...ranked.filter(b => b.explorationReserved)];
   const owner = !requestedTopic && options.steering.find(row => row.kind === 'topic' && row.topic && row.provenance === 'explicit_authenticated_owner');
   const preferred = owner ? build(owner.topic).filter(eligible).map(brief => ({ ...brief, ownerSteeringId: owner.id })) : [];
+  const freshSourced = ordinary.filter(b => b.evidenceMode === 'verified_source' && (b.freshnessScore ?? 0) >= .70);
   const returns = ordinary.filter(b => b.sourceLane === 'banger_return');
-  const combined = [...preferred, ...returns, ...ordinary].filter((b, i, all) => all.findIndex(o => o.id === b.id) === i);
+  const combined = [...preferred, ...freshSourced, ...returns, ...ordinary].filter((b, i, all) => all.findIndex(o => o.id === b.id) === i);
   if (!requestedTopic && combined.length > 1 && !combined[1].priorWinningPostId
     && seededBanditRandom(runId + ':explore')() < effectiveExplorationRate(style.autonomyMode, style.exploration?.rate) / 100) {
     const upsides = combined.slice(1).filter(b => {
@@ -2198,13 +2203,19 @@ export function buildGenerationBriefsV2({
   const committedTweets = allTweets.filter(isCommittedTweet).slice(0, 80);
   const geoffreyPortfolio = isGeoffreyVoiceProfile(voiceProfile);
   const activeQualityPolicyVersion = getGenerationPolicyVersions(voiceProfile, 'original').qualityPolicyVersion;
-  const editorialStories = stories.filter((story) => (
-    isStoryEditoriallyQualifiedV2(story, { minConsequence: geoffreyPortfolio ? 0.55 : undefined })
-    && (!durable || story.sourceDocumentIds.every(id => {
-      const document = documents.find(d => d.id === id);
-      return document && isCurrentSourceEvidence(document, now.getTime());
-    }))
-  ));
+  const currentStoryDocsFor = (story: StoryCluster) => (
+    story.sourceDocumentIds
+      .map(id => documents.find(d => d.id === id))
+      .filter((document): document is SourceDocument => Boolean(document) && isCurrentSourceEvidence(document, now.getTime()))
+  );
+  const editorialStories = stories.filter((story) => {
+    if (!isStoryEditoriallyQualifiedV2(story, { minConsequence: geoffreyPortfolio ? 0.55 : undefined })) return false;
+    if (!durable) return true;
+    const currentDocs = currentStoryDocsFor(story);
+    if (currentDocs.length === 0) return false;
+    const qualifiedClaimIds = new Set(story.qualifiedClaimIds || []);
+    return currentDocs.some((document) => document.claims.some((claim) => claim.kind !== 'opinion' && qualifiedClaimIds.has(claim.id)));
+  });
   const storyCandidates = editorialStories
     .filter((story) => getStoryGenerationPlanningRejectionCodesV2(story, {
       minConsequence: geoffreyPortfolio ? 0.55 : undefined,
@@ -2354,7 +2365,24 @@ export function buildGenerationBriefsV2({
       const topic = topics.get(post.xTweetId || '');
       if (topic && !['general', 'unknown'].includes(topic.toLowerCase())) return topic;
       const domain = classifyGeoffreyTopicDomain(post.content);
-      return domain === 'other' ? 'Prior published opinion' : domain.replace(/_/g, ' ');
+      const DOMAIN_LABELS: Record<string, string> = {
+        ai_compute: 'AI & compute',
+        energy_nuclear: 'energy & nuclear',
+        materials_minerals: 'materials & minerals',
+        robotics_automation: 'robotics & automation',
+        manufacturing_industrial: 'manufacturing & industrial',
+        space_defense: 'space & defense',
+        browser_infrastructure: 'browser infrastructure',
+        startups_markets: 'startups & markets',
+        finance_investing: 'finance & investing',
+        culture_status: 'culture & status',
+        health_performance: 'health & performance',
+        sports_competition: 'sports & competition',
+        crypto: 'crypto',
+        politics_geopolitics: 'politics & geopolitics',
+        general_technology: 'general technology',
+      };
+      return domain === 'other' ? 'Prior published opinion' : (DOMAIN_LABELS[domain] || domain.replace(/_/g, ' & '));
     };
     const preferReturn = (post: OriginalRepetitionComparator) => isProactiveReturnWinner(post, now.getTime())
       && portfolioAllowsTopic(post.content) && portfolioAllowsTopic(returnTopic(post))
@@ -2378,7 +2406,7 @@ export function buildGenerationBriefsV2({
     if (usedTopics.has(key)) return false;
     const subject = storySubject(story);
     if (usedStorySubjects.some((used) => researchTokenSimilarity(subject, used) >= 0.52)) return false;
-    const brief = storyBrief(story, documents, now.getTime());
+    const brief = storyBrief(story, durable ? currentStoryDocsFor(story) : documents, now.getTime());
     if (trendTopicId) { brief.networkTopicId = brief.trendTopicId = trendTopicId; brief.trendHeadline = story.title; }
     if (durable) brief.evidence = brief.evidence.map(e => {
       const source = documents.find(d => d.id === e.sourceDocumentId);
@@ -2418,7 +2446,7 @@ export function buildGenerationBriefsV2({
     ? 0
     : Math.max(1, Math.min(briefCount - 1, Math.round(briefCount * (style.trendMixTarget / 100))));
   const desiredStoryBriefs = geoffreyPortfolio
-    ? Math.min(requestedStoryBriefs, Math.max(1, Math.floor(briefCount / 4)))
+    ? Math.min(requestedStoryBriefs, Math.max(2, Math.ceil(briefCount / 2)))
     : requestedStoryBriefs;
 
   const pendingPortfolioCandidate = (
@@ -2441,10 +2469,26 @@ export function buildGenerationBriefsV2({
     : null;
   const pendingPortfolioCompany = pendingPortfolioCandidate;
 
-  // Followed-network engagement can choose a subject, never wording or facts.
-  // Fill from current interests before considering durable topic fallbacks.
-  // Current interests own the available slots; durable topic labels fill gaps.
-  const maxOperatorTopicSignalBriefs = Math.max(0, briefCount - desiredStoryBriefs);
+  // Reserve 1 slot for a due AntiFund portfolio brief if no selected story already covered one,
+  // before event-stripped operatorTopicSignals can consume remaining slots.
+  const portfolioReserveEligible = Boolean(
+    pendingPortfolioCompany
+    && !isAntiFundPortfolioSnapshotExpired(now.getTime())
+    && !briefs.some(briefIsCompanyLed)
+    && !storyCandidates.some((story) => Boolean(portfolioCompanyForStory(story, documents, now.getTime())))
+    && getGeoffreyContentMixDecision({
+      content: pendingPortfolioCompany.name,
+      topic: pendingPortfolioCompany.category,
+      portfolioCompanyContext: buildAntiFundPortfolioContext(
+        pendingPortfolioCompany,
+        'constructive_conviction',
+      ),
+    }, committedTweets).allowed,
+  );
+  const maxOperatorTopicSignalBriefs = durable
+    ? Math.min(2, Math.max(0, briefCount - desiredStoryBriefs - (portfolioReserveEligible ? 1 : 0)))
+    : Math.max(0, briefCount - desiredStoryBriefs);
+  const operatorSignalCap = Math.max(0, briefCount - desiredStoryBriefs - (portfolioReserveEligible ? 1 : 0));
   const operatorTopicSignals = selectOperatorTopicSignals(
     trending || [],
     voiceProfile,
@@ -2467,9 +2511,11 @@ export function buildGenerationBriefsV2({
     left.attemptDecision.attemptedRunCount - right.attemptDecision.attemptedRunCount
     || left.index - right.index
   )).map((entry) => entry.signal);
+  // Followed-network engagement can select a subject (and join a live sourced story),
+  // capped before pending portfolio / story slots so unverified cues cannot crowd them out.
   let operatorTopicSignalBriefs = 0;
   for (const signal of operatorTopicSignals) {
-    if (briefs.length >= briefCount || operatorTopicSignalBriefs >= maxOperatorTopicSignalBriefs) break;
+    if (briefs.length >= operatorSignalCap || operatorTopicSignalBriefs >= maxOperatorTopicSignalBriefs) break;
     const key = topicKey(signal.subject);
     if (usedTopics.has(key)) continue;
     if (isOperatorTopicSignalAlreadyCommittedV2(signal.subject, committedTweets)) continue;
@@ -2532,46 +2578,11 @@ export function buildGenerationBriefsV2({
     operatorTopicSignalBriefs += 1;
   }
 
-  // Current X interests get first use of topic/company quotas. Research may
-  // fill the remaining slots, but cannot suppress an otherwise eligible signal.
+  const slotCapBeforePortfolio = portfolioReserveEligible ? Math.max(0, briefCount - 1) : briefCount;
   for (const story of storyCandidates) {
-    if (briefs.length >= briefCount) break;
+    if (briefs.length >= slotCapBeforePortfolio) break;
     appendStory(story);
     if (briefs.filter(brief => brief.evidenceMode === 'verified_source').length >= desiredStoryBriefs) break;
-  }
-
-  const nativeCompanySubjectPending = operatorCandidates.some((candidate) => (
-    isCompanyLedGeoffreyPost({
-      content: [
-        candidate.topic,
-        candidate.historicalAngle,
-        ...(candidate.personalTopicSignals || []),
-      ].filter(Boolean).join(' '),
-      topic: candidate.topic,
-    })
-  ));
-  // A sparse standing-conviction slot can count toward the core business-tech
-  // floor, but it never competes with a native company subject already present
-  // in operator taste or current engagement.
-  if (
-    pendingPortfolioCompany
-    && !isAntiFundPortfolioSnapshotExpired(now.getTime())
-    && briefs.length < briefCount
-    && !nativeCompanySubjectPending
-    && !briefs.some(briefIsCompanyLed)
-    && getGeoffreyContentMixDecision({
-      content: pendingPortfolioCompany.name,
-      topic: pendingPortfolioCompany.category,
-      portfolioCompanyContext: buildAntiFundPortfolioContext(
-        pendingPortfolioCompany,
-        'constructive_conviction',
-      ),
-    }, committedTweets).allowed
-  ) {
-    const portfolioBrief = antiFundPortfolioBrief(pendingPortfolioCompany, briefs.length);
-    briefs.push(portfolioBrief);
-    usedTopics.add(topicKey(portfolioBrief.topic));
-    reservedConcreteSubjects.push(pendingPortfolioCompany.name);
   }
 
   const recentAttemptedSubjects = recentOperatorAttemptIdeas(
@@ -2677,19 +2688,21 @@ export function buildGenerationBriefsV2({
       && !usedTopics.has(topicKey(candidate.topic))
     ))
     : [];
-  const exploitBriefCap = eligibleExplorationCandidates.length > 0 ? Math.max(0, briefCount - 1) : briefCount;
+  const effectiveBriefCap = portfolioReserveEligible ? Math.max(0, briefCount - 1) : briefCount;
+  const exploitBriefCap = eligibleExplorationCandidates.length > 0 ? Math.max(0, effectiveBriefCap - 1) : effectiveBriefCap;
   const businessTechTarget = geoffreyPortfolio ? Math.ceil(briefCount * 0.7) : 0;
   let businessTechCount = briefs.filter((brief) => BUSINESS_TECH_OPERATOR_DOMAINS.has(
     classifyGeoffreyTopicDomain(`${brief.topic} ${brief.title}`),
   )).length;
   for (const candidate of rankedOperatorCandidates.filter(isBusinessTechOperatorCandidate)) {
-    if (businessTechCount >= businessTechTarget || briefs.length >= exploitBriefCap) break;
+    const reservedPortfolioTech = portfolioReserveEligible && !briefs.some(briefIsCompanyLed) ? 1 : 0;
+    if (businessTechCount + reservedPortfolioTech >= businessTechTarget || briefs.length >= exploitBriefCap) break;
     if (eligibleExplorationCandidates.includes(candidate)) continue;
     if (appendOperator(candidate, operatorCandidates.indexOf(candidate))) businessTechCount += 1;
   }
 
   for (const explorationCandidate of eligibleExplorationCandidates) {
-    if (briefs.length >= briefCount) break;
+    if (briefs.length >= effectiveBriefCap) break;
     const countBefore = briefs.length;
     if (appendOperator(explorationCandidate, operatorCandidates.indexOf(explorationCandidate)) && briefs.length > countBefore) {
       briefs[briefs.length - 1].explorationReserved = true;
@@ -2697,6 +2710,35 @@ export function buildGenerationBriefsV2({
     }
   }
 
+  for (const candidate of rankedOperatorCandidates) {
+    if (briefs.length >= effectiveBriefCap) break;
+    appendOperator(candidate, operatorCandidates.indexOf(candidate));
+  }
+
+  // Fill the reserved portfolio slot once actual selected briefs are known;
+  // only actual selected company-led briefs supersede the due portfolio slot.
+  if (
+    pendingPortfolioCompany
+    && !isAntiFundPortfolioSnapshotExpired(now.getTime())
+    && briefs.length < briefCount
+    && !briefs.some(briefIsCompanyLed)
+    && getGeoffreyContentMixDecision({
+      content: pendingPortfolioCompany.name,
+      topic: pendingPortfolioCompany.category,
+      portfolioCompanyContext: buildAntiFundPortfolioContext(
+        pendingPortfolioCompany,
+        'constructive_conviction',
+      ),
+    }, committedTweets).allowed
+  ) {
+    const portfolioBrief = antiFundPortfolioBrief(pendingPortfolioCompany, briefs.length);
+    briefs.push(portfolioBrief);
+    usedTopics.add(topicKey(portfolioBrief.topic));
+    reservedConcreteSubjects.push(pendingPortfolioCompany.name);
+  }
+
+  // If native slots did not consume capacity (e.g. a selected brief was already company-led),
+  // fill any remaining space up to briefCount with additional operator candidates or stories.
   for (const candidate of rankedOperatorCandidates) {
     if (briefs.length >= briefCount) break;
     appendOperator(candidate, operatorCandidates.indexOf(candidate));

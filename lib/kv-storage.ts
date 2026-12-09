@@ -2775,10 +2775,22 @@ export async function upsertSourceDocuments(agentId: string, documents: SourceDo
     const current = await getSourceDocuments(agentId, MAX_SOURCE_DOCUMENTS);
     const normalized = documents.map((entry) => {
       const previous = agentId === '13' ? current.find(d => d.id === entry.id) : undefined;
-      // Withdrawal is explicit evidence, never erased by absence in a refresh.
+      // Withdrawal and original observation timestamps are evidence, never erased or renewed on refetch.
       const invalidation = Object.fromEntries(['withdrawn', 'withdrawnAt', 'contradicted', 'contradictedAt']
         .filter(key => previous?.metadata?.[key]).map(key => [key, previous!.metadata[key]]));
-      return { ...entry, agentId, schemaVersion: 2 as const, metadata: { ...entry.metadata, ...invalidation } };
+      const preservedObservedAt = entry.metadata?.observedAt
+        || previous?.metadata?.observedAt
+        || previous?.fetchedAt;
+      return {
+        ...entry,
+        agentId,
+        schemaVersion: 2 as const,
+        metadata: {
+          ...entry.metadata,
+          ...invalidation,
+          ...(preservedObservedAt ? { observedAt: preservedObservedAt } : {}),
+        },
+      };
     });
     const retained = mergeRecordsById(current, normalized).filter((entry) => {
       const fetchedAt = Date.parse(entry.fetchedAt);
@@ -3483,7 +3495,7 @@ export interface TrendingCacheSnapshot {
   isFresh: boolean;
 }
 
-const TRENDING_CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
+const TRENDING_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 
 export async function getTrendingCacheSnapshot(agentId: string): Promise<TrendingCacheSnapshot | null> {
   const entry = await kvGet<TrendingCacheEntry>(KEYS.agentTrendingCache(agentId));

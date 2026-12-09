@@ -29,7 +29,11 @@ const MAX_DOCUMENTS_PER_ADAPTER = 40;
 const DEFAULT_OFFICIAL_HOST_ALLOWLIST = [
   'anthropic.com',
   'arxiv.org',
+  'blog.google',
+  'deepmind.google',
+  'engineering.fb.com',
   'github.com',
+  'huggingface.co',
   'nasa.gov',
   'blogs.nvidia.com',
   'openai.com',
@@ -53,6 +57,70 @@ export const DEFAULT_RESEARCH_FEEDS: ResearchFeedConfig[] = [
     trustTier: 'primary',
     topics: ['AI', 'inference', 'software', 'company formation'],
     sourceType: 'official',
+  },
+  {
+    id: 'google-ai-blog',
+    url: 'https://blog.google/technology/ai/rss/',
+    publisher: 'Google AI',
+    trustTier: 'primary',
+    topics: ['AI', 'models', 'products', 'startups'],
+    sourceType: 'official',
+  },
+  {
+    id: 'google-deepmind-blog',
+    url: 'https://deepmind.google/blog/rss.xml',
+    publisher: 'Google DeepMind',
+    trustTier: 'primary',
+    topics: ['AI', 'research', 'models', 'robotics'],
+    sourceType: 'official',
+  },
+  {
+    id: 'meta-engineering',
+    url: 'https://engineering.fb.com/feed/',
+    publisher: 'Meta Engineering',
+    trustTier: 'primary',
+    topics: ['AI', 'infrastructure', 'open source', 'systems'],
+    sourceType: 'official',
+  },
+  {
+    id: 'huggingface-blog',
+    url: 'https://huggingface.co/blog/feed.xml',
+    publisher: 'Hugging Face',
+    trustTier: 'primary',
+    topics: ['AI', 'open source', 'models', 'inference'],
+    sourceType: 'official',
+  },
+  {
+    id: 'techcrunch-ai',
+    url: 'https://techcrunch.com/category/artificial-intelligence/feed/',
+    publisher: 'TechCrunch AI',
+    trustTier: 'community',
+    topics: ['AI', 'startups', 'funding', 'products'],
+    sourceType: 'rss_atom',
+  },
+  {
+    id: 'techcrunch-venture',
+    url: 'https://techcrunch.com/category/venture/feed/',
+    publisher: 'TechCrunch Venture',
+    trustTier: 'community',
+    topics: ['startups', 'venture', 'funding', 'acquisitions'],
+    sourceType: 'rss_atom',
+  },
+  {
+    id: 'theverge-ai',
+    url: 'https://www.theverge.com/rss/ai-artificial-intelligence/index.xml',
+    publisher: 'The Verge AI',
+    trustTier: 'community',
+    topics: ['AI', 'technology', 'products'],
+    sourceType: 'rss_atom',
+  },
+  {
+    id: 'arstechnica-ai',
+    url: 'https://arstechnica.com/ai/feed/',
+    publisher: 'Ars Technica AI',
+    trustTier: 'community',
+    topics: ['AI', 'technology', 'infrastructure'],
+    sourceType: 'rss_atom',
   },
   {
     id: 'nasa-technology',
@@ -323,7 +391,13 @@ function feedDocument({
     claims,
     topics: feed.topics,
     query,
-    metadata: { publishedAtKnown: publishedAt !== '1970-01-01T00:00:00.000Z' },
+    metadata: {
+      publishedAtKnown: publishedAt !== '1970-01-01T00:00:00.000Z',
+      ...(publishedAt !== '1970-01-01T00:00:00.000Z'
+        && ['rss_atom', 'news_search', 'official'].includes(sourceType)
+        ? { observedAt: publishedAt }
+        : {}),
+    },
   };
 }
 
@@ -343,7 +417,12 @@ const OPERATOR_QUERY_DOMAIN_PATTERN = new RegExp(
 
 function googleNewsSearchText(query: string): string {
   const subject = query.replace(OPERATOR_QUERY_DOMAIN_PATTERN, '').trim();
-  if (subject === query.trim()) return significantResearchTokens(query).slice(0, 5).join(' ');
+  const formatBroadQuery = (tokens: string[]) => (
+    tokens.length >= 4
+      ? `${tokens[0]} (${tokens.slice(1, 5).join(' OR ')})`
+      : tokens.join(' ')
+  );
+  if (subject === query.trim()) return formatBroadQuery(significantResearchTokens(query).slice(0, 5));
 
   const namedSubjects = subject
     .split(',')
@@ -352,12 +431,12 @@ function googleNewsSearchText(query: string): string {
     .slice(0, 2);
   return namedSubjects.length > 0
     ? namedSubjects.map((entry) => `"${entry}"`).join(' ')
-    : significantResearchTokens(query).slice(0, 5).join(' ');
+    : formatBroadQuery(significantResearchTokens(query).slice(0, 5));
 }
 
 function googleNewsQueryUrl(query: string): string {
   const url = new URL('https://news.google.com/rss/search');
-  url.searchParams.set('q', `${googleNewsSearchText(query)} when:14d`);
+  url.searchParams.set('q', `${googleNewsSearchText(query)} when:3d`);
   url.searchParams.set('hl', 'en-US');
   url.searchParams.set('gl', 'US');
   url.searchParams.set('ceid', 'US:en');

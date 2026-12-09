@@ -739,7 +739,24 @@ it('demotes single-source SDK maintenance below an owner-aligned capital shift w
   expect(release.scores.consequence).toBeLessThan(.55);
   expect(release.scores.evidenceStrength).toBeLessThan(.72);
   const [withoutNetwork] = score([{ ...major, metadata: {} }]);
-  expect(shift.scores.total - withoutNetwork.scores.total).toBeCloseTo(.18, 4);
+  expect(shift.scores.total).toBeGreaterThan(withoutNetwork.scores.total);
+  const xMajor = { ...major, sourceType: 'x' as const };
+  const [xShift] = score([xMajor]);
+  const [xWithoutNetwork] = score([{ ...xMajor, metadata: {} }]);
+  expect(xShift.scores.total - xWithoutNetwork.scores.total).toBeCloseTo(.18, 4);
+  const breakingRss = source({
+    id: 'rss-breaking-1',
+    title: 'Acme raises $1 billion funding to expand AI inference capacity',
+    publisher: 'Acme',
+    topics: ['AI startups'],
+    entities: ['Acme'],
+    excerpt: 'Acme raised $1 billion to double AI startup inference capacity and cut customer costs by 40%.',
+    isPrimary: true,
+    claims: [{ id: 'claim-breaking', text: 'Acme raised $1 billion to expand AI startup inference capacity.', kind: 'fact', confidence: .95, entities: ['Acme'] }],
+  });
+  const [breakingCluster] = score([breakingRss]);
+  expect(breakingCluster.scores.consequence).toBeGreaterThanOrEqual(.61);
+  expect(breakingCluster.scores.total).toBeGreaterThanOrEqual(.58);
   const { buildGenerationBriefsV2 } = await import('@/lib/generation-v2');
   const { DEFAULT_CONTENT_STYLE } = await import('@/lib/content-style');
   const briefs = buildGenerationBriefsV2({ count: 1, stories: [shift], documents: [major], trending: null, allTweets: [], learnings: null,

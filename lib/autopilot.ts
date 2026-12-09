@@ -1310,6 +1310,21 @@ export async function selfHealAutopilotQueue(
   };
 }
 
+export function autopilotQueueDispatchScore(tweet: Tweet, now = Date.now()): number {
+  const baseScore = typeof tweet.rewardPrediction === 'number' && Number.isFinite(tweet.rewardPrediction)
+    ? tweet.rewardPrediction
+    : ((tweet.candidateScore ?? 0) / 100);
+  const isSourcedNews = tweet.sourceLane !== 'banger_return' && Boolean(
+    tweet.storyClusterId
+    || tweet.evidenceReferences?.some((ref) => Boolean(ref.sourceDocumentId))
+    || tweet.generationEvidenceReferences?.some((ref) => Boolean(ref.sourceDocumentId)),
+  );
+  if (!isSourcedNews) return baseScore;
+  const expiresAt = queuedDraftExpiresAt(tweet);
+  const urgentNewsBoost = Number.isFinite(expiresAt) && expiresAt - now <= 12 * 3600_000 ? 0.25 : 0;
+  return baseScore + urgentNewsBoost;
+}
+
 /**
  * Run full autopilot for a single agent — posting + replies.
  */
@@ -1597,7 +1612,9 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
     };
   }
 
+  const dispatchNow = Date.now();
   const rankedQueue = [...confidenceFiltered].sort((a, b) =>
+    autopilotQueueDispatchScore(b, dispatchNow) - autopilotQueueDispatchScore(a, dispatchNow) ||
     (b.candidateScore ?? 0) - (a.candidateScore ?? 0) ||
     (b.confidenceScore ?? 0) - (a.confidenceScore ?? 0) ||
     a.createdAt.localeCompare(b.createdAt)

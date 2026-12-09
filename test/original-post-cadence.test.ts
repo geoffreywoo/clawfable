@@ -99,15 +99,24 @@ it('settles a five-slot reserve at three per day and requests only the missing u
   expect(forecast(queue)).toMatchObject({ coveredSlots: 3, uncoveredSlots: 2, refillableSlots: 0, beyondFreshHorizonUncoveredSlots: 2 });
 });
 
-it('respects available queue capacity while replacing drafts that expire before any posting slot', () => {
+it('refills uncovered near-horizon slots even when expiring drafts exceed covered slots', () => {
   const now = Date.parse('2026-12-08T08:00:00Z');
   const first = originalPostingCadence('13', [], now, 3).slots[0];
   const expiresAt = new Date(Date.parse(first) + 1).toISOString();
   const queue = ['a', 'b', 'c', 'd', 'e'].map(id => ({ id, expiresAt }));
   const forecast = (drafts: typeof queue) => forecastUpcomingPostingSlots('13', [], drafts, 5, 3, now);
-  expect(forecast(queue)).toMatchObject({ coveredSlots: 1, uncoveredSlots: 4, refillableSlots: 0 });
-  expect(forecast([...queue.slice(1), queue[1]])).toMatchObject({ refillableSlots: 1 });
+  expect(forecast(queue)).toMatchObject({ coveredSlots: 1, uncoveredSlots: 4, refillableSlots: 2 });
   expect(forecast(queue.map(row => ({ ...row, expiresAt: first })))).toMatchObject({ coveredSlots: 0, refillableSlots: 3 });
+
+  const twoPerDayNow = Date.parse('2026-12-08T13:00:00Z');
+  const fourPerDaySlots = originalPostingCadence('13', [], twoPerDayNow, 4).slots;
+  const beforeSlot2 = new Date(Date.parse(fourPerDaySlots[1]) - 60_000).toISOString();
+  const expiringPair = ['news-1', 'news-2'].map(id => ({ id, expiresAt: beforeSlot2 }));
+  expect(forecastUpcomingPostingSlots('13', [], expiringPair, 2, 4, twoPerDayNow)).toMatchObject({
+    coveredSlots: 1,
+    uncoveredSlots: 1,
+    refillableSlots: 1,
+  });
 });
 
 it('treats the exact fresh-draft expiry as outside the refill horizon', () => {

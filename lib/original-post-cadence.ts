@@ -114,10 +114,8 @@ export function forecastUpcomingPostingSlots(agentId: string, postLog: PostLogEn
   }
   const uncovered = slots.filter(slot => slot.tweetId === null);
   const nearUncovered = uncovered.filter(slot => Date.parse(slot.slotAt) < now + FRESH_SOURCE_LIFETIME_MS).length;
-  // Drafts already unusable at the very next slot cannot occupy reserve capacity.
-  const nextSlot = slots.length ? Date.parse(slots[0].slotAt) : now;
-  const validDepth = candidates.filter(([, deadline]) => deadline > nextSlot).length;
-  const refillableSlots = Math.min(nearUncovered, Math.max(0, target - validDepth));
+  const coveredSlots = slots.length - uncovered.length;
+  const refillableSlots = Math.min(nearUncovered, Math.max(0, target - coveredSlots));
   return { slots, coveredSlots: slots.length - uncovered.length, uncoveredSlots: uncovered.length,
     refillableSlots, beyondFreshHorizonUncoveredSlots: uncovered.length - nearUncovered, expiringBeforeSlotIds };
 }

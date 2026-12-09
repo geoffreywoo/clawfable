@@ -111,3 +111,55 @@ it('separates a 72-hour opinion horizon from factual source deadlines', () => {
   expect(Date.parse(buildSubjectPacket(factual, [early], now).expiresAt)).toBe(now + hour);
   expect(isCurrentSourceEvidence({ ...primary, sourceType: 'official', isPrimary: false }, now + 25 * hour)).toBe(false);
 });
+
+it('keeps an evolving durable story cluster active via its current corroborating source after an older source expires', () => {
+  const staleDoc = {
+    ...source(),
+    id: 'source-stale-corroborated',
+    canonicalUrl: 'https://example.com/old',
+    publisher: 'Publication Old',
+    isPrimary: false,
+    trustTier: 'community' as const,
+    publishedAt: new Date(now - 30 * 3600_000).toISOString(),
+    fetchedAt: new Date(now - 30 * 3600_000).toISOString(),
+    metadata: { observedAt: new Date(now - 30 * 3600_000).toISOString(), expiresAt: new Date(now - 6 * 3600_000).toISOString() },
+    claims: [{ id: 'claim-stale', text: 'Acme launched a new inference cluster for enterprise buyers.', kind: 'fact' as const, confidence: 0.9, entities: ['Acme'] }],
+  };
+  const freshDoc = {
+    ...source(),
+    id: 'source-fresh-corroborated',
+    canonicalUrl: 'https://example.com/fresh',
+    publisher: 'Publication Fresh',
+    isPrimary: false,
+    trustTier: 'community' as const,
+    publishedAt: new Date(now - 2 * 3600_000).toISOString(),
+    fetchedAt: new Date(now - 2 * 3600_000).toISOString(),
+    metadata: { observedAt: new Date(now - 2 * 3600_000).toISOString(), expiresAt: new Date(now + 22 * 3600_000).toISOString() },
+    claims: [{ id: 'claim-fresh', text: 'Acme launched a new inference cluster for enterprise buyers.', kind: 'fact' as const, confidence: 0.9, entities: ['Acme'] }],
+  };
+  const stories = clusterAndQualifySources({
+    agentId: 'retention-test',
+    documents: [staleDoc, freshDoc],
+    agenda,
+    existingClusters: [],
+    blocks: [],
+    now: new Date(now),
+  });
+  stories[0].scores = { identityFit: .9, evidenceStrength: .9, consequence: .9, freshness: .95, novelty: .9, networkMomentum: 0, total: .9 };
+  const briefs = buildGenerationBriefsV2({
+    count: 1,
+    durable: true,
+    stories,
+    documents: [staleDoc, freshDoc],
+    voiceProfile: { tone: 'direct', topics: ['AI', 'startups'], antiGoals: [], communicationStyle: 'concise', summary: 'A startup founder.' },
+    analysis: { engagementPatterns: { topTopics: ['AI', 'startups'] } } as any,
+    learnings: null,
+    style: { autonomyMode: 'balanced', trendMixTarget: 50, trendTolerance: 'moderate', exploration: { underusedTopics: [] } } as any,
+    trending: null,
+    allTweets: [],
+    now: new Date(now),
+  });
+  const brief = briefs.find(b => b.storyClusterId === stories[0].id);
+  expect(brief).toBeDefined();
+  expect(brief!.sourceDocumentIds).toEqual([freshDoc.id]);
+});

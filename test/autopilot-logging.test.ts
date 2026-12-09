@@ -3137,4 +3137,28 @@ describe('autopilot remote debug logging', () => {
 
     expect(repairEntry).toBeDefined();
   });
+
+  it('prioritizes urgent expiring verified news ahead of higher-scoring evergreen queue drafts', async () => {
+    const { autopilotQueueDispatchScore } = await import('@/lib/autopilot');
+    const fixedNow = Date.parse('2026-12-08T12:00:00Z');
+    const evergreen = {
+      ...validQueuedTweet,
+      id: 'evergreen-1',
+      candidateScore: 86,
+      rewardPrediction: 0.86,
+      storyClusterId: null,
+      assessmentReceipt: { validUntil: '2026-12-11T12:00:00Z' },
+    } as unknown as Tweet;
+    const expiringNews = {
+      ...validQueuedTweet,
+      id: 'news-1',
+      candidateScore: 78,
+      rewardPrediction: 0.78,
+      storyClusterId: 'story-breaking-1',
+      evidenceReferences: [{ sourceDocumentId: 'doc-1', url: 'https://example.com', publisher: 'OpenAI' }],
+      assessmentReceipt: { validUntil: '2026-12-08T20:00:00Z' },
+    } as unknown as Tweet;
+    expect(autopilotQueueDispatchScore(expiringNews, fixedNow))
+      .toBeGreaterThan(autopilotQueueDispatchScore(evergreen, fixedNow));
+  });
 });

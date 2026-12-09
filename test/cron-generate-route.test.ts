@@ -4,6 +4,7 @@ import { GET } from '@/app/api/cron/generate/route';
 
 const mocks = vi.hoisted(() => ({
   inspectQueue: vi.fn(), refillQueue: vi.fn(), status: vi.fn(), reconcile: vi.fn(),
+  getStoryClusters: vi.fn(async () => []), getSourceDocuments: vi.fn(async () => []), getTweets: vi.fn(async () => []),
 }));
 vi.mock('@/lib/account-access', () => ({ getPrimaryAgent: async () => ({ id: '13', isConnected: true }) }));
 vi.mock('@/lib/ai', () => ({ reconcileAiProviderAttempts: mocks.reconcile }));
@@ -14,6 +15,9 @@ vi.mock('@/lib/autopilot', async () => ({
 vi.mock('@/lib/generation-job', () => ({ durableGenerationEnabled: () => true }));
 vi.mock('@/lib/kv-storage', () => ({
   resetReadCache: vi.fn(), getPostLog: async () => [],
+  getStoryClusters: mocks.getStoryClusters,
+  getSourceDocuments: mocks.getSourceDocuments,
+  getTweets: mocks.getTweets,
   getProtocolSettings: async () => ({ enabled: true, postsPerDay: 3, minQueueSize: 5 }),
 }));
 vi.mock('@/lib/reliable-generation-status', () => ({ getReliableGenerationStatus: mocks.status }));
@@ -25,6 +29,9 @@ const queue = ['a', 'b', 'c'].map(id => ({ id, expiresAt: '2026-12-09T08:00:00Z'
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mocks.getStoryClusters.mockResolvedValue([]);
+  mocks.getSourceDocuments.mockResolvedValue([]);
+  mocks.getTweets.mockResolvedValue([]);
   vi.stubEnv('CRON_SECRET', 'fixture-secret');
   vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime('2026-12-08T08:00:00Z');
 });
@@ -47,5 +54,55 @@ it('requests the single missing near-term draft and recognizes a concurrent refi
   mocks.refillQueue.mockResolvedValue(0);
   mocks.status.mockResolvedValue({ refillableSlots: 0 });
   expect((await (await GET(request())).json()).results[0]).toMatchObject({ queued: 0, reserveFull: true });
+  expect(mocks.refillQueue).toHaveBeenCalledWith(expect.objectContaining({ id: '13' }), 1, {}, { generationWorker: true });
+});
+
+it('preemptively refills one slot when reserve is evergreen-full and a fresh breaking story arrives', async () => {
+  mocks.inspectQueue.mockResolvedValue(queue);
+  mocks.refillQueue.mockResolvedValue(1);
+  mocks.status.mockResolvedValue({ refillableSlots: 0 });
+  mocks.getStoryClusters.mockResolvedValue([{
+    schemaVersion: 2,
+    id: 'breaking-1',
+    agentId: '13',
+    semanticKey: 'openai:chip:launch',
+    title: 'OpenAI launches custom silicon',
+    summary: 'OpenAI ships custom silicon.',
+    topic: 'AI compute',
+    entities: ['OpenAI'],
+    sourceDocumentIds: ['doc-breaking-1'],
+    qualifiedClaimIds: ['claim-1'],
+    primarySourceCount: 1,
+    independentSourceCount: 1,
+    evidenceQualified: true,
+    scores: { identityFit: 0.9, evidenceStrength: 0.85, consequence: 0.72, freshness: 0.99, novelty: 0.9, networkMomentum: 0, total: 0.82 },
+    firstSeenAt: '2026-12-08T07:00:00Z',
+    lastSeenAt: '2026-12-08T07:00:00Z',
+    blockedUntil: null,
+    blockReason: null,
+  }]);
+  mocks.getSourceDocuments.mockResolvedValue([{
+    schemaVersion: 2,
+    id: 'doc-breaking-1',
+    agentId: '13',
+    sourceType: 'official',
+    canonicalUrl: 'https://openai.com/news/silicon',
+    title: 'OpenAI launches custom silicon',
+    publisher: 'OpenAI',
+    publishedAt: '2026-12-08T06:00:00Z',
+    fetchedAt: '2026-12-08T06:30:00Z',
+    trustTier: 'primary',
+    isPrimary: true,
+    excerpt: 'OpenAI launches custom silicon.',
+    contentHash: 'hash-1',
+    entities: ['OpenAI'],
+    claims: [],
+    topics: ['AI'],
+    query: null,
+    metadata: { observedAt: '2026-12-08T06:00:00Z' },
+  }]);
+
+  const payload = await (await GET(request())).json();
+  expect(payload.results[0]).toMatchObject({ queued: 1, preemptiveBreakingRefill: true });
   expect(mocks.refillQueue).toHaveBeenCalledWith(expect.objectContaining({ id: '13' }), 1, {}, { generationWorker: true });
 });
