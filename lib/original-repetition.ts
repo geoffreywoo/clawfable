@@ -73,6 +73,8 @@ interface RepetitionFamily {
   queuedTweetIds: string[];
 }
 
+export type RepetitionComparatorAuthorship = 'owner_human' | 'bot_generated' | 'unknown';
+
 export interface OriginalRepetitionComparator {
   tweetId: string;
   xTweetId?: string;
@@ -80,6 +82,7 @@ export interface OriginalRepetitionComparator {
   contentHash: string;
   status: TweetStatus;
   postedAt: string | null;
+  authorship?: RepetitionComparatorAuthorship;
   reuseEligible: boolean;
   eligibilityReasons: string[];
   family: RepetitionFamily;
@@ -119,7 +122,31 @@ export function compactOriginalRepetitionContext(context: OriginalRepetitionCont
       queuedCount: context.history.queuedCount, deletedCount: context.history.deletedCount,
       omittedOversizePosts: context.history.omittedOversizePosts, omittedComparatorCount: context.history.omittedComparatorCount },
     comparators: context.comparators.map(post => ({ tweetId: post.tweetId, content: post.content, status: post.status,
-      postedAt: post.postedAt, reuseEligible: post.reuseEligible, eligibilityReasons: post.eligibilityReasons })),
+      postedAt: post.postedAt, ...(post.authorship ? { authorship: post.authorship } : {}),
+      reuseEligible: post.reuseEligible, eligibilityReasons: post.eligibilityReasons })),
+  };
+}
+
+/** Slimmed writer/ideation projection: preserves up to 4 reuseEligible winners and truncates other priors to 8 total. */
+export function slimWriterRepetitionContext(context: OriginalRepetitionContext) {
+  const winners = context.comparators.filter(post => post.reuseEligible).slice(0, 4);
+  const winnerIds = new Set(winners.map(post => post.tweetId));
+  const others = context.comparators.filter(post => !winnerIds.has(post.tweetId)).slice(0, Math.max(0, 8 - winners.length));
+  const selected = [...winners, ...others];
+  const truncateSnippet = (content: string) => content.length > 140 ? `${content.slice(0, 137)}...` : content;
+  return {
+    version: context.version,
+    observedAt: context.observedAt,
+    policy: context.policy,
+    history: { viralLikesThreshold: context.history.viralLikesThreshold, originalCount: context.history.originalCount,
+      queuedCount: context.history.queuedCount, deletedCount: context.history.deletedCount,
+      omittedOversizePosts: context.history.omittedOversizePosts,
+      omittedComparatorCount: context.history.omittedComparatorCount + Math.max(0, context.comparators.length - selected.length) },
+    comparators: selected.map(post => ({ tweetId: post.tweetId,
+      content: post.reuseEligible ? post.content : truncateSnippet(post.content),
+      status: post.status, postedAt: post.postedAt,
+      ...(post.authorship ? { authorship: post.authorship } : {}),
+      reuseEligible: post.reuseEligible, eligibilityReasons: post.eligibilityReasons })),
   };
 }
 
@@ -196,6 +223,7 @@ function isValidComparedPost(post: OriginalRepetitionComparedPost): boolean {
   const evidence = post?.viralEvidence;
   return Boolean(post && validId(post.tweetId) && validHash(post.contentHash)
     && (!post.xTweetId || validId(post.xTweetId))
+    && (post.authorship === undefined || ['owner_human', 'bot_generated', 'unknown'].includes(post.authorship))
     && ['queued', 'posted', 'deleted_from_x'].includes(post.status)
     && (post.postedAt === null || Number.isFinite(date(post.postedAt)))
     && typeof post.reuseEligible === 'boolean' && Array.isArray(post.eligibilityReasons)
@@ -420,9 +448,18 @@ export function buildOriginalRepetitionContext(input: {
       amplification, ...(humanBreakout ? { humanP90: human.p90 } : {}),
       metricCoverage: spread.metricCoverage, criterion: humanBreakout && !likesBreakout ? 'human_p90_breakout' : likesBreakout ? 'mature_likes_breakout' : 'mature_relative_spread',
     } : undefined;
+    const authorship: RepetitionComparatorAuthorship = (
+      tweet.contentProvenance === 'generated_v2'
+      || entry?.source === 'autopilot'
+      || entry?.authorshipProvenance === 'known_clawfable_generated'
+    )
+      ? 'bot_generated'
+      : (tweet.id.startsWith('timeline:') || Boolean(entry && verifiedHumanOriginal(entry)))
+        ? 'owner_human'
+        : 'unknown';
     return { tweetId: tweet.id, ...(tweet.xTweetId ? { xTweetId: tweet.xTweetId } : {}), content: tweet.content,
       contentHash: hash(tweet.content), status: tweet.status, postedAt: Number.isFinite(date(tweet.postedAt)) ? tweet.postedAt! : null,
-      reuseEligible: reasons.length === 0, eligibilityReasons: reasons.length ? reasons : ['mature_viral_proof_and_spacing_met'], family,
+      authorship, reuseEligible: reasons.length === 0, eligibilityReasons: reasons.length ? reasons : ['mature_viral_proof_and_spacing_met'], family,
       ...(viralEvidence ? { viralEvidence } : {}) };
   });
   const eligible = comparators.filter(row => row.content.length <= POLICY.maximumPostCharacters);

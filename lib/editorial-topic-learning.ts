@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Tweet, TweetPerformance } from './types';
 import { verifiedHumanOriginal, buildHumanBaseline, reachesBreakoutPercentile } from './human-spread';
 import { endorsementGatedSpreadEngagement, median } from './performance-signals';
+import { canonicalizeLearningTopic } from './learning-topic';
 
 export const EDITORIAL_TOPIC_LEARNING_VERSION = 'editorial-topic-outcomes-2';
 const DAY = 86_400_000;
@@ -71,7 +72,7 @@ function optionalCount(value: unknown): boolean {
   return value === undefined || value === null || count(value);
 }
 function isEvaluation(tweet: Tweet): boolean {
-  return tweet.experimentHoldout === true || tweet.assessmentReceipt?.evaluationOnly === true;
+  return tweet.assessmentReceipt?.evaluationOnly === true;
 }
 
 function compareWritingShapes(samples: Array<{ measuredShape?: MeasuredShape; evidenceId: string }>): EditorialSpreadComparison[] {
@@ -150,7 +151,7 @@ export function buildEditorialTopicOutcomeLearning({ tweets, performance, now = 
       postedAt: row.postedAt, followupForTweetId: undefined, quoteTweetId: undefined,
     } : undefined);
     if (!original || row.tweetId && String(row.tweetId) !== String(original.id)) continue;
-    if (!['autopilot', 'manual', 'timeline'].includes(row.source) || row.experimentHoldout === true
+    if (!['autopilot', 'manual', 'timeline'].includes(row.source)
       || row.referenceType === 'replied_to' || row.referenceType === 'retweeted') continue;
     const posted = Date.parse(row.postedAt), checked = Date.parse(row.checkedAt);
     const originalPosted = Date.parse(original.postedAt || '');
@@ -244,7 +245,10 @@ export function buildEditorialTopicOutcomeLearning({ tweets, performance, now = 
 export function editorialTopicOutcomePriorFor(learning: EditorialTopicOutcomeLearning | null | undefined,
   topic: string, recentlyCommitted = false): EditorialTopicOutcomePrior | undefined {
   if (learning?.version !== EDITORIAL_TOPIC_LEARNING_VERSION || learning.baseline.postCount < MINIMUM_BASELINE_POSTS) return undefined;
-  const prior = learning?.topics.find(row => row.topicKey === editorialTopicKey(topic));
+  const exactKey = editorialTopicKey(topic);
+  const canonicalKey = editorialTopicKey(canonicalizeLearningTopic({ topic, content: '' }));
+  const prior = learning.topics.find(row => row.topicKey === exactKey)
+    || (canonicalKey && canonicalKey !== 'general' ? learning.topics.find(row => row.topicKey === canonicalKey) : undefined);
   if (!prior || prior.sampleCount < MINIMUM_TOPIC_POSTS || !Number.isFinite(prior.adjustment)) return undefined;
   const adjustment = Math.max(-MAXIMUM_ADJUSTMENT, Math.min(MAXIMUM_ADJUSTMENT, prior.adjustment));
   return { ...prior, evidenceIds: [...prior.evidenceIds], xTweetIds: [...prior.xTweetIds],

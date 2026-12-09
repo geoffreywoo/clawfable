@@ -1,5 +1,11 @@
 import { expect, it } from 'vitest';
-import { assessRollingShapeDiversity, classifyDraftShapeSignature, recentOriginalShapeContents } from '@/lib/shape-signature';
+import {
+  assessRollingShapeDiversity,
+  classifyDraftShapeSignature,
+  getSaturatedShapes,
+  isPrescriptiveDraft,
+  recentOriginalShapeContents,
+} from '@/lib/shape-signature';
 import type { Tweet } from '@/lib/types';
 
 it.each([
@@ -7,6 +13,8 @@ it.each([
   ["i'd happily pay $200 a month for an agent", 'first_person_wishlist'],
   ['someone needs to build a better phone', 'first_person_wishlist'],
   ["inference product i'd like: physical receipts", 'first_person_wishlist'],
+  ['i want a quieter board.', 'first_person_preference'],
+  ['put a circuit breaker on every agent wallet.', 'imperative_prescription'],
   ['i bet silicon valley gets there first.', 'first_person_bet'],
   ['the defense budget makes more sense if you price compute in years instead of dollars.', 'declarative_thesis'],
   ['either they ship or the budget vanishes.', 'conditional_either'],
@@ -25,9 +33,9 @@ it('recognizes saturation in five originals and tests each boilerplate flag inde
   expect(codes(punch, ['pay the landlord.'])).toEqual([]);
   expect(codes(punch, ['pay the landlord.', 'buy the lot.'])).toEqual([]);
   expect(codes(punch, ['pay the landlord.', ...Array(4).fill('who owns it?'), 'buy the lot.'])).toEqual([]);
-  expect(codes('bet on rent, not the rack.', ['who needs a key, not a password?'])).toEqual(['shape_repeat']);
+  expect(codes('bet on rent, not the rack.', ['who needs a key, not a password?'])).toEqual(['shape_repeat_not_x_pivot']);
   expect(codes('@lab says the desk is open.', ['my inbox says otherwise.'])).toEqual([]);
-  expect(codes('@lab says the desk is open.', ['the filing states the books closed.'])).toEqual(['shape_repeat']);
+  expect(codes('@lab says the desk is open.', ['the filing states the books closed.'])).toEqual(['shape_repeat_attributed_says']);
   expect(codes('from @lab, the desk is open.', ['my inbox says otherwise.'])).toEqual([]);
 });
 
@@ -60,8 +68,21 @@ it.each(["it's distribution, not intelligence.", 'rent, not just power.', 'land,
   "it isn't a shortage. it's a queue.", 'it isn’t a shortage! It’s a queue.', 'not the lab, but the landlord.'])(
   'counts the contrast in %s across opening classes', text => {
     expect(classifyDraftShapeSignature(text).hasNotXPivot).toBe(true);
-    expect(assessRollingShapeDiversity(text, ['power, not heat.']).diagnosticCodes).toEqual(['shape_repeat']);
+    expect(assessRollingShapeDiversity(text, ['power, not heat.']).diagnosticCodes).toEqual(['shape_repeat_not_x_pivot']);
   });
+
+it('identifies prescriptive drafts, line shapes, two-beat saturation, and saturated shapes', () => {
+  expect(isPrescriptiveDraft('i want an ai pager.\nmostly so meetings end on time.')).toBe(true);
+  expect(isPrescriptiveDraft('put the meter on the desk.\nevery bill shrinks after that.')).toBe(true);
+  expect(isPrescriptiveDraft('labs hate the benchmark. i want to see the real invoice.')).toBe(true);
+  expect(isPrescriptiveDraft('cheap tokens tax attention.')).toBe(false);
+  expect(classifyDraftShapeSignature('cheap tokens tax attention.').lineShape).toBe('one_liner');
+  expect(classifyDraftShapeSignature('line one.\nline two.').lineShape).toBe('two_beat');
+  const twoBeatHistory = ['first claim.\nfirst reason.', 'second claim.\nsecond reason.', 'third claim.\nthird reason.'];
+  expect(assessRollingShapeDiversity('fresh premise.\nstill two beats.', twoBeatHistory).diagnosticCodes).toContain('shape_repeat');
+  expect(getSaturatedShapes([...twoBeatHistory, "i'd pay for a better agent", 'bet on rent, not the rack.']))
+    .toEqual(expect.arrayContaining(['first_person_wishlist', 'two_beat', 'not_x_pivot']));
+});
 
 it('avoids false positives on non-pivot phrases and non-wishlist i-would-include sentences', () => {
   expect(classifyDraftShapeSignature("it's cheap, not yet priced.").hasNotXPivot).toBe(false);

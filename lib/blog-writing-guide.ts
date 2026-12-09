@@ -429,7 +429,7 @@ export function buildProductionVoiceStylePreferences({
 
   if (styleFingerprint && styleFingerprint.avgLength > 0) {
     const parts: string[] = [
-      `Target ~${styleFingerprint.avgLength} chars (${styleFingerprint.shortPct}% short under 200 chars)`,
+      `Vary length across Geoffrey's real distribution: ~${styleFingerprint.shortPct}% sharp one-liners/punches under 140 chars, medium 150–320 char observations, and occasional longer takes when earned — never pad a sharp one-liner to hit an average length.`,
     ];
     if (typeof styleFingerprint.avgWordsPerSentence === 'number' && styleFingerprint.avgWordsPerSentence > 0) {
       parts.push(`~${styleFingerprint.avgWordsPerSentence} words per sentence`);

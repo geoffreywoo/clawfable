@@ -1404,3 +1404,70 @@ it('can promote a novel owner-directed premise over a high generator self-rank w
   expect(winner.premiseRanking.consequence).toBeGreaterThan(reserve.premiseRanking.consequence);
   expect(winner.premiseRanking.score).toBeGreaterThan(reserve.premiseRanking.score);
 });
+
+it('penalizes prescriptive and diagnostic premises while weighting fresh verified news and 0.40 vote weight', () => {
+  const comparison = {
+    scores: new Map([['prescriptive', .9], ['sharp-news', .9]]),
+    provider: 'google' as const,
+    model: 'gemini-4-carbon',
+  };
+  const ideas = [
+    { id: 'prescriptive', briefId: 'a', topic: 'agents', publicMove: 'i want an agent that checks invoices cleanly.',
+      generatorRankScore: .85, noveltyScore: .8, identityScore: .8, takeMode: 'named_conviction', diagnosticCodes: ['generated_writing_pattern'] },
+    { id: 'sharp-news', briefId: 'b', topic: 'compute', publicMove: 'rack power beats rack silicon when grid queues hit four years.',
+      generatorRankScore: .75, noveltyScore: .8, identityScore: .8, takeMode: 'one_liner' },
+  ] as unknown as Parameters<typeof rankOriginalPremises>[0];
+  const subjects = [
+    { id: 'a', topic: 'agents', evidenceMode: 'operator_opinion', sourceDocumentIds: [], freshnessScore: 0, editorialContext: {} },
+    { id: 'b', topic: 'compute', evidenceMode: 'verified_source', sourceDocumentIds: ['doc-1'], freshnessScore: .95, editorialContext: {} },
+  ] as unknown as Parameters<typeof rankOriginalPremises>[1];
+  const [winner, loser] = rankOriginalPremises(ideas, subjects, null, null, comparison);
+  expect(winner.id).toBe('sharp-news');
+  expect(winner.premiseRanking.comparison).toBe(.9);
+  expect(loser.id).toBe('prescriptive');
+  expect(winner.premiseRanking.score - loser.premiseRanking.score).toBeGreaterThan(.08);
+});
+
+it('runs cross-provider idea_judgment with author context even when all qualified ideas belong to one subject', async () => {
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  vi.stubEnv('OPENAI_API_KEY', 'offline-openai');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'offline-fable');
+  vi.stubEnv('GEMINI_API_KEY', 'offline-carbon');
+  const input = await setup('13');
+  const steering = vi.spyOn(steeringStore, 'claimEditorialSteeringForJob').mockResolvedValue([]);
+  const normal = harness.generate.getMockImplementation()!;
+  let ideaJudgePrompt: any = null;
+  let ideaJudgeExclude: string[] | undefined;
+  let ideaProvider: string | undefined;
+  harness.generate.mockImplementation(async (options: GenerateTextOptions) => {
+    if (options.task === 'idea_judgment') {
+      ideaJudgePrompt = JSON.parse(options.prompt!);
+      ideaJudgeExclude = options.excludeProviders;
+      const ids = ideaJudgePrompt.premises.map((r: any) => r.id);
+      const target = options.modelChain?.[0] ?? { provider: 'anthropic' as const, model: 'claude-fable' };
+      return { provider: target.provider, model: target.model, text: JSON.stringify({ scores: ids.map((id: string) => ({ id, score: .75 })) }) };
+    }
+    const res = await normal(options);
+    if (options.task === 'idea_generation') {
+      ideaProvider = options.modelChain?.[0]?.provider ?? res.provider;
+      const subjectIds = JSON.parse(options.prompt!).subjects.map((s: any) => s.briefId);
+      const parsed = JSON.parse(res.text);
+      parsed.ideas = parsed.ideas.map((item: any, idx: number) => (
+        subjectIds.length > 1 && item.briefId === subjectIds[1]
+          ? { ...item, publicMove: `product idea: someone should build dashboard tool ${idx}.`, takeMode: 'named_conviction' }
+          : item
+      ));
+      return { ...res, text: JSON.stringify(parsed), provider: ideaProvider as any };
+    }
+    const target = options.modelChain?.[0] ?? { provider: res.provider, model: res.model };
+    return { ...res, ...target, providerModel: target.model + '-snapshot' };
+  });
+  try {
+    await generateOriginalProduction(input);
+    expect(ideaJudgePrompt).toBeTruthy();
+    expect(ideaJudgePrompt.authorSummary).toBeTruthy();
+    expect(Array.isArray(ideaJudgePrompt.voiceExamples)).toBe(true);
+    expect(ideaJudgePrompt.voiceExamples.length).toBeGreaterThanOrEqual(1);
+    expect(ideaJudgeExclude).toEqual([ideaProvider]);
+  } finally { steering.mockRestore(); vi.unstubAllEnvs(); }
+});

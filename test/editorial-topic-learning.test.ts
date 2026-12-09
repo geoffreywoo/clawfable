@@ -102,8 +102,8 @@ describe('mature topic outcome learning', () => {
     const cases: Array<[Partial<Tweet>, Partial<TweetPerformance>]> = [
       [{ status: 'deleted_from_x' }, {}], [{ status: 'quarantined' }, {}],
       [{ quarantinedAt: iso(NOW) }, {}], [{ type: 'reply' }, {}], [{ type: 'quote' }, {}],
-      [{ experimentHoldout: true }, {}], [{ assessmentReceipt: { evaluationOnly: true } as Tweet['assessmentReceipt'] }, {}],
-      [{}, { referenceType: 'replied_to' }], [{}, { referenceType: 'retweeted' }], [{}, { experimentHoldout: true }],
+      [{ assessmentReceipt: { evaluationOnly: true } as Tweet['assessmentReceipt'] }, {}],
+      [{}, { referenceType: 'replied_to' }], [{}, { referenceType: 'retweeted' }],
       [{}, { checkedAt: iso(NOW + DAY) }], [{}, { postedAt: iso(NOW + DAY) }],
       [{}, { postedAt: iso(NOW - 200 * DAY) }], [{}, { postedAt: 'invalid' }],
       [{}, { checkedAt: 'invalid' }], [{}, { likes: NaN }], [{}, { retweets: -1 }],
@@ -120,6 +120,8 @@ describe('mature topic outcome learning', () => {
       expect(result.baseline.postCount, JSON.stringify([tweetOverride, performanceOverride])).toBe(7);
       expect(result.topics.some(row => row.topicKey === 'robotics')).toBe(false);
     }
+    const holdout = fixture();
+    expect(build({ tweets: [{ ...holdout.tweets[0], experimentHoldout: true }, ...holdout.tweets.slice(1)], performance: holdout.performance }).baseline.postCount).toBe(8);
     expect(build({ tweets: [], performance: fixture().performance }).baseline.postCount).toBe(0);
     expect(() => build({ tweets: [original(0), original(1, 'markets', { agentId: 'other-account' })] })).toThrow('account_mismatch');
     expect(() => build({ now: Infinity })).toThrow('invalid_time');
@@ -155,7 +157,7 @@ describe('mature topic outcome learning', () => {
     const negative = editorialTopicOutcomePriorFor(result, 'markets', true)!;
     expect(negative.adjustment).toBeLessThan(0);
     expect(negative.adjustment).toBeGreaterThanOrEqual(-.25);
-    expect(editorialTopicOutcomePriorFor(result, 'robotics builders')).toBeUndefined();
+    expect(editorialTopicOutcomePriorFor(result, 'robotics builders')?.topicKey).toBe('robotics');
     expect(editorialTopicOutcomePriorFor(result, 'Independent authored observation')).toBeUndefined();
     expect(result.topics[0].adjustment).toBe(.25); // applying a suppression never mutates frozen evidence
   });

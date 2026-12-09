@@ -2763,7 +2763,12 @@ export function buildGenerationBriefsV2({
       `${brief.topic} ${brief.title} ${brief.creativeSeed?.object || ''}`,
       brief.portfolioCompanyContext,
     ))
-    .slice(0, briefCount);
+    .slice(0, briefCount)
+    .map((brief) => {
+      if (!durable || brief.topicOutcomeLearning || !topicOutcomeLearning) return brief;
+      const prior = editorialTopicOutcomePriorFor(topicOutcomeLearning, brief.topic, recentTopicKeys.has(topicKey(brief.topic)));
+      return prior ? { ...brief, topicOutcomeLearning: prior } : brief;
+    });
 }
 
 export interface VoiceGuidanceSectionV2 {
@@ -6586,6 +6591,13 @@ export function draftSourceCopyInputs(evaluation: Pick<DraftEvaluation, 'sourceD
   ]).filter(source => source.text?.trim());
 }
 
+const NOISY_REGISTER_FLOOR_DIAGNOSTICS = new Set([
+  'final_native_voice_below_floor',
+  'final_casual_startup_below_floor',
+  'final_voice_drift_risk',
+  'final_stiffness_risk',
+]);
+
 /** Shared semantic input; policy instructions and decision thresholds stay with each judge. */
 export function originalAssessmentContext(
   context: OriginalEditorialContext,
@@ -6593,15 +6605,20 @@ export function originalAssessmentContext(
   repetitionContext?: OriginalRepetitionContext,
   drafts = evaluation.draft ? [evaluation.draft] : [],
 ) {
-  const modelContext = originalModelContext(context);
+  const modelContext = originalModelContext(context, { fullRepetition: !repetitionContext });
   // The fresh final comparison set replaces the writer's older set. Keep the
   // full contexts frozen server-side; send each prior take to the editor once.
   if (repetitionContext) delete modelContext.repetitionHistory;
+  const meaningfulDiagnostics = drafts.map(draft => [
+    draft.id,
+    (draft.diagnosticCodes || []).filter(code => !NOISY_REGISTER_FLOOR_DIAGNOSTICS.has(code)),
+  ] as const);
   return {
     originalEditorialContext: modelContext,
-    ...(drafts.some(draft => draft.diagnosticCodes?.length) ? {
-      diagnosticCodes: Object.fromEntries(drafts.map(draft => [draft.id, draft.diagnosticCodes || []])),
+    ...(meaningfulDiagnostics.some(([, codes]) => codes.length > 0) ? {
+      diagnosticCodes: Object.fromEntries(meaningfulDiagnostics),
     } : {}),
+    ...(context.calibrationFlops?.length ? { calibrationFlops: context.calibrationFlops } : {}),
     selectedThought: { id: evaluation.idea.id, ...(evaluation.idea.takeMode ? { takeMode: evaluation.idea.takeMode } : {}), publicMove: ideaPublicMove(evaluation.idea),
       contentMode: evaluation.idea.contentMode, evidenceIds: evaluation.idea.evidenceIds,
       evidenceMode: evaluation.brief.evidenceMode },
@@ -7337,7 +7354,7 @@ function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleCon
     : account?.mean ?? .5;
   const localPriorWeight = Math.min(.38, .045 * arms.evidenceArms + .12 * (topic?.confidence || 0));
   const globalPriorWeight = globalSamples ? .10 : .05;
-  const judge = breakoutTakeRankScore(assessment, entry.draft.content);
+  const judge = breakoutTakeRankScore(assessment, entry.draft.content, entry.draft.diagnosticCodes);
   const measuredArm = policy?.postureArms?.find(a => a.arm === posture && a.outcomePulls > 0)?.breakoutPosterior;
   const features = extractCalibratorFeatures({ content: entry.draft.content, posture, assessment,
     topicP90Prior: topic?.breakoutRate, armBreakoutPrior: measuredArm ? measuredArm.alpha / (measuredArm.alpha + measuredArm.beta) : undefined });
@@ -7359,13 +7376,9 @@ function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleCon
 type ApprovedContender = Pick<DraftCandidate, 'id' | 'editorialDecision' | 'rewardPrediction' | 'scoreProvenance' | 'localPriorWeight' | 'globalPriorWeight'>
   & { generationProvider?: string | null };
 
-/** Compare predicted outcomes within five points of the best eligible editorial score. */
+/** Rank critic-accepted contenders by predicted spread outcome, breaking exact ties on editorial score. */
 export function rankContinuousContenders<T>(entries: T[], editorial: (entry: T) => number, outcome: (entry: T) => number): T[] {
-  const floor = Math.max(...entries.map(editorial)) - .05 - Number.EPSILON;
-  return [...entries].sort((a, b) => {
-    const byEditorial = editorial(b) - editorial(a);
-    return editorial(a) < floor || editorial(b) < floor ? byEditorial : outcome(b) - outcome(a) || byEditorial;
-  });
+  return [...entries].sort((a, b) => outcome(b) - outcome(a) || editorial(b) - editorial(a));
 }
 
 /** Compare approved copy on one critic scale. The original assessment and training vector stay bound to the draft. */
@@ -7544,7 +7557,7 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
       ...(repetitionDecision?.issue || repetitionContext && matchesOriginalCopy(repetitionContext, entry.draft.content)
         || !hasRequiredReturnProof(entry.brief, repetitionDecision?.proof) ? ['substantive_duplicate' as const] : []),
     ]);
-    if (!verdict.accepted || !Number.isFinite(breakoutTakeRankScore(assessment!, entry.draft.content))) {
+    if (!verdict.accepted || !Number.isFinite(breakoutTakeRankScore(assessment!, entry.draft.content, entry.draft.diagnosticCodes))) {
       entry.draft.status = 'rejected'; entry.draft.failureCategory = 'editorial';
       entry.draft.rejectionCodes = verdict.blockers.length ? verdict.blockers.map(code => `editorial_${code}`) : ['editorial_below_threshold'];
       continue;

@@ -35,7 +35,7 @@ export function observedEditorialExamples(history: TweetPerformance[], now: numb
   const winners = humans.filter(row => reachesBreakoutPercentile(spread(row), baseline.p90))
     .sort((a, b) => spread(b) - spread(a));
   const bots = mature.filter(row => row.source === 'autopilot' && row.authorshipProvenance === 'known_clawfable_generated');
-  const flops = bots.filter(row => row.likes >= 10 && row.likes <= 33 && spread(row) < baseline.p50)
+  const flops = bots.filter(row => spread(row) < baseline.p50 * 0.75 && row.likes < Math.max(40, baseline.likes))
     .sort((a, b) => spread(a) - spread(b));
   const observed = [...humans, ...bots].map(row => ({ ...row, relativeSpreadScore: undefined, actionRewards: undefined,
     qualityAdjustedGrowthScore: undefined, wasViral: reachesBreakoutPercentile(spread(row), baseline.p90) }));
@@ -43,6 +43,13 @@ export function observedEditorialExamples(history: TweetPerformance[], now: numb
   const frontierForecastProfile = forecasts.postures.filter(row => row.posts >= 2)
     .slice(0, 3).map(({ key, posts, wins, operatorPosts }) => ({ posture: key, posts, wins, operatorPosts }));
   return { winners, flops, frontierForecastProfile };
+}
+
+export function buildCriticCalibrationFlops(evidence: ReturnType<typeof observedEditorialExamples>) {
+  return evidence.flops
+    .filter(row => row.content && row.content.length <= 400)
+    .slice(0, 2)
+    .map(row => ({ id: row.xTweetId, text: row.content, likes: row.likes, reposts: row.retweets }));
 }
 
 export function editorialExamplesForTopic(evidence: ReturnType<typeof observedEditorialExamples>, topic: string) {

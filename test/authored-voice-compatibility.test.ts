@@ -23,7 +23,7 @@ function unmarkedFixture() {
 }
 
 describe('authored voice request compatibility', () => {
-  it('pins the v4 compact payload, ideation, writing and final request for unmarked voice', async () => {
+  it('pins the v5 compact payload, ideation, writing and final request for unmarked voice', async () => {
     const { context, idea, evaluation } = unmarkedFixture();
     const assessmentContext = originalAssessmentContext(context, evaluation);
     const final = editorialAssessmentRequest({ stage: 'final', context, variants: [{ id: 'draft-1', content: idea.publicMove }], model: 'gpt-6-astra', assessmentContext });
@@ -37,11 +37,11 @@ describe('authored voice request compatibility', () => {
       ideaTwo: hash(buildOriginalIdeationPrompt([{ briefId: idea.briefId, context }, { briefId: 'brief-2', context }])),
       writing: hash(buildOriginalWritingPrompt({ idea, context })), final: hash(final), continuousCall: hash(captured) }).toEqual({
       compact: 'a7e916f8678489a6b4adb2ac14f6b3c8bd2a1dfe80542faf170b0a67f62ac89d',
-      ideaOne: 'fe363778587133b8042cf31cff49c2541d26d92c8d8c336b688100759020853e',
-      ideaTwo: 'a7654ea26d0261fd4e9d3f2422a32a87adc8b956da6b7c392c6bb415610af8d9',
-      writing: '6880ee6de0602ae2f4c11fb51cda3698e9e20950e7b0a2aa7ba3918bd1c1b467',
+      ideaOne: '3c7b9441644e890f49baa40f545f4e6597418ce05b6b987385099ec45d04ba75',
+      ideaTwo: 'ba7619545a9c62d5b9c166ae5a4646a495b416538aef91861c9fd664fd0748ee',
+      writing: '3488589630d593945c97fed2cfc1fd879bc0d18ba2d3599e4822988fd98470b1',
       final: '6c2884d1c7c5aae31558c8418d3d390773e78d9efa397ad4525e43b55fe31661',
-      continuousCall: 'abb6bd482233d86d22a60605bb4f52f6d36ba31cb26a819321bfa5fc81abb41e',
+      continuousCall: '1fd56f06d9aa426f75af8f53464138a8b6de38813232c3e60169a2ee5ea26b39',
     });
   });
 

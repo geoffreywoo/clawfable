@@ -2434,11 +2434,14 @@ export async function getPerformanceHistory(agentId: string, limit = 50): Promis
   return raw.map((s) => parseListEntry<TweetPerformance>(s)).filter((e): e is TweetPerformance => e !== null);
 }
 
-/** The first successful weekly fit wins concurrent refreshes. Requests on other days only read it. */
+/** Refits weekly once calibrated, or every 24h while collecting enough samples to calibrate. */
 export async function weeklyOutcomeCalibrator(agentId: string, now: number, fit: () => OutcomeCalibrator): Promise<OutcomeCalibrator> {
   const key = KEYS.agentOutcomeCalibrator(agentId);
-  const fresh = (model: OutcomeCalibrator | null) => model?.version === OUTCOME_CALIBRATOR_VERSION
-    && model.fittedAt && Date.parse(model.fittedAt) > now - 7 * 86_400_000;
+  const fresh = (model: OutcomeCalibrator | null) => {
+    if (model?.version !== OUTCOME_CALIBRATOR_VERSION || !model.fittedAt) return false;
+    const ttlMs = model.calibrated ? 7 * 86_400_000 : 86_400_000;
+    return Date.parse(model.fittedAt) > now - ttlMs;
+  };
   const previous = await kvGet<OutcomeCalibrator>(key);
   if (fresh(previous)) return previous!;
   const candidate = fit();

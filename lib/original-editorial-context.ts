@@ -1,6 +1,6 @@
 import type { editorialExamplesForTopic } from './editorial-performance';
 type ObservedLessons = ReturnType<typeof editorialExamplesForTopic>;
-import { classifyDraftShapeSignature } from './shape-signature';
+import { classifyDraftShapeSignature, getSaturatedShapes } from './shape-signature';
 import type { EditorialContext } from './editorial-contract';
 import type { VoiceProfile } from './soul-parser';
 import type { SubjectPacket } from './subject-packet';
@@ -17,8 +17,8 @@ import { AUTHORED_VOICE_POLICY_VERSION } from './authored-voice-policy';
 import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import { EDITORIAL_STEERING_GUIDANCE_LIMIT } from './editorial-steering-policy';
 
-export const ORIGINAL_EDITORIAL_CONTEXT_VERSION = 'original-editorial-context-4';
-export const SUPPORTED_ORIGINAL_CONTEXT_VERSIONS = ['original-editorial-context-2', 'original-editorial-context-3', ORIGINAL_EDITORIAL_CONTEXT_VERSION] as const;
+export const ORIGINAL_EDITORIAL_CONTEXT_VERSION = 'original-editorial-context-5';
+export const SUPPORTED_ORIGINAL_CONTEXT_VERSIONS = ['original-editorial-context-2', 'original-editorial-context-3', 'original-editorial-context-4', ORIGINAL_EDITORIAL_CONTEXT_VERSION] as const;
 export const ORIGINAL_VOICE_EXAMPLE_LIMIT = 6;
 export const MIN_ORIGINAL_VOICE_EXAMPLES = 3;
 export const ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS = 20_000;
@@ -78,6 +78,8 @@ export interface OriginalEditorialContext extends EditorialContext {
   contrastiveRegister?: ObservedLessons['contrastiveRegister'];
   styleMode?: 'shitpoast';
   recentShapes?: ReturnType<typeof classifyDraftShapeSignature>[];
+  saturatedShapes?: string[];
+  calibrationFlops?: Array<{ id: string; text: string; likes: number; reposts: number }>;
   /** Prior public takes are comparison data, never voice anchors or factual evidence. */
   repetitionHistory?: OriginalRepetitionContext;
   /** Audit which generated appendices were kept out of the compact owner contract. */
@@ -238,6 +240,7 @@ export function buildOriginalEditorialContext(input: {
   styleMode?: 'shitpoast';
   previousPremises?: string[];
   recentOriginals?: string[];
+  calibrationFlops?: Array<{ id: string; text: string; likes: number; reposts: number }>;
   repetitionHistory?: OriginalRepetitionContext;
   portfolioCompanyContext?: PortfolioCompanyGenerationContext | null;
   verifiedEntityMentions?: VerifiedEntityMention[];
@@ -268,6 +271,8 @@ export function buildOriginalEditorialContext(input: {
     ...requiredGuidance.filter(rule => rule.kind === 'preference'),
   ];
   const examples = eligibleOriginalVoiceExamples(input.voiceExamples).slice(0, ORIGINAL_VOICE_EXAMPLE_LIMIT);
+  const saturatedShapes = input.recentOriginals?.length ? getSaturatedShapes(input.recentOriginals) : [];
+  const calibrationFlops = (input.calibrationFlops || []).slice(0, 2).map(flop => ({ ...flop }));
   const context: OriginalEditorialContext = {
     contextVersion: ORIGINAL_EDITORIAL_CONTEXT_VERSION,
     ...(input.styleMode === 'shitpoast' ? { styleMode: input.styleMode } : {}),
@@ -280,6 +285,8 @@ export function buildOriginalEditorialContext(input: {
       expiresAt: input.subject.expiresAt, permittedModes: [...input.subject.permittedModes] },
     ...modeGuidance(input.contentMode),
     ...(input.recentOriginals?.length ? { recentShapes: input.recentOriginals.slice(0, 5).map(classifyDraftShapeSignature) } : {}),
+    ...(saturatedShapes.length ? { saturatedShapes } : {}),
+    ...(calibrationFlops.length ? { calibrationFlops } : {}),
     ownerRestrictions,
     stylePreferences,
     ownerGuidance: [...ownerRestrictions.map(rule => `Restriction: ${rule.text}`), ...stylePreferences.map(rule => `Style preference, assessed editorially: ${rule.text}`)],
@@ -334,12 +341,11 @@ export function buildOriginalEditorialContext(input: {
       history.comparators.pop();
       history.history.omittedComparatorCount += 1;
     }
-    while (protectedCount && context.voiceExamples.length > MIN_ORIGINAL_VOICE_EXAMPLES
-      && modelCharacters({ ...context, repetitionHistory: history }) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) {
-      context.voiceExamples.pop(); context.exampleRefs.pop();
+    // Never evict owner voice examples to fit repetition history; trim excess comparators instead.
+    while (history.comparators.length > 0 && modelCharacters({ ...context, repetitionHistory: history }) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) {
+      history.comparators.pop();
+      history.history.omittedComparatorCount += 1;
     }
-    if (protectedCount && modelCharacters({ ...context, repetitionHistory: history }) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
-      throw new EditorialContextError('original_editorial_context_limit:protected_winners');
     if (modelCharacters({ ...context, repetitionHistory: history }) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
       context.repetitionHistory = history;
     else context.excludedApplicationSections.push('REPETITION HISTORY (context budget)');

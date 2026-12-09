@@ -2,7 +2,7 @@ import { classifyDraftShapeSignature } from '@/lib/shape-signature';
 import { describe, expect, it } from 'vitest';
 import { buildOriginalEditorialContext, contextForOriginalMode } from '@/lib/original-editorial-context';
 import { buildOriginalIdeationPrompt, buildOriginalWritingPrompt, originalTakeMode, originalModelContext, ORIGINAL_IDEATION_SCHEMA, ORIGINAL_WRITING_SCHEMA, type OriginalSelectedThought } from '@/lib/original-prompts';
-import { buildOriginalRepetitionContext, compactOriginalRepetitionContext } from '@/lib/original-repetition';
+import { buildOriginalRepetitionContext, compactOriginalRepetitionContext, slimWriterRepetitionContext } from '@/lib/original-repetition';
 import { originalAssessmentContext, originalIdeaCues, type GenerationBriefV2 } from '@/lib/generation-v2';
 import { GROUNDED_TAKE_POLICY_VERSION } from '@/lib/grounded-take-policy';
 
@@ -201,4 +201,31 @@ it('sends the same recent shape summary to ideation and writing and requires a t
   }
   expect(originalTakeMode(undefined)).toBe('named_conviction');
   expect(originalTakeMode(undefined, 'one_liner')).toBe('one_liner');
+});
+
+it('includes saturatedShapes and breakoutExampleIndices in writer context while keeping calibrationFlops critic-only', () => {
+  const repeatedWishlists = ['i want a quieter calendar.', 'i want a quieter calendar.', 'rent, not power.\nsimply wrong.'];
+  const calibrationFlops = [{ id: 'bot-flop', text: 'i want a cleaner workflow.', likes: 3, reposts: 0 }];
+  const withSignals = buildOriginalEditorialContext({
+    voiceProfile: { accountHandle: 'geoffwoo', summary: 'Founder.', tone: 'direct', communicationStyle: 'casual', topics: ['AI'], antiGoals: [] },
+    subject: { version: 'subject-packet-1', subject: 'Inference economics', sourceIds: ['source-a'], supportedFacts: ['Inference pricing dropped 50%.'], unverifiedContext: '', permittedModes: ['opinion', 'observation'], observedAt: '2026-12-08T00:00:00Z', expiresAt: '2026-12-09T00:00:00Z', interest: { kind: 'research', relevance: .9 } },
+    contentMode: 'opinion',
+    voiceExamples: [
+      { id: 'v0', content: 'short punchy owner line.', provenance: 'operator_composed', dispositions: ['diction_anchor'], selectionReason: 'breakout' },
+      { id: 'v1', content: 'another direct owner observation.', provenance: 'operator_composed', dispositions: ['diction_anchor'] },
+    ],
+    recentOriginals: repeatedWishlists,
+    calibrationFlops,
+  });
+  const writerCtx = originalModelContext(withSignals);
+  expect(writerCtx.breakoutExampleIndices).toEqual([0]);
+  expect(writerCtx.saturatedShapes).toBeTruthy();
+  expect(writerCtx).not.toHaveProperty('calibrationFlops');
+  const assessmentCtx = originalAssessmentContext(withSignals, {
+    idea: { ...idea, id: 'idea-a' } as any,
+    brief: { evidenceMode: 'operator_opinion' } as any,
+    sourceDocuments: [],
+  });
+  expect(assessmentCtx.calibrationFlops).toEqual(calibrationFlops);
+  expect(slimWriterRepetitionContext(buildOriginalRepetitionContext({ tweets: [], performance: [], query: 'Inference', now: Date.parse('2026-12-08T00:00:00Z') })).comparators).toEqual([]);
 });

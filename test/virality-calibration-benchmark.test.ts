@@ -200,15 +200,18 @@ describe('frozen @geoffwoo virality benchmark', () => {
       expect(preflightDraft(example).draft.rejectionCodes, content).toEqual([]);
       expect(breakoutTakeRankScore(uniformAssessment, content)).toBe(breakoutTakeRankScore(uniformAssessment));
     }
-    const shapes: [string, string[]][] = [
-      ['buy the outcomes, not the seats.', ['subsidize capacity, not promises.']],
-      ['@nvidia says its cluster is available.', ['@openai says its new model ships today.']],
-      ['aws product idea: a queue.', [wishlists[1], wishlists[3]]],
+    const hardShapes: [string, string[], string][] = [
+      ['buy the outcomes, not the seats.', ['subsidize capacity, not promises.'], 'shape_repeat_not_x_pivot'],
+      ['@nvidia says its cluster is available.', ['@openai says its new model ships today.'], 'shape_repeat_attributed_says'],
+      ['aws product idea: a queue.', [wishlists[1], wishlists[3]], 'shape_repeat'],
     ];
-    for (const [copy, recent] of shapes) {
-      expect(assessRollingShapeDiversity(copy, recent).diagnosticCodes).toContain('shape_repeat');
-      expect(opinionPreflight(copy, recent).rejectionCodes).toContain('shape_repeat');
+    for (const [copy, recent, expectedCode] of hardShapes) {
+      expect(assessRollingShapeDiversity(copy, recent).diagnosticCodes).toContain(expectedCode);
+      expect(opinionPreflight(copy, recent).rejectionCodes).toContain(expectedCode === 'shape_repeat' ? 'generic_product_wishlist' : expectedCode);
     }
+    const softRepeat = opinionPreflight('who pays for inference?', ['who owns the rack?', 'who sets the rate?']);
+    expect(softRepeat.diagnosticCodes).toContain('shape_repeat');
+    expect(softRepeat.rejectionCodes).not.toContain('shape_repeat');
   });
 
   it('excludes critic-less humans and keeps seeded uncorrelated critics inactive without inversion', () => {

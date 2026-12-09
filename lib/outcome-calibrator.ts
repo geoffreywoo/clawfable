@@ -1,12 +1,12 @@
-import { classifyDraftShapeSignature, PRODUCT_WISHLIST_TEMPLATE } from './shape-signature';
+import { classifyDraftShapeSignature, isPrescriptiveDraft } from './shape-signature';
 import { seededBanditRandom } from './bandit-sampling';
 import type { EditorialAssessment } from './editorial-contract';
 
 export const CALIBRATED_OUTCOME_WEIGHT = 0.30;
-export const OUTCOME_CALIBRATOR_VERSION = 'ridge-logistic-spread-2';
+export const OUTCOME_CALIBRATOR_VERSION = 'ridge-logistic-spread-3';
 export const CALIBRATOR_FEATURE_NAMES = ['editorialScore', 'interest', 'originality', 'conviction', 'substance',
   'topicP90Prior', 'armBreakoutPrior', 'boldPosture', 'hasConcreteStake', 'hedgedOpener', 'charLenBucket'] as const;
-const boldPostures = new Set(['civilizational_bet', 'named_conviction', 'short_punch', 'high_voltage_shitpoast', 'status_takedown']);
+const boldPostures = new Set(['civilizational_bet', 'named_conviction', 'short_punch', 'high_voltage_shitpoast', 'status_takedown', 'one_liner', 'dinner_provocation']);
 const stake = /\b(?:dollars?|price[sd]?|costs?|rent|budget|bill|seats?|capital|money|equity|revenue|ownership|scarce|scarcity|land|labor|customers?|buyers?|jobs?|energy|power|currency|hegemony|deadline|20\d{2})\b/i;
 const unit = (value: number | undefined, fallback: number) => Number.isFinite(value) ? Math.max(0, Math.min(1, value!)) : fallback;
 
@@ -21,9 +21,7 @@ export interface CalibratorInput {
 export function textCalibratorSignals(content: string, posture?: string | null) {
   const text = content.trim();
   const shape = classifyDraftShapeSignature(text);
-  const opener = text.split(/[.!?\n]/, 1)[0];
-  const hedgedOpener = shape.openingClass === 'first_person_wishlist' || PRODUCT_WISHLIST_TEMPLATE.test(opener)
-    || /^i(?:\s+don['’]t\s+want|['’]d\s+give)\b/i.test(opener);
+  const hedgedOpener = isPrescriptiveDraft(text);
   const boldPosture = posture ? boldPostures.has(posture)
     : ['short_punch', 'first_person_bet', 'conditional_either'].includes(shape.openingClass);
   return { boldPosture, hedgedOpener, hasConcreteStake: stake.test(text) };
@@ -71,7 +69,7 @@ const sigmoid = (value: number) => 1 / (1 + Math.exp(-value));
 
 export function minimumQualifiedCvAuroc(n: number, positives: number): number {
   const negatives = n - positives;
-  if (!Number.isInteger(n) || n < 30 || !Number.isInteger(positives) || positives < 10 || negatives <= 0) return 1;
+  if (!Number.isInteger(n) || n < 24 || !Number.isInteger(positives) || positives < 6 || negatives <= 0) return 1;
   return Math.max(.60, .50 + 3 * Math.sqrt((n + 1) / (12 * positives * negatives)));
 }
 
@@ -171,7 +169,7 @@ function outOfFoldAuroc(rows: CalibratorSample[], target: Target, positives: num
 }
 
 function qualifies(head: LogisticHead, n: number, positives: number, cv: number | null): boolean {
-  return Number.isInteger(n) && n >= 30 && Number.isInteger(positives) && positives >= 10 && positives < n
+  return Number.isInteger(n) && n >= 24 && Number.isInteger(positives) && positives >= 6 && positives < n
     && Number.isFinite(cv) && cv >= minimumQualifiedCvAuroc(n, positives) && cv <= 1 && !isCriticInverted(head);
 }
 

@@ -146,8 +146,8 @@ export function extractToneType(content: string): TweetToneType {
 export function extractSpecificityType(content: string): TweetSpecificityType {
   const lower = content.toLowerCase();
   const hasNumbers = /\b\d+[%x]?\b|\b(?:trillions?|billions?|millions?)\b/i.test(content);
-  const hasProperNouns = /\b(?:[A-Z][a-z]{2,}|[A-Z]{2,5})\b/.test(content)
-    || /\b(?:openai|anthropic|twitter|crypto|china|sf|silicon valley|real estate|military|hegemony|bitcoin|nvidia|saas|agi|asi|robotics|pentagon|washington)\b/i.test(content);
+  const hasProperNouns = /\b(?:[A-Z][a-z]{2,}|[A-Z]{2,5})\b|@\w{2,}/.test(content)
+    || /\b(?:claude|gpt|gemini|anthropic|openai|cognition|devin|cursor|vercel|stripe|tesla|spacex|anduril|palantir|meta|google|deepmind|apple|amazon|aws|microsoft|xai|grok|antifund|founders fund|a16z|yc|sam altman|elon|dario|jensen|tpus?|gpus?|h100|b200|nuclear|smr|humanoids?|f-35|darpa|taiwan|tsmc|asml|san francisco|new york|miami|tokyo|twitter|crypto|china|sf|silicon valley|real estate|military|hegemony|bitcoin|nvidia|saas|agi|asi|robotics|pentagon|washington)\b/i.test(content);
   const tacticalMarkers = /\b(ship|hire|raise|price|distribution|gtm|roadmap|metrics|runway|ltv|cac)\b/.test(lower);
   const storyMarkers = /\b(i |we |last |once |when )\b/.test(lower);
 

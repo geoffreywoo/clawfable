@@ -21,6 +21,7 @@ import { assessHistoricalWinner, historicalPerformanceEvidenceWeight } from './w
 import { isMaturePerformance } from './performance-signals';
 import { filterLearningEvidence } from './learning-evidence';
 import { canonicalizeLearningTopic } from './learning-topic';
+import { isPrescriptiveDraft } from './shape-signature';
 
 export type BanditLengthBucket = 'short' | 'medium' | 'long';
 export type BanditTrainingSource = 'autopilot' | 'mixed';
@@ -129,8 +130,8 @@ const GLOBAL_PRIOR_CAP = 16;
 const BANDIT_HALF_LIFE_DAYS = 21;
 // Final-stage (performance-backed) episode rewards blend the immediate and
 // delayed components so operator approval cannot erase a measured audience miss.
-const FINAL_STAGE_IMMEDIATE_WEIGHT = 0.2;
-const FINAL_STAGE_DELAYED_WEIGHT = 0.8;
+const FINAL_STAGE_IMMEDIATE_WEIGHT = 0.05;
+const FINAL_STAGE_DELAYED_WEIGHT = 0.95;
 const LEGACY_DELAYED_REWARD_SCALE = 0.8;
 const BANDIT_FAILURE_REWARD = 0.35;
 const EXPLOIT_LESSON_MIN_OUTCOME_PULLS = 3;
@@ -155,9 +156,9 @@ function observedPosture(row: { posture?: string; styleMode?: string; content?: 
   if (row.styleMode === 'shitpoast') return 'high_voltage_shitpoast';
   if (row.posture && POSTURES.includes(row.posture)) return row.posture;
   const text = row.content?.trim() || '';
-  if (/^(?:i want|i wish|someone should build)\b/i.test(text)) return 'personal_wishlist';
+  if (text && isPrescriptiveDraft(text)) return 'personal_wishlist';
   if (row.format === 'question' || text.endsWith('?')) return 'question';
-  if (text && text.length < 120 && !text.includes('\n')) return 'one_liner';
+  if (text && text.length < 140 && !text.includes('\n')) return 'one_liner';
   return undefined;
 }
 

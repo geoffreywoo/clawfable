@@ -44,10 +44,10 @@ describe('weekly outcome calibration', () => {
 
   it('enforces each head’s count, out-of-fold skill and inversion gates when blending', () => {
     const rows = Array.from({ length: 50 }, (_, i) => ({
-      features: [.8 + i / 250, ...neutral.slice(1)], beatHumanP50: i >= 20, hitHumanP90: i >= 41,
+      features: [.8 + i / 250, ...neutral.slice(1)], beatHumanP50: i >= 20, hitHumanP90: i >= 45,
     }));
     const p50Only = fitOutcomeCalibrator(rows);
-    expect(p50Only).toMatchObject({ calibrated: true, positivesP90: 9, p50: { active: true }, p90: { active: false } });
+    expect(p50Only).toMatchObject({ calibrated: true, positivesP90: 5, p50: { active: true }, p90: { active: false } });
     const p = predictOutcomeCalibrator(p50Only, rows[40].features);
     expect(p.calibratedWeight).toBeCloseTo(.12);
     expect(p.calibratedScore).toBeCloseTo(p.pBeatHumanP50);
@@ -63,9 +63,14 @@ describe('weekly outcome calibration', () => {
     // Stored metadata, forged flags, small-n noise above 0.60, and a previous-version model cannot bypass prediction-time validation.
     expect(minimumQualifiedCvAuroc(60, 20)).toBeGreaterThan(.73);
     expect(minimumQualifiedCvAuroc(480, 120)).toBe(.60);
+    expect(minimumQualifiedCvAuroc(24, 6)).toBeLessThan(1);
+    const min24 = Array.from({ length: 24 }, (_, i) => ({
+      features: [.75 + i / 100, ...neutral.slice(1)], beatHumanP50: i >= 12, hitHumanP90: i >= 18,
+    }));
+    expect(fitOutcomeCalibrator(min24)).toMatchObject({ calibrated: true, sampleCount: 24, positivesP90: 6, p50: { active: true }, p90: { active: true } });
     for (const stale of [{ ...inverted, calibrated: true, p50: { ...inverted.p50, active: true } },
       { ...p50Only, cvAurocP50: .59 }, { ...p50Only, cvAurocP50: .70 },
-      { ...p50Only, sampleCount: 29 }, { ...p50Only, version: 'ridge-logistic-spread-1' as any }]) {
+      { ...p50Only, sampleCount: 23 }, { ...p50Only, version: 'ridge-logistic-spread-2' as any }]) {
       expect(blendCalibratedOutcome(.87, predictOutcomeCalibrator(stale, neutral))).toBe(.87);
     }
     // Inversion guard also trips when dimensional critic weights sum below -0.05 even with non-negative editorialScore.
@@ -92,7 +97,7 @@ describe('weekly outcome calibration', () => {
     expect(constant.p50.weights.every(w => Math.abs(w) < 1e-10)).toBe(true);
   });
 
-  it('refreshes once per week, including a concurrent first fit and an older stored model', async () => {
+  it('refreshes once per week when calibrated and every 24h while uncalibrated, including concurrent fits', async () => {
     const id = 'calibration-' + crypto.randomUUID();
     const train = (time: number) => fitOutcomeCalibrator(samples, { fittedAt: new Date(time).toISOString() });
     const first = await Promise.all([weeklyOutcomeCalibrator(id, now, () => train(now)),
@@ -103,9 +108,19 @@ describe('weekly outcome calibration', () => {
     expect(early).not.toHaveBeenCalled();
     const next = await weeklyOutcomeCalibrator(id, now + 8 * day, () => train(now + 8 * day));
     expect(next.fittedAt).toBe(ago(-8));
+
+    const uncalibratedId = 'uncal-' + crypto.randomUUID();
+    const uncalTrain = (time: number) => fitOutcomeCalibrator(samples.slice(0, 10), { fittedAt: new Date(time).toISOString() });
+    const firstUncal = await weeklyOutcomeCalibrator(uncalibratedId, now, () => uncalTrain(now));
+    expect(firstUncal.calibrated).toBe(false);
+    const withinDay = vi.fn(() => uncalTrain(now + 12 * 3_600_000));
+    expect(await weeklyOutcomeCalibrator(uncalibratedId, now + 12 * 3_600_000, withinDay)).toEqual(firstUncal);
+    expect(withinDay).not.toHaveBeenCalled();
+    const afterDay = await weeklyOutcomeCalibrator(uncalibratedId, now + 25 * 3_600_000, () => uncalTrain(now + 25 * 3_600_000));
+    expect(afterDay.fittedAt).toBe(new Date(now + 25 * 3_600_000).toISOString());
   });
 
-  it('matches mature spread to prepublication predictions, deduplicates X IDs, and excludes holdouts from training', () => {
+  it('matches mature spread to prepublication predictions, deduplicates X IDs, includes holdouts, and excludes evaluationOnly', () => {
     const bot = (id: string, likes: number, content: string) => measured(id, likes, { content, source: 'autopilot', authorshipProvenance: 'known_clawfable_generated' });
     const bots = [bot('b1', 10, 'i want an ai that checks my lease.'), bot('b2', 55, 'a markup can disappear overnight.'),
       bot('b3', 600, 'either the bank or the customer owns that spread.')];
@@ -122,12 +137,13 @@ describe('weekly outcome calibration', () => {
     expect(metrics.structuralEntropy).toBeGreaterThan(0);
     expect(buildGrowthCalibrationMetrics(history, tweets.map(t => ({ ...t, content: 'edited' })), now).scoredPostCount).toBe(0);
     expect(buildGrowthCalibrationMetrics([], [], now)).toMatchObject({ scoreSpreadSpearman: null, p90BreakoutRate: null, structuralEntropy: null });
-    const training = buildCalibratorSamples(history, tweets.map((t, i) => ({ ...t, experimentHoldout: i === 1 })), now);
-    expect(training).toHaveLength(2);
-    expect(training.find(s => !s.beatHumanP50)?.features).toEqual(saved);
-    expect(training.filter(s => s.hitHumanP90)).toHaveLength(1);
+    const withHoldout = buildCalibratorSamples(history, tweets.map((t, i) => ({ ...t, experimentHoldout: i === 1 })), now);
+    expect(withHoldout).toHaveLength(3);
+    expect(withHoldout.find(s => !s.beatHumanP50)?.features).toEqual(saved);
+    expect(withHoldout.filter(s => s.hitHumanP90)).toHaveLength(1);
     const noReceipt = tweets.map(t => ({ ...t, assessmentReceipt: null, scoreProvenance: { calibratorFeatures: saved } as Tweet['scoreProvenance'] }));
     expect(buildCalibratorSamples(history, noReceipt, now)).toEqual([]);
+    expect(buildCalibratorSamples(history, tweets.map(t => ({ ...t, assessmentReceipt: { ...t.assessmentReceipt!, evaluationOnly: true } })), now)).toHaveLength(0);
     expect(buildCalibratorSamples(history, tweets.map(t => ({ ...t, assessmentReceipt: { ...t.assessmentReceipt!, contentHash: 'obsolete-copy' } })), now)).toEqual([]);
     expect(buildCalibratorSamples(history, tweets.map(t => ({ ...t, assessmentReceipt: { ...t.assessmentReceipt!, assessedAt: ago(.5) } })), now)).toEqual([]);
     const imputed = [...saved]; imputed[0] = .5;
@@ -135,8 +151,7 @@ describe('weekly outcome calibration', () => {
     expect(corrected.features).toEqual(saved);
     const medianTie = { ...bots[2], likes: 50 };
     expect(buildCalibratorSamples([...base, medianTie], tweets, now)).toMatchObject([{ beatHumanP50: true, hitHumanP90: false }]);
-    // A prior holdout flag on any checkpoint excludes the entire generated post.
-    expect(buildCalibratorSamples([...base, medianTie, { ...medianTie, checkedAt: ago(2.8), experimentHoldout: true }], tweets, now)).toEqual([]);
+    expect(buildCalibratorSamples([...base, medianTie, { ...medianTie, checkedAt: ago(2.8), experimentHoldout: true }], tweets, now)).toHaveLength(1);
     // Human holdouts still define the reference. Removing all four high humans would lower P90 to 50.
     const reference = base.map((r, i) => ({ ...r, experimentHoldout: i >= 16 }));
     expect(buildCalibratorSamples([...reference, bots[1]], tweets, now)).toMatchObject([{ beatHumanP50: true, hitHumanP90: false }]);

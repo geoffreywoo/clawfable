@@ -289,15 +289,15 @@ describe('one original editorial context', () => {
     expect(context.ownerRestrictions).toEqual(baseline.ownerRestrictions);
     expect(context.supportedFacts).toEqual(baseline.supportedFacts);
     expect(JSON.stringify(originalModelContext(context)).length).toBeLessThanOrEqual(ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS);
-    expect(context.repetitionHistory!.comparators.length).toBeLessThan(originalHistory.comparators.length);
-    expect(context.repetitionHistory!.history.omittedComparatorCount).toBeGreaterThan(originalHistory.history.omittedComparatorCount);
+    expect(originalModelContext(context).repetitionHistory!.comparators.length).toBeLessThanOrEqual(8);
+    expect(context.voiceExamples.length).toBe(originalModelContext(context).voiceExamples.length);
     for (const row of context.repetitionHistory!.comparators) {
       expect(row).toEqual(originalHistory.comparators.find(original => original.tweetId === row.tweetId));
     }
     expect(repetitionHistory).toEqual(originalHistory);
   });
 
-  it('retains all 24 server comparators when the compact payload and full owner memories fit', () => {
+  it('retains all 24 server comparators and all 6 voice examples while slimming the writer projection', () => {
     const now = Date.parse('2026-10-22T03:59:03.444Z');
     const repetitionHistory = buildOriginalRepetitionContext({
       tweets: publicHistory.posts.filter(post => post.id !== '12673').map(post => ({ ...post, agentId: '13', type: 'original', status: 'posted' })) as any,
@@ -311,15 +311,23 @@ describe('one original editorial context', () => {
     const acceptedEdits = Array.from({ length: 2 }, (_, index) => ({ signalId: `complete-edit-${index}`,
       before: `Complete before ${index}: `.padEnd(450, 'before '), after: `Complete after ${index}: `.padEnd(450, 'after '),
       lesson: 'Keep every word of the accepted pair.', createdAt: subject.observedAt }));
-    const context = build({ repetitionHistory, editorialSteering, acceptedEdits,
+    const voiceAnchors = Array.from({ length: 6 }, (_, index) => example(`v-${index}`, { content: `Voice anchor example ${index}.` }));
+    const calibrationFlops = [{ id: 'flop-1', text: 'i want a cleaner workflow.', likes: 2, reposts: 0 }];
+    const context = build({ repetitionHistory, editorialSteering, acceptedEdits, calibrationFlops, voiceExamples: voiceAnchors,
       voiceProfile: { ...profile, antiGoals: Array.from({ length: 4 }, (_, index) => `Owner boundary ${index}: `.padEnd(500, 'boundary ')) },
       subject: { ...subject, supportedFacts: Array.from({ length: 3 }, (_, index) => `Complete source fact ${index}: `.padEnd(500, 'fact ')) } });
     expect(JSON.stringify(context).length).toBeGreaterThan(ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS);
-    expect(JSON.stringify(originalModelContext(context)).length).toBeLessThanOrEqual(ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS);
+    const writerModelContext = originalModelContext(context);
+    expect(JSON.stringify(writerModelContext).length).toBeLessThanOrEqual(ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS);
     expect(context.repetitionHistory).toEqual(originalHistory);
+    expect(context.voiceExamples).toHaveLength(6);
+    expect(writerModelContext.voiceExamples).toHaveLength(6);
+    expect(writerModelContext).not.toHaveProperty('calibrationFlops');
+    expect(context.calibrationFlops).toEqual(calibrationFlops);
     expect(context.editorialSteering).toEqual(editorialSteering);
     expect(context.acceptedEdits).toEqual(acceptedEdits);
-    expect(originalModelContext(context).repetitionHistory!.comparators).toHaveLength(24);
+    expect(writerModelContext.repetitionHistory!.comparators.length).toBeLessThanOrEqual(8);
+    expect(originalModelContext(context, { fullRepetition: true }).repetitionHistory!.comparators).toHaveLength(24);
     expect(context.repetitionHistory!.comparators.some(row => row.tweetId === '12582')).toBe(true);
     expect(repetitionHistory).toEqual(originalHistory);
   });

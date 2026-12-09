@@ -42,13 +42,13 @@ function measuredOriginals(history: TweetPerformance[], tweets: Tweet[], now: nu
 }
 
 export function buildCalibratorSamples(history: TweetPerformance[], tweets: Tweet[], now: number, reference?: HumanSpreadBaseline): CalibratorSample[] {
-  const holdouts = new Set(tweets.filter(t => t.experimentHoldout && t.xTweetId).map(t => t.xTweetId));
-  for (const row of history) if (row.experimentHoldout) holdouts.add(row.xTweetId);
-  // Fix the human target before splitting generated observations into training and holdout cohorts.
+  // Fix the human target before gathering generated observations for calibration.
+  // Exploration/holdout posts are real published spread observations; only evaluationOnly
+  // fixtures remain excluded.
   const { rows, baseline } = measuredOriginals(history, tweets, now, reference);
   if (!baseline.sampleCount) return [];
   return rows.flatMap(({ row, tweet, human, spread }) => {
-    if (human || holdouts.has(row.xTweetId) || !tweet) return [];
+    if (human || !tweet) return [];
     const receipt = tweet.assessmentReceipt;
     const assessment = parseEditorialAssessment(receipt?.editorialDecision?.assessment);
     if (!assessment || receipt.evaluationOnly || (receipt.contentHash && receipt.contentHash !== editorialHash(row.content))
@@ -142,7 +142,7 @@ export function buildGrowthCalibrationMetrics(history: TweetPerformance[], tweet
     botVsHumanP90Ratio: spread.length && baseline.sampleCount && baseline.p90 > 0 ? spreadPercentile(spread, .9) / baseline.p90 : null,
     p90BreakoutRate: bots.length && baseline.sampleCount ? bots.filter(b => reachesBreakoutPercentile(b.spread, baseline.p90)).length / bots.length : null,
     hedgeWishlistRate: recentGeneratedCount ? hedges / recentGeneratedCount : null, recentGeneratedCount,
-    structuralEntropy: recent.size > 1 ? entropy / Math.log(Math.min(recent.size, 8 * (1 + postures.size))) : recent.size ? 0 : null,
+    structuralEntropy: recent.size > 1 ? entropy / Math.log(Math.min(recent.size, 10 * (1 + postures.size))) : recent.size ? 0 : null,
     scoreSpreadSpearman: spearmanRankCorrelation(scores), predictionVersion, p90HumanAnchorRecall,
     humanSampleCount: baseline.sampleCount, botSampleCount: bots.length, scoredPostCount: scores.length, recentOriginalCount: recent.size,
   };

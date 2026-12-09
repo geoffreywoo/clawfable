@@ -194,7 +194,7 @@ export interface CriticVerdict {
 }
 
 export interface CandidateScoreProvenance {
-  predictionVersion?: 'human-spread-1' | 'ridge-logistic-spread-1' | 'ridge-logistic-spread-2';
+  predictionVersion?: 'human-spread-1' | 'ridge-logistic-spread-1' | 'ridge-logistic-spread-2' | 'ridge-logistic-spread-3';
   calibratorFeatures?: number[];
   calibration?: { pBeatHumanP50: number; pHitHumanP90: number; calibratedScore: number; empiricalScore: number; calibrationWeight: number; p50Active?: boolean; p90Active?: boolean; fittedAt: string | null; sampleCount: number };
   measuredArmCount?: number;

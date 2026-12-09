@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import {
   assessOriginalRepetition, buildOriginalRepetitionContext, compactOriginalRepetitionContext, getOriginalRepetitionPublishIssue,
-  isValidOriginalRepetitionProof, parseOriginalRepetitionAssessment,
+  isValidOriginalRepetitionProof, parseOriginalRepetitionAssessment, slimWriterRepetitionContext,
 } from '@/lib/original-repetition';
 import type { OriginalRepetitionContext, OriginalRepetitionProof } from '@/lib/original-repetition';
 import type { Tweet, TweetPerformance } from '@/lib/types';
@@ -244,7 +244,11 @@ describe('full retained public-history retrieval', () => {
     expect(JSON.stringify(context).length).toBeLessThanOrEqual(20_000);
     expect(JSON.stringify(model).length).toBeLessThan(12_000);
     expect(model.comparators.map(post => post.content)).toEqual(context.comparators.map(post => post.content));
-    expect(model.comparators.every(post => !('family' in post) && !('contentHash' in post) && !('viralEvidence' in post))).toBe(true);
+    expect(model.comparators.every(post => !('family' in post) && !('contentHash' in post) && !('viralEvidence' in post) && Boolean(post.authorship))).toBe(true);
+    const slim = slimWriterRepetitionContext(context);
+    expect(slim.comparators.length).toBeLessThanOrEqual(8);
+    expect(slim.comparators.filter(p => p.reuseEligible).every(p => p.content === context.comparators.find(c => c.tweetId === p.tweetId)!.content)).toBe(true);
+    expect(slim.comparators.filter(p => !p.reuseEligible).every(p => p.content.length <= 140)).toBe(true);
     const { proof, issue } = assessOriginalRepetition({ context, content: 'A separate fresh thought for proof binding.',
       assessment: { verdict: 'fresh', matchedTweetIds: [], explanation: 'A different judgment.' } });
     expect(issue).toBeNull();
