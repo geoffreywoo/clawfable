@@ -41,7 +41,7 @@ describe('authored voice request compatibility', () => {
       ideaTwo: 'ba7619545a9c62d5b9c166ae5a4646a495b416538aef91861c9fd664fd0748ee',
       writing: '3488589630d593945c97fed2cfc1fd879bc0d18ba2d3599e4822988fd98470b1',
       final: '6c2884d1c7c5aae31558c8418d3d390773e78d9efa397ad4525e43b55fe31661',
-      continuousCall: '1fd56f06d9aa426f75af8f53464138a8b6de38813232c3e60169a2ee5ea26b39',
+      continuousCall: '7eda0df50bc2cca7d4861367642aeb525004608cd44e5701bf582ca52b6b6173',
     });
   });
 

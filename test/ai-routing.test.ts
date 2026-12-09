@@ -1588,4 +1588,32 @@ describe('Google Gemini 4 Carbon third tournament arm', () => {
     expect(openai).not.toHaveBeenCalled();
     expect(anthropic).not.toHaveBeenCalled();
   });
+
+  it('caps claude-fable-5 effort on copy_judgment and idea_judgment', async () => {
+    const openai = vi.fn();
+    const anthropic = vi.fn().mockImplementation(async () => ({
+      content: [{ type: 'text', text: '{"ok":true}' }],
+      stop_reason: 'end_turn',
+    }));
+    const ai = await loadGeneratorWithAiMocks(openai, anthropic);
+    process.env.ANTHROPIC_API_KEY = 'ant';
+
+    await ai.generateText({
+      task: 'copy_judgment',
+      modelChain: [{ provider: 'anthropic', model: 'claude-fable-5' }],
+      system: 'Judge.',
+      prompt: 'Drafts.',
+      maxTokens: 8192,
+    });
+    expect(anthropic.mock.calls[0][0].output_config?.effort).toBe('medium');
+
+    await ai.generateText({
+      task: 'idea_judgment',
+      modelChain: [{ provider: 'anthropic', model: 'claude-fable-5' }],
+      system: 'Compare.',
+      prompt: 'Premises.',
+      maxTokens: 640,
+    });
+    expect(anthropic.mock.calls[1][0].output_config?.effort).toBe('low');
+  });
 });

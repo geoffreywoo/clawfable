@@ -2479,7 +2479,7 @@ export function buildGenerationBriefsV2({
     pendingPortfolioCompany
     && !isAntiFundPortfolioSnapshotExpired(now.getTime())
     && !briefs.some(briefIsCompanyLed)
-    && !storyCandidates.some((story) => Boolean(portfolioCompanyForStory(story, documents, now.getTime())))
+    && !storyCandidates.slice(0, desiredStoryBriefs).some((story) => Boolean(portfolioCompanyForStory(story, documents, now.getTime())))
     && getGeoffreyContentMixDecision({
       content: pendingPortfolioCompany.name,
       topic: pendingPortfolioCompany.category,
@@ -7506,7 +7506,7 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
   const requestKey = editorialHash([system, request.prompt, model]);
   const result = await input.originalModelCall!('copy_judgment', { task: 'copy_judgment', modelStack: input.modelStack,
     ...(usesTournamentRouting() && writerProviders.length > 0 ? { modelChain: independentChain, excludeProviders: writerProviders } : critic ? { modelChain: [critic] } : {}),
-    system, prompt: request.prompt, openAiReasoningEffort: 'medium', maxTokens: orderedEligible.length > 3 ? 3600 : 2200, timeoutMs: 90_000,
+    system, prompt: request.prompt, openAiReasoningEffort: 'medium', maxTokens: orderedEligible.length > 3 ? 8192 : 4096, timeoutMs: 90_000,
     jsonSchema: { type: 'object', additionalProperties: false, required: ['assessments'], properties: {
       assessments: { type: 'array', minItems: orderedEligible.length, maxItems: orderedEligible.length,
         items: { type: 'object', additionalProperties: false, required: ['id', 'assessment', ...(repetitionContext ? ['repetition'] : [])],

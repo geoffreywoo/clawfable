@@ -1806,6 +1806,66 @@ describe('Tweet Generation V2', () => {
     });
   });
 
+  it('still reserves a due portfolio brief when a portfolio story sits beyond desiredStoryBriefs', ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime('2026-12-08T01:00:00.000Z');
+    onTestFinished(() => { vi.useRealTimers(); });
+    const geoffreyVoiceProfile = {
+      ...voiceProfile,
+      summary: `${voiceProfile.summary} Account topic policy for @geoffwoo.`,
+    };
+    const nowIso = '2026-12-08T00:00:00.000Z';
+    const topSource: SourceDocument = {
+      schemaVersion: 2, id: 'src-top', agentId: 'agent-1', sourceType: 'official',
+      canonicalUrl: 'https://example.com/nuclear', title: 'Industrial power turbine expansion',
+      publisher: 'Industrial Weekly', publishedAt: nowIso, fetchedAt: nowIso,
+      trustTier: 'primary', isPrimary: true, excerpt: 'Utilities signed 4 GW of turbine capacity.',
+      contentHash: 'h-top', entities: ['GE Vernova'],
+      claims: [{ id: 'c-top', text: 'Utilities signed 4 GW of turbine capacity.', kind: 'fact', confidence: 0.95, entities: ['GE Vernova'] }],
+      topics: ['energy'], query: null, metadata: {},
+    };
+    const buriedSource: SourceDocument = {
+      schemaVersion: 2, id: 'src-port', agentId: 'agent-1', sourceType: 'official',
+      canonicalUrl: 'https://openai.com/news/enterprise', title: 'OpenAI updates enterprise seats',
+      publisher: 'OpenAI', publishedAt: nowIso, fetchedAt: nowIso,
+      trustTier: 'primary', isPrimary: true, excerpt: 'OpenAI expanded enterprise seat deployments.',
+      contentHash: 'h-port', entities: ['OpenAI'],
+      claims: [{ id: 'c-port', text: 'OpenAI expanded enterprise seat deployments.', kind: 'announcement', confidence: 0.9, entities: ['OpenAI'] }],
+      topics: ['ai'], query: null, metadata: {},
+    };
+    const topStory: StoryCluster = {
+      schemaVersion: 2, id: 'story-top', agentId: 'agent-1', semanticKey: 'turbines',
+      title: 'Industrial power turbine expansion', summary: 'Utilities signed 4 GW of turbine capacity.', topic: 'energy',
+      entities: ['GE Vernova'], sourceDocumentIds: ['src-top'], qualifiedClaimIds: ['c-top'],
+      primarySourceCount: 1, independentSourceCount: 1, evidenceQualified: true,
+      scores: { identityFit: 0.95, evidenceStrength: 0.95, consequence: 0.92, freshness: 0.95, novelty: 0.85, networkMomentum: 0.8, total: 0.95 },
+      firstSeenAt: nowIso, lastSeenAt: nowIso, blockedUntil: null, blockReason: null,
+    };
+    const buriedPortfolioStory: StoryCluster = {
+      schemaVersion: 2, id: 'story-buried-port', agentId: 'agent-1', semanticKey: 'openai-seats',
+      title: 'OpenAI updates enterprise seats', summary: 'OpenAI expanded enterprise seat deployments.', topic: 'ai',
+      entities: ['OpenAI'], sourceDocumentIds: ['src-port'], qualifiedClaimIds: ['c-port'],
+      primarySourceCount: 1, independentSourceCount: 1, evidenceQualified: true,
+      scores: { identityFit: 0.72, evidenceStrength: 0.8, consequence: 0.68, freshness: 0.75, novelty: 0.7, networkMomentum: 0.7, total: 0.72 },
+      firstSeenAt: nowIso, lastSeenAt: nowIso, blockedUntil: null, blockReason: null,
+    };
+    const briefs = buildGenerationBriefsV2({
+      count: 2,
+      stories: [topStory, buriedPortfolioStory],
+      documents: [topSource, buriedSource],
+      voiceProfile: geoffreyVoiceProfile,
+      analysis: { engagementPatterns: { topTopics: ['energy', 'ai'] } } as any,
+      learnings: null,
+      style: { autonomyMode: 'balanced', trendMixTarget: 35, trendTolerance: 'moderate', exploration: { underusedTopics: [] } } as any,
+      trending: null,
+      allTweets: [],
+      durable: true,
+      seedRotationKey: 'buried-portfolio-slot',
+      now: new Date('2026-12-08T01:00:00.000Z'),
+    });
+    expect(briefs).toHaveLength(4);
+    expect(briefs.some((brief) => Boolean(brief.portfolioCompanyContext))).toBe(true);
+  });
+
   it('does not interpret repeated writing failures as loss of native topic taste', () => {
     expect(getOperatorTopicAttemptPenaltyV2('operator-written topic outcomes', 1)).toBe(0.03);
     expect(getOperatorTopicAttemptPenaltyV2('operator-written topic outcomes', 12)).toBe(0.18);

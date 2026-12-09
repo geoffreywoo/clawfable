@@ -650,13 +650,13 @@ async function generateWithAnthropic(
     options.task === 'tweet_generation'
     || options.task === 'creative_variant'
     || options.task === 'idea_generation'
+    || options.task === 'idea_judgment'
     || options.task === 'tweet_writing'
+    || options.task === 'copy_judgment'
   );
-  const fableEffort = options.task === 'idea_generation'
+  const fableEffort = options.task === 'idea_generation' || options.task === 'idea_judgment'
     ? 'low' as const
-    : options.task === 'tweet_writing'
-      ? 'medium' as const
-      : 'medium' as const;
+    : 'medium' as const;
   // The SDK helper deep-clones the schema and rewrites keywords the Anthropic
   // structured-output grammar does not accept (maxLength and friends become
   // description hints), so the same schemas that work on OpenAI do not 400 here.
