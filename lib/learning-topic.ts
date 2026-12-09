@@ -13,7 +13,7 @@ const DECLARED_TOPIC_PATTERNS: Array<{ topic: string; pattern: RegExp }> = [
   { topic: 'sports', pattern: /\b(?:sports?|boxing|mma|ufc|nba|nfl|football|basketball|soccer|tennis)\b/i },
   { topic: 'politics_geopolitics', pattern: /\b(?:politics?|geopolitics?|regulation|policy|election|government)\b/i },
   { topic: 'health', pattern: /\b(?:health|longevity|sleep|metabolic|fitness|biohack(?:ing)?)\b/i },
-  { topic: 'investing', pattern: /\b(?:invest(?:or|ing|ment)?|finance|venture|markets?|economics|fintech|stocks?|portfolio|fund)\b/i },
+  { topic: 'investing', pattern: /\b(?:invest(?:or|ing|ment)?|finance|venture|vc|markets?|economics|fintech|stocks?|portfolio|fund)\b/i },
   { topic: 'startups', pattern: /\b(?:startups?|founders?|funding|fundraise|seed|series\s+[abc]|company\s+building)\b/i },
   { topic: 'software', pattern: /\b(?:software|technology|tech|engineering|product|developer|browser|saas|cloud|database)\b/i },
   { topic: 'culture', pattern: /\b(?:culture|status|media|creator|social|career|jobs?|future\s+of\s+work|personal|humor)\b/i },

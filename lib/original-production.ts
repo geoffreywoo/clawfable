@@ -16,8 +16,9 @@ export interface OriginalProductionDependencies<Subject, Draft extends OriginalD
   write(idea: IdeaCandidate, subjects: Subject[], slot?: number): Promise<Draft[]>;
   /** May mutate draft assessments. Unavailable judgment must throw or retain a pending disposition. */
   assess(drafts: Draft[], idea: IdeaCandidate, subjects: Subject[], includeReserves?: boolean, writerSlot?: number): Promise<RankedPublishingCandidate[]>;
-  /** Single-call blind assessment across multiple writers on the same frozen premise. */
-  assessBlindTournament?(drafts: Draft[], idea: IdeaCandidate, subjects: Subject[]): Promise<RankedPublishingCandidate[]>;
+  /** Single-call blind assessment across multiple writers on the same or distinct premises. */
+  assessBlindTournament?(drafts: Draft[], idea: IdeaCandidate | IdeaCandidate[], subjects: Subject[]): Promise<RankedPublishingCandidate[]>;
+  hasBlindThirdPartyCritic?: boolean;
   /** An opted-in tournament returns every approved contender from each subject for one global band. */
   tournamentWriters?: AiModelTarget[];
   selectTournamentWinner?(approved: RankedPublishingCandidate[]): RankedPublishingCandidate | undefined;
@@ -103,13 +104,18 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
   const tournamentKey = `tournament:${selectedIdea.id}`;
   const tournament = deps.selectTournamentWinner && !paid.length
     && (previousSelection !== selectedIdea.id || Object.prototype.hasOwnProperty.call(session.job.checkpoints, tournamentKey));
-  const useSamePremiseShootout = Boolean(tournament && (deps.tournamentWriters?.length || 0) >= 2 && deps.assessBlindTournament);
+  const useBlindShootout = Boolean(tournament && (deps.tournamentWriters?.length || 0) >= 2 && deps.assessBlindTournament);
   const challengerId = tournament ? await session.checkpoint(tournamentKey, async () =>
-    useSamePremiseShootout
-      ? selectedIdea.id
+    useBlindShootout
+      ? (deps.hasBlindThirdPartyCritic
+        ? (available.find(row => row.briefId !== selectedIdea.briefId)?.id
+          ?? available.find(row => row.id !== selectedIdea.id && row.takeMode !== selectedIdea.takeMode)?.id
+          ?? available.find(row => row.id !== selectedIdea.id)?.id
+          ?? selectedIdea.id)
+        : selectedIdea.id)
       : (available.find(row => row.briefId !== selectedIdea.briefId) || available.find(row => row.id !== selectedIdea.id))?.id
         ?? ((deps.tournamentWriters?.length || 0) > 1 ? selectedIdea.id : null)) : null;
-  const challenger = available.find(row => row.id === challengerId);
+  const challenger = available.find(row => row.id === challengerId) ?? (useBlindShootout ? selectedIdea : undefined);
   const samePremise = challenger?.id === selectedIdea.id;
   const entrants = challenger && !samePremise ? [selectedIdea, challenger] : [selectedIdea];
   const writeSelection = async (ids: string[]) => session.write(job => ({ ...job, stage: 'idea_selected', checkpoints: {
@@ -128,7 +134,7 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
 
   let drafts: Draft[] = [];
   let approved: RankedPublishingCandidate[] = [];
-  if (useSamePremiseShootout && samePremise && deps.assessBlindTournament) {
+  if (useBlindShootout && deps.assessBlindTournament) {
     await deps.validateSubjects(subjects, selectedIdea);
     const slot0Drafts = await session.checkpoint(`drafts_ready:${selectedIdea.id}`, async () => {
       const written = await deps.write(selectedIdea, subjects, 0);
@@ -143,7 +149,8 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
     if (challenger && !duplicateWriter && !session.job.checkpoints[skipKey]) {
       try {
         slot1Drafts = await session.checkpoint(`tournament_writer_drafts:${selectedIdea.id}`, async () => {
-          const written = await deps.write(selectedIdea, subjects, 1);
+          if (!samePremise) await deps.validateSubjects(subjects, challenger);
+          const written = await deps.write(challenger, subjects, 1);
           return written.map(pendingDraft);
         });
         await deps.persistDrafts?.([...slot0Drafts, ...slot1Drafts].map(artifact => artifact.draft));
@@ -153,9 +160,20 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
       }
     }
 
-    const combinedDrafts = [...slot0Drafts, ...slot1Drafts];
     const assessed = await session.checkpoint(`assessed:${selectedIdea.id}`, async () => {
       await deps.validateSubjects(subjects, selectedIdea);
+      let survivingSlot1 = slot1Drafts;
+      if (survivingSlot1.length > 0 && challenger && !samePremise) {
+        try {
+          await deps.validateSubjects(subjects, challenger);
+        } catch (error) {
+          if (!isRetirableChallengerError(error)) throw error;
+          survivingSlot1 = [];
+          await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, [skipKey]: error instanceof Error ? error.message : String(error) } }));
+        }
+      }
+      const combinedDrafts = [...slot0Drafts, ...survivingSlot1];
+      const activeEntrants = survivingSlot1.length > 0 && challenger && !samePremise ? [selectedIdea, challenger] : [selectedIdea];
       const evaluating: Draft[] = combinedDrafts.map(artifact => ({
         ...artifact,
         draft: {
@@ -163,7 +181,7 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
           status: artifact.draft.status === 'pending_assessment' ? 'generated' as const : artifact.draft.status,
         },
       }));
-      const selected = await deps.assessBlindTournament!(evaluating, selectedIdea, subjects);
+      const selected = await deps.assessBlindTournament!(evaluating, activeEntrants, subjects);
       const completed = evaluating.map(pendingDraft);
       if (!selected.length && completed.some(row => row.draft.status === 'pending_assessment')) throw new Error('copy_judgment_failed');
       return {

@@ -376,6 +376,17 @@ describe('pickDiverseTweet', () => {
     expect(pickDiverseTweet([], [])).toBeNull();
   });
 
+  it('avoids repeating a recent formulaic opening class when a diverse candidate is queued', () => {
+    const queue = [
+      makeTweet({ id: 'repeat-question', format: 'question', topic: 'Startups', content: 'Who pays for inference routing?' }),
+      makeTweet({ id: 'diverse-opener', format: 'hot_take', topic: 'Energy', content: 'Substation queues pace cluster scaling.' }),
+    ];
+    const recent = [
+      { format: 'short_punch', topic: 'AI', content: 'Who owns the agent bill?' },
+    ];
+    expect(pickDiverseTweet(queue, recent)?.id).toBe('diverse-opener');
+  });
+
   it('returns the top-ranked draft when there is no recent history', () => {
     // The caller passes the queue best-first; the first autopilot post after
     // launch has no history and must not fall to the worst-ranked draft.

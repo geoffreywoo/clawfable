@@ -32,6 +32,10 @@ function classifyLineShape(text: string): DraftLineShape {
   return lines.length === 2 ? 'two_beat' : 'multi_beat';
 }
 
+function isShortStackedTemplate(text: string, lineShape: DraftLineShape): boolean {
+  return (lineShape === 'two_beat' || lineShape === 'multi_beat') && text.length <= 280;
+}
+
 export function isPrescriptiveDraft(content: string): boolean {
   const text = content.trim();
   const opening = openingClass(text);
@@ -66,7 +70,8 @@ export function recentOriginalShapeContents(tweets: Tweet[]): string[] {
 }
 
 export function getSaturatedShapes(recentContents: string[]): string[] {
-  const recentShapes = recentContents.slice(0, 5).map(classifyDraftShapeSignature);
+  const recentTrimmed = recentContents.slice(0, 5).map(item => item.trim());
+  const recentShapes = recentTrimmed.map(classifyDraftShapeSignature);
   const saturated = new Set<string>();
   const openingCounts = new Map<DraftOpeningClass, number>();
   for (const shape of recentShapes) {
@@ -77,15 +82,19 @@ export function getSaturatedShapes(recentContents: string[]): string[] {
     const saturationFloor = opening === 'first_person_wishlist' ? 1 : 2;
     if (count >= saturationFloor) saturated.add(opening);
   }
-  if (recentShapes.filter(shape => shape.lineShape === 'two_beat').length >= 3) saturated.add('two_beat');
+  if (recentShapes.filter((shape, index) => isShortStackedTemplate(recentTrimmed[index], shape.lineShape)).length >= 3) {
+    saturated.add('two_beat');
+  }
   if (recentShapes.some(shape => shape.hasNotXPivot)) saturated.add('not_x_pivot');
   if (recentShapes.some(shape => shape.hasAttributedSaysBoilerplate)) saturated.add('attributed_says');
   return [...saturated];
 }
 
 export function assessRollingShapeDiversity(content: string, recentContents: string[]) {
-  const shape = classifyDraftShapeSignature(content);
-  const recentShapes = recentContents.slice(0, 5).map(classifyDraftShapeSignature);
+  const text = content.trim();
+  const shape = classifyDraftShapeSignature(text);
+  const recentTrimmed = recentContents.slice(0, 5).map(item => item.trim());
+  const recentShapes = recentTrimmed.map(classifyDraftShapeSignature);
   const diagnosticCodes: string[] = [];
   if (shape.hasNotXPivot && recentShapes.some(prior => prior.hasNotXPivot)) {
     diagnosticCodes.push('shape_repeat_not_x_pivot');
@@ -93,11 +102,14 @@ export function assessRollingShapeDiversity(content: string, recentContents: str
   if (shape.hasAttributedSaysBoilerplate && recentShapes.some(prior => prior.hasAttributedSaysBoilerplate)) {
     diagnosticCodes.push('shape_repeat_attributed_says');
   }
-  const openingRepeated = shape.openingClass !== 'declarative_thesis'
-    && shape.openingClass !== 'short_punch'
-    && recentShapes.filter(prior => prior.openingClass === shape.openingClass).length >= 2;
-  const twoBeatRepeated = shape.lineShape === 'two_beat'
-    && recentShapes.filter(prior => prior.lineShape === 'two_beat').length >= 3;
+  const sameOpeningCount = recentShapes.filter(prior => prior.openingClass === shape.openingClass).length;
+  const formulaic = shape.openingClass !== 'declarative_thesis' && shape.openingClass !== 'short_punch';
+  if (formulaic && sameOpeningCount >= 4) {
+    diagnosticCodes.push('shape_repeat_formulaic_streak');
+  }
+  const openingRepeated = formulaic && sameOpeningCount >= 2 && sameOpeningCount < 4;
+  const twoBeatRepeated = isShortStackedTemplate(text, shape.lineShape)
+    && recentShapes.filter((prior, index) => isShortStackedTemplate(recentTrimmed[index], prior.lineShape)).length >= 3;
   if (openingRepeated || twoBeatRepeated) {
     diagnosticCodes.push('shape_repeat');
   }

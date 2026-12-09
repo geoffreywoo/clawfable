@@ -1,9 +1,20 @@
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('@anthropic-ai/sdk', () => ({
+  default: class AnthropicMock {
+    messages = {
+      create: vi.fn(async () => ({
+        content: [{ type: 'text', text: '- Use sharper hooks\n- Stop posting vague takes' }],
+      })),
+    };
+  },
+}));
+
 import { buildLearnings } from '@/lib/performance';
 import { recordOwnerAuthorshipAttestation } from '@/lib/owner-authorship';
 import { humanAnchorAudit } from '@/lib/generation-quality-audit';
 import { assessGeneratedWritingPatterns } from '@/lib/writing-patterns';
 import { extractSpecificityType } from '@/lib/tweet-features';
-import { describe, expect, it } from 'vitest';
 import { createAgent, addPerformanceEntry, getVoiceCorpusSnapshot, saveVoiceCorpusSnapshot, upsertDraftCandidates } from '@/lib/kv-storage';
 import {
   buildVoiceCorpusSnapshot,

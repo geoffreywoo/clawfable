@@ -57,6 +57,7 @@ export interface EditorialTopicOutcomeLearning {
   minimumMatureHours: number;
   baseline: { postCount: number; meanEngagement: number; evidenceIds: string[] };
   topics: EditorialTopicOutcomePrior[];
+  canonicalTopics?: EditorialTopicOutcomePrior[];
 }
 
 const round = (value: number) => Number(value.toFixed(6));
@@ -209,36 +210,48 @@ export function buildEditorialTopicOutcomeLearning({ tweets, performance, now = 
     samples.map(row => [row.evidenceId, row.topicKey, row.weight, row.measuredShape?.hook, row.measuredShape?.structure])])}`;
   const baseline = samples.length ? samples.reduce((sum, row) => sum + row.score * row.weight, 0) / samples.reduce((sum, row) => sum + row.weight, 0) : 0;
   const grouped = new Map<string, Sample[]>();
+  const canonicalGrouped = new Map<string, Sample[]>();
   for (const sample of samples) {
-    if (!sample.topicKey) continue;
-    const group = grouped.get(sample.topicKey) || [];
-    group.push(sample); grouped.set(sample.topicKey, group);
+    if (sample.topicKey) {
+      const group = grouped.get(sample.topicKey) || [];
+      group.push(sample); grouped.set(sample.topicKey, group);
+    }
+    const canonical = editorialTopicKey(canonicalizeLearningTopic({ topic: sample.topic, content: '' }));
+    if (canonical && canonical !== 'general') {
+      const group = canonicalGrouped.get(canonical) || [];
+      group.push(sample); canonicalGrouped.set(canonical, group);
+    }
   }
-  const topics: EditorialTopicOutcomePrior[] = samples.length < MINIMUM_BASELINE_POSTS ? []
-    : [...grouped.entries()].filter(([, rows]) => rows.length >= MINIMUM_TOPIC_POSTS).map(([topicKey, rows]) => {
-      const weight = rows.reduce((sum, row) => sum + row.weight, 0);
-      const total = rows.reduce((sum, row) => sum + row.score * row.weight, 0);
-      const breakoutRate = rows.reduce((sum, row) => sum + (reachesBreakoutPercentile(row.score, humanBaseline.p90) ? row.weight : 0), 0) / weight;
-      const smoothed = (total + baseline * PRIOR_POSTS) / (weight + PRIOR_POSTS);
-      const confidence = weight / (weight + PRIOR_POSTS);
-      // Smoothing already shrinks sparse data toward the account baseline.
-      // Keep topic outcomes subordinate to author fit and current evidence.
-      const adjustment = Math.max(-MAXIMUM_ADJUSTMENT, Math.min(MAXIMUM_ADJUSTMENT,
-        Math.log2((smoothed + 1) / (baseline + 1)) * .18 + confidence * (breakoutRate - .1) * .15));
-      const evidenceIds = rows.map(row => row.evidenceId);
-      const spreadEvidence = compareWritingShapes(rows);
-      return { id: `topic-prior:${digest([EDITORIAL_TOPIC_LEARNING_VERSION, topicKey, learningId, evidenceIds])}`,
-        topic: [...rows].sort((a, b) => b.checked - a.checked || a.evidenceId.localeCompare(b.evidenceId))[0].topic,
-        topicKey, sampleCount: rows.length, baselinePostCount: samples.length, baselineEngagement: round(baseline),
-        observedEngagement: round(total / weight), breakoutRate: round(breakoutRate), humanPosts: rows.filter(row => row.weight > 1).length, smoothedEngagement: round(smoothed), confidence: round(confidence),
-        adjustment: round(adjustment), evidenceIds, xTweetIds: rows.map(row => row.xTweetId),
-        ...(spreadEvidence.length ? { spreadEvidence } : {}),
-        latestMeasuredAt: [...rows].sort((a, b) => b.checked - a.checked)[0].checkedAt };
-    }).sort((a, b) => b.adjustment - a.adjustment || a.topicKey.localeCompare(b.topicKey));
+  const buildTopicPriors = (sourceMap: Map<string, Sample[]>): EditorialTopicOutcomePrior[] =>
+    samples.length < MINIMUM_BASELINE_POSTS ? []
+      : [...sourceMap.entries()].filter(([, rows]) => rows.length >= MINIMUM_TOPIC_POSTS).map(([topicKey, rows]) => {
+        const weight = rows.reduce((sum, row) => sum + row.weight, 0);
+        const total = rows.reduce((sum, row) => sum + row.score * row.weight, 0);
+        const breakoutRate = rows.reduce((sum, row) => sum + (reachesBreakoutPercentile(row.score, humanBaseline.p90) ? row.weight : 0), 0) / weight;
+        const smoothed = (total + baseline * PRIOR_POSTS) / (weight + PRIOR_POSTS);
+        const confidence = weight / (weight + PRIOR_POSTS);
+        // Smoothing already shrinks sparse data toward the account baseline.
+        // Keep topic outcomes subordinate to author fit and current evidence.
+        const adjustment = Math.max(-MAXIMUM_ADJUSTMENT, Math.min(MAXIMUM_ADJUSTMENT,
+          Math.log2((smoothed + 1) / (baseline + 1)) * .18 + confidence * (breakoutRate - .1) * .15));
+        const evidenceIds = rows.map(row => row.evidenceId);
+        const spreadEvidence = compareWritingShapes(rows);
+        return { id: `topic-prior:${digest([EDITORIAL_TOPIC_LEARNING_VERSION, topicKey, learningId, evidenceIds])}`,
+          topic: [...rows].sort((a, b) => b.checked - a.checked || a.evidenceId.localeCompare(b.evidenceId))[0].topic,
+          topicKey, sampleCount: rows.length, baselinePostCount: samples.length, baselineEngagement: round(baseline),
+          observedEngagement: round(total / weight), breakoutRate: round(breakoutRate), humanPosts: rows.filter(row => row.weight > 1).length, smoothedEngagement: round(smoothed), confidence: round(confidence),
+          adjustment: round(adjustment), evidenceIds, xTweetIds: rows.map(row => row.xTweetId),
+          ...(spreadEvidence.length ? { spreadEvidence } : {}),
+          latestMeasuredAt: [...rows].sort((a, b) => b.checked - a.checked)[0].checkedAt };
+      }).sort((a, b) => b.adjustment - a.adjustment || a.topicKey.localeCompare(b.topicKey));
+  const topics = buildTopicPriors(grouped);
+  const canonicalTopics = buildTopicPriors(canonicalGrouped);
   return { version: EDITORIAL_TOPIC_LEARNING_VERSION,
     id: learningId,
     generatedAt: new Date(now).toISOString(), windowDays: WINDOW_DAYS, minimumMatureHours: MINIMUM_MATURE_HOURS,
-    baseline: { postCount: samples.length, meanEngagement: round(baseline), evidenceIds: baselineEvidenceIds }, topics };
+    baseline: { postCount: samples.length, meanEngagement: round(baseline), evidenceIds: baselineEvidenceIds },
+    topics,
+    ...(canonicalTopics.length ? { canonicalTopics } : {}) };
 }
 
 /** Apply only to a topic already established by the ordinary account selector. */
@@ -248,7 +261,10 @@ export function editorialTopicOutcomePriorFor(learning: EditorialTopicOutcomeLea
   const exactKey = editorialTopicKey(topic);
   const canonicalKey = editorialTopicKey(canonicalizeLearningTopic({ topic, content: '' }));
   const prior = learning.topics.find(row => row.topicKey === exactKey)
-    || (canonicalKey && canonicalKey !== 'general' ? learning.topics.find(row => row.topicKey === canonicalKey) : undefined);
+    || (canonicalKey && canonicalKey !== 'general'
+      ? (learning.topics.find(row => row.topicKey === canonicalKey)
+        || learning.canonicalTopics?.find(row => row.topicKey === canonicalKey))
+      : undefined);
   if (!prior || prior.sampleCount < MINIMUM_TOPIC_POSTS || !Number.isFinite(prior.adjustment)) return undefined;
   const adjustment = Math.max(-MAXIMUM_ADJUSTMENT, Math.min(MAXIMUM_ADJUSTMENT, prior.adjustment));
   return { ...prior, evidenceIds: [...prior.evidenceIds], xTweetIds: [...prior.xTweetIds],

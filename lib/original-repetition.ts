@@ -493,13 +493,15 @@ export function buildOriginalRepetitionContext(input: {
       amplification, ...(humanBreakout ? { humanP90: human.p90 } : {}),
       metricCoverage: spread.metricCoverage, criterion: humanBreakout && !likesBreakout ? 'human_p90_breakout' : likesBreakout ? 'mature_likes_breakout' : 'mature_relative_spread',
     } : undefined;
+    const humanEntry = Boolean(entry && verifiedHumanOriginal(entry));
     const authorship: RepetitionComparatorAuthorship = (
       tweet.contentProvenance === 'generated_v2'
       || entry?.source === 'autopilot'
       || entry?.authorshipProvenance === 'known_clawfable_generated'
+      || (!humanEntry && Boolean(tweet.generationRunId || tweet.draftCandidateId || tweet.generationModel || tweet.assessmentReceipt?.editorialDecision))
     )
       ? 'bot_generated'
-      : (tweet.id.startsWith('timeline:') || Boolean(entry && verifiedHumanOriginal(entry)))
+      : (tweet.id.startsWith('timeline:') || humanEntry)
         ? 'owner_human'
         : 'unknown';
     return { tweetId: tweet.id, ...(tweet.xTweetId ? { xTweetId: tweet.xTweetId } : {}), content: tweet.content,

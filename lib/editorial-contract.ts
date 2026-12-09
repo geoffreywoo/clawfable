@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import type { IdeaCandidate } from './types';
-import type { originalAssessmentContext } from './generation-v2';
+import type { originalAssessmentContext, originalMultiPremiseAssessmentContext } from './generation-v2';
 import { authoredVoiceInstruction } from './authored-voice-policy';
 
 // Evaluation only until a frozen owner-labelled holdout validates the complete policy.
@@ -39,18 +39,25 @@ export const GROUNDED_TAKE_ASSESSMENT = `For candidates marked ${GROUNDED_TAKE_P
 
 /** The exact request shared by evaluation, cost capture and safety receipt checks. */
 export function editorialAssessmentRequest(input: {
-  stage: 'idea' | 'final'; context: EditorialContext; variants: Array<{ id: string; content: string }>; model: string;
-  assessmentContext?: ReturnType<typeof originalAssessmentContext>;
+  stage: 'idea' | 'final'; context: EditorialContext; variants: Array<{ id: string; content: string; ideaId?: string }>; model: string;
+  assessmentContext?: ReturnType<typeof originalAssessmentContext> | ReturnType<typeof originalMultiPremiseAssessmentContext>;
 }) {
   if (input.assessmentContext && input.stage !== 'final') throw new Error('original_assessment_requires_final_stage');
-  const context = input.assessmentContext
-    ? { ...input.context, contentMode: input.assessmentContext.originalEditorialContext.contentMode } : input.context;
-  const template = editorialPrompt(input.stage, context, input.assessmentContext ? 'original' : 'generic');
-  const voiceInstruction = input.assessmentContext ? authoredVoiceInstruction(input.assessmentContext.originalEditorialContext) : '';
-  const groundedTake = input.assessmentContext?.originalEditorialContext.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
-  const system = `${template.system}${voiceInstruction ? ` ${voiceInstruction}` : ''}${groundedTake ? ` ${GROUNDED_TAKE_ASSESSMENT}` : ''}`;
+  const multiPremise = Boolean(input.assessmentContext && 'premiseContexts' in input.assessmentContext);
+  const context = input.assessmentContext && !multiPremise
+    ? { ...input.context, contentMode: (input.assessmentContext as ReturnType<typeof originalAssessmentContext>).originalEditorialContext.contentMode } : input.context;
+  const template = editorialPrompt(input.stage, context, multiPremise ? 'batch' : input.assessmentContext ? 'original' : 'generic');
+  const shared = multiPremise
+    ? (input.assessmentContext as ReturnType<typeof originalMultiPremiseAssessmentContext>).sharedContext
+    : (input.assessmentContext as ReturnType<typeof originalAssessmentContext> | undefined)?.originalEditorialContext;
+  const voiceInstruction = shared ? authoredVoiceInstruction(shared) : '';
+  const groundedTake = shared?.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
+  const multiPremiseRule = multiPremise
+    ? ' Each candidate carries its ideaId. Judge each candidate strictly against premiseContexts[candidate.ideaId] (its own subject, contentMode, supportedFacts, unresolvedClaims, ownerRestrictions, selectedThought, and sourceComparators) and sharedContext. Never borrow facts, entities, or claims from another premiseContext. Compare all candidates on the same editorial scale.'
+    : '';
+  const system = `${template.system}${voiceInstruction ? ` ${voiceInstruction}` : ''}${groundedTake ? ` ${GROUNDED_TAKE_ASSESSMENT}` : ''}${multiPremiseRule}`;
   // Imported fixtures may contain labels and answer keys. Only copy is a variant.
-  const variants = input.variants.map(({ id, content }) => ({ id, content }));
+  const variants = input.variants.map(({ id, content, ideaId }) => ({ id, ...(ideaId ? { ideaId } : {}), content }));
   const payload = input.assessmentContext ? { ...input.assessmentContext, candidates: variants }
     : { context: template.context, candidates: variants };
   const requestKey = input.assessmentContext

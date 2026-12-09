@@ -160,6 +160,25 @@ describe('mature topic outcome learning', () => {
     expect(editorialTopicOutcomePriorFor(result, 'robotics builders')?.topicKey).toBe('robotics');
     expect(editorialTopicOutcomePriorFor(result, 'Independent authored observation')).toBeUndefined();
     expect(result.topics[0].adjustment).toBe(.25); // applying a suppression never mutates frozen evidence
+
+    const mixedAliasTweets = [
+      original(10, 'vc'),
+      original(11, 'markets'),
+      original(12, 'space & defense'),
+      original(13, 'aerospace hardware'),
+      original(14, 'politics & geopolitics'),
+      original(15, 'election policy'),
+      original(16, 'OpenAI model releases'),
+      original(17, 'Anthropic coding agent'),
+    ];
+    const mixedResult = build({
+      tweets: mixedAliasTweets,
+      performance: mixedAliasTweets.map((tweet, idx) => measurement(tweet, idx < 2 ? 1200 : idx < 4 ? 10 : 500)),
+    });
+    expect(editorialTopicOutcomePriorFor(mixedResult, 'investing')?.adjustment).toBeGreaterThan(0);
+    expect(editorialTopicOutcomePriorFor(mixedResult, 'space_defense')).toBeDefined();
+    expect(editorialTopicOutcomePriorFor(mixedResult, 'politics_geopolitics')).toBeDefined();
+    expect(editorialTopicOutcomePriorFor(mixedResult, 'ai')).toBeDefined();
   });
 });
 

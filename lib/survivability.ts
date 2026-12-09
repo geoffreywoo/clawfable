@@ -10,6 +10,7 @@
 
 import type { Tweet, PostLogEntry } from './types';
 import { isLeadingXMention } from './entity-mentions';
+import { classifyDraftShapeSignature } from './shape-signature';
 
 // ─── Timing jitter ──────────────────────────────────────────────────────────
 
@@ -420,6 +421,7 @@ export function pickDiverseTweet(
   if (recentPosts.length === 0) return queue[0];
 
   const recentContent = recentPosts.map((p) => p.content);
+  const recentOpenings = recentPosts.slice(0, 3).map((p) => classifyDraftShapeSignature(p.content || '').openingClass);
 
   // Score each candidate: prefer non-repetitive, non-duplicate tweets
   const scored = queue.map((tweet) => {
@@ -437,6 +439,15 @@ export function pickDiverseTweet(
     // Penalize near-duplicates
     const dupCheck = isNearDuplicate(tweet.content, recentContent, 0.6);
     if (!dupCheck.isDuplicate) score += 3;
+
+    // Avoid back-to-back or heavy streaks of the same formulaic opening class
+    const opening = classifyDraftShapeSignature(tweet.content || '').openingClass;
+    const formulaicOpening = opening !== 'declarative_thesis' && opening !== 'short_punch';
+    const repeatedOpening = formulaicOpening && recentOpenings.length > 0 && (
+      recentOpenings[0] === opening
+      || recentOpenings.filter((prior) => prior === opening).length >= 2
+    );
+    if (!repeatedOpening) score += 1;
 
     // Slight preference for higher-ranked tweets (rank-order tiebreaker)
     const index = queue.indexOf(tweet);

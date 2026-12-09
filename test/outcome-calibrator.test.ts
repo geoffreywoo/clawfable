@@ -87,6 +87,32 @@ describe('weekly outcome calibration', () => {
     const axisFit = fitOutcomeCalibrator(axisInverted);
     expect(axisFit).toMatchObject({ calibrated: false, inversionGuarded: true });
     expect(axisFit.p50.weights.slice(1, 5).reduce((s, w) => s + w, 0)).toBeLessThan(-.05);
+
+    // Narrowed boldPosture separates civilizational_bet / short_punch from long ordinary named_conviction,
+    // and mild collinear primary weight with strong positive axisSum is not falsely treated as inverted.
+    expect(extractCalibratorFeatures({
+      content: 'large enterprise software procurement cycles take eighteen months because risk officers control the budget.',
+      posture: 'named_conviction',
+    })[7]).toBe(0);
+    expect(extractCalibratorFeatures({
+      content: 'cheap tokens tax attention.',
+      posture: 'named_conviction',
+    })[7]).toBe(1);
+    expect(extractCalibratorFeatures({
+      content: 'compute prices will erase software margins over the next decade.',
+      posture: 'civilizational_bet',
+    })[7]).toBe(1);
+    const collinear = Array.from({ length: 40 }, (_, i) => {
+      const f = [...neutral];
+      f[0] = i >= 20 ? .76 : .80;
+      f[1] = .50 + i / 80;
+      f[2] = .50 + i / 100;
+      return { features: f, beatHumanP50: i >= 20, hitHumanP90: false };
+    });
+    const collinearFit = fitOutcomeCalibrator(collinear);
+    expect(collinearFit.p50.weights[0]).toBeLessThan(-.05);
+    expect(collinearFit.p50.weights.slice(0, 5).reduce((s, w) => s + w, 0)).toBeGreaterThan(.05);
+    expect(collinearFit).toMatchObject({ inversionGuarded: false, p50: { active: true } });
   });
 
   it('can learn either sign for a hedge and bold posture from observed labels', () => {

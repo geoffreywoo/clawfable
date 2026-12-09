@@ -6,7 +6,7 @@ export const CALIBRATED_OUTCOME_WEIGHT = 0.30;
 export const OUTCOME_CALIBRATOR_VERSION = 'ridge-logistic-spread-3';
 export const CALIBRATOR_FEATURE_NAMES = ['editorialScore', 'interest', 'originality', 'conviction', 'substance',
   'topicP90Prior', 'armBreakoutPrior', 'boldPosture', 'hasConcreteStake', 'hedgedOpener', 'charLenBucket'] as const;
-const boldPostures = new Set(['civilizational_bet', 'named_conviction', 'short_punch', 'high_voltage_shitpoast', 'status_takedown', 'one_liner', 'dinner_provocation']);
+const boldPostures = new Set(['civilizational_bet', 'status_takedown', 'dinner_provocation', 'high_voltage_shitpoast', 'short_punch']);
 const stake = /\b(?:dollars?|price[sd]?|costs?|rent|budget|bill|seats?|capital|money|equity|revenue|ownership|scarce|scarcity|land|labor|customers?|buyers?|jobs?|energy|power|currency|hegemony|deadline|20\d{2})\b/i;
 const unit = (value: number | undefined, fallback: number) => Number.isFinite(value) ? Math.max(0, Math.min(1, value!)) : fallback;
 
@@ -22,8 +22,12 @@ export function textCalibratorSignals(content: string, posture?: string | null) 
   const text = content.trim();
   const shape = classifyDraftShapeSignature(text);
   const hedgedOpener = isPrescriptiveDraft(text);
-  const boldPosture = !hedgedOpener && (posture ? boldPostures.has(posture)
-    : ['short_punch', 'first_person_bet', 'conditional_either'].includes(shape.openingClass));
+  const shapeBold = ['short_punch', 'first_person_bet', 'conditional_either'].includes(shape.openingClass);
+  const boldPosture = !hedgedOpener && (
+    posture && posture !== 'named_conviction' && posture !== 'one_liner'
+      ? boldPostures.has(posture)
+      : shapeBold
+  );
   return { boldPosture, hedgedOpener, hasConcreteStake: stake.test(text) };
 }
 
@@ -75,7 +79,8 @@ export function minimumQualifiedCvAuroc(n: number, positives: number): number {
 
 function isCriticInverted(head: LogisticHead): boolean {
   const axisSum = head.weights.slice(0, CRITIC_AXIS_COUNT).reduce((sum, w) => sum + w, 0);
-  return head.weights[EDITORIAL_SCORE] < MIN_EDITORIAL_WEIGHT || axisSum < MIN_EDITORIAL_WEIGHT;
+  const primary = head.weights[EDITORIAL_SCORE];
+  return axisSum < MIN_EDITORIAL_WEIGHT || (primary < MIN_EDITORIAL_WEIGHT && axisSum < .05);
 }
 const validVector = (x: unknown): x is number[] =>
   Array.isArray(x) && x.length === CALIBRATOR_FEATURE_NAMES.length && CALIBRATOR_FEATURE_NAMES.every((_, j) => Number.isFinite(x[j]));

@@ -35,7 +35,7 @@ export function observedEditorialExamples(history: TweetPerformance[], now: numb
   const winners = humans.filter(row => reachesBreakoutPercentile(spread(row), baseline.p90))
     .sort((a, b) => spread(b) - spread(a));
   const bots = mature.filter(row => row.source === 'autopilot' && row.authorshipProvenance === 'known_clawfable_generated');
-  const flops = bots.filter(row => spread(row) < baseline.p50 * 0.75 && row.likes < Math.max(40, baseline.likes))
+  const flops = bots.filter(row => row.impressions >= 100 && spread(row) < baseline.p50 * 0.75 && row.likes < Math.max(40, baseline.likes))
     .sort((a, b) => spread(a) - spread(b));
   const observed = [...humans, ...bots].map(row => ({ ...row, relativeSpreadScore: undefined, actionRewards: undefined,
     qualityAdjustedGrowthScore: undefined, wasViral: reachesBreakoutPercentile(spread(row), baseline.p90) }));
@@ -45,9 +45,21 @@ export function observedEditorialExamples(history: TweetPerformance[], now: numb
   return { winners, flops, frontierForecastProfile };
 }
 
-export function buildCriticCalibrationFlops(evidence: ReturnType<typeof observedEditorialExamples>) {
-  return evidence.flops
-    .filter(row => row.content && row.content.length <= 400)
+export function buildCriticCalibrationFlops(evidence: ReturnType<typeof observedEditorialExamples>, topic?: string) {
+  const normalizedTopic = topic?.trim().toLowerCase() || '';
+  const domain = normalizedTopic ? classifyGeoffreyTopicDomain(normalizedTopic) : 'other';
+  const topicMatched = normalizedTopic
+    ? evidence.flops.filter(row =>
+      row.content && row.content.length <= 400
+      && (row.topic?.trim().toLowerCase() === normalizedTopic
+        || (domain !== 'other' && classifyGeoffreyTopicDomain(row.topic || '') === domain)),
+    )
+    : [];
+  const pool = [
+    ...topicMatched,
+    ...evidence.flops.filter(row => row.content && row.content.length <= 400 && !topicMatched.includes(row)),
+  ];
+  return pool
     .slice(0, 2)
     .map(row => ({ id: row.xTweetId, text: row.content, likes: row.likes, reposts: row.retweets }));
 }

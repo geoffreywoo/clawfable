@@ -194,7 +194,7 @@ export interface CriticVerdict {
 }
 
 export interface CandidateScoreProvenance {
-  predictionVersion?: 'human-spread-1' | 'ridge-logistic-spread-1' | 'ridge-logistic-spread-2' | 'ridge-logistic-spread-3';
+  predictionVersion?: 'human-spread-1' | 'human-spread-2' | 'ridge-logistic-spread-1' | 'ridge-logistic-spread-2' | 'ridge-logistic-spread-3';
   calibratorFeatures?: number[];
   calibration?: { pBeatHumanP50: number; pHitHumanP90: number; calibratedScore: number; empiricalScore: number; calibrationWeight: number; p50Active?: boolean; p90Active?: boolean; fittedAt: string | null; sampleCount: number };
   measuredArmCount?: number;
@@ -204,6 +204,9 @@ export interface CandidateScoreProvenance {
   localPrior: number;
   globalPrior: number;
   judge: number;
+  rawJudge?: number;
+  prescriptivePenalty?: number;
+  shapePenalty?: number;
   predictedReward: number;
   noveltyCoverage: number;
   sourceLaneFit?: number;
@@ -851,6 +854,7 @@ export interface IdeaCandidate {
   /** Writer's own ranking estimate, never a final editorial approval. */
   generatorRankScore?: number;
   premiseRanking?: { generator: number; novelty: number; consequence: number; steering: number; topicP90: number;
+    prescriptivePenalty?: number; diagnosticPenalty?: number; freshSourceBoost?: number;
     comparison?: number; comparisonProvider?: 'openai' | 'anthropic' | 'google'; comparisonModel?: string; score: number };
   /** Optional private explanation of the proposed thought, not additional evidence. */
   supportingReasoning?: string | null;

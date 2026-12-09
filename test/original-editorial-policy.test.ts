@@ -313,6 +313,7 @@ describe('continuous original editorial decision', () => {
     expect(originalEditorialPreflightBlockers(['shape_repeat', 'generic_product_wishlist'])).toEqual(['owner_restriction']);
     expect(originalEditorialPreflightBlockers(['shape_repeat_not_x_pivot'])).toEqual(['owner_restriction']);
     expect(originalEditorialPreflightBlockers(['shape_repeat_attributed_says'])).toEqual(['owner_restriction']);
+    expect(originalEditorialPreflightBlockers(['shape_repeat_formulaic_streak'])).toEqual(['owner_restriction']);
     const wishlistBlocked = check(draft, ['rent is due.']);
     expect(await qualifyContinuousOriginalDrafts({ input, calls: [], evaluations: [wishlistBlocked] })).toEqual([]);
     expect(call).not.toHaveBeenCalled();
@@ -517,7 +518,7 @@ it('drops the pre-CV blend from a paid contender before a pending tournament ran
   expect(winner.draftCandidateId).toBe('draft-1');
   expect(winner.rewardPrediction).toBe(approved[0].rewardPrediction);
   expect(winner.globalPriorWeight).toBeCloseTo(approved[0].globalPriorWeight);
-  expect(winner.scoreProvenance.predictionVersion).toBe('human-spread-1');
+  expect(winner.scoreProvenance.predictionVersion).toBe('human-spread-2');
   expect(winner.scoreProvenance.calibration).toBeUndefined();
 });
 
@@ -680,8 +681,83 @@ it('applies localPrior as additive lift around judge and keeps tournament rawBre
 
   const blindPool = await runWith({ multiProvider: true });
   const prescriptiveEntry = blindPool.find(r => r.draftCandidateId === 'draft-1')!;
+  expect(prescriptiveEntry.scoreProvenance).toMatchObject({ prescriptivePenalty: .15, shapePenalty: 0 });
+  expect(prescriptiveEntry.scoreProvenance.rawJudge! - prescriptiveEntry.scoreProvenance.judge).toBeCloseTo(.15, 10);
   const winner = selectContinuousTournamentWinner(blindPool)!;
   const contenders = winner.assessmentReceipt!.tournamentComparison!.contenders;
   const prescriptiveContender = contenders.find(c => c.draftId === 'draft-1')!;
   expect(prescriptiveContender.rawBreakout).toBeCloseTo(prescriptiveEntry.scoreProvenance.judge, 10);
+});
+
+it('judges 2 distinct premises together in one multi-premise blind call with isolated factual contexts', async () => {
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  vi.stubEnv('OPENAI_API_KEY', 'oai');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'ant');
+  vi.stubEnv('GEMINI_API_KEY', 'gem');
+  const f = fixture([.84, .92]);
+  const freshNow = new Date().toISOString();
+  const futureIso = new Date(Date.now() + 86_400_000).toISOString();
+  const doc = {
+    id: 'doc-1', contentHash: 'hash-doc-1', title: 'Substation queue report', url: 'https://example.com', publisher: 'Grid', sourceName: 'Grid', sourceType: 'news',
+    content: 'Queue wait reached 4 years.', excerpt: 'Queue wait reached 4 years.', publishedAt: freshNow, fetchedAt: freshNow,
+    claims: [{ id: 'c-1', text: 'Queue wait reached 4 years.' }], metadata: { observedAt: freshNow, expiresAt: futureIso },
+  } as any;
+  const secondBrief: any = {
+    id: 'subject-compute', topic: 'compute', title: 'Rack power bottlenecks', summary: 'Power delivery paces cluster scaling.',
+    authorOpportunity: 'Point to substation lead times.', sourceLane: 'manual_core_exploit', evidenceMode: 'verified_source',
+    evidence: [], evidenceIds: [], sourceDocumentIds: ['doc-1'], qualifiedClaimIds: [], storyClusterId: 'story-1',
+    trendTopicId: null, trendHeadline: null, sourceBrief: 'Substation queues set cluster capacity.', identityScore: .9,
+    evidenceScore: 1, freshnessScore: .95,
+  };
+  secondBrief.subjectPacket = buildSubjectPacket(secondBrief, [doc]);
+  secondBrief.editorialContext = buildOriginalEditorialContext({
+    voiceProfile: f.input.voiceProfile,
+    subject: secondBrief.subjectPacket, contentMode: 'observation', voiceExamples: [],
+  });
+  const secondIdea: any = {
+    id: 'idea-compute', briefId: secondBrief.id, topic: 'compute', publicMove: 'substation lead times cap ai cluster rollouts.',
+    claim: 'substation lead times cap ai cluster rollouts.', evidenceIds: ['doc-1'], noveltyScore: .9, identityScore: .9,
+    evidenceScore: 1, contentMode: 'observation',
+  };
+  const pair: any[] = [
+    { ...f.evaluations[0], draft: { ...f.evaluations[0].draft, id: 'draft-0', generationProvider: 'openai', generationModel: 'gpt-6-astra' } },
+    {
+      idea: secondIdea,
+      brief: secondBrief,
+      sourceDocuments: [doc],
+      anchors: [],
+      draft: {
+        id: 'draft-1', agentId: '13', generationRunId: 'test-generation', ideaId: secondIdea.id,
+        content: 'four-year substation queues matter more than another marginal flop jump.',
+        format: 'short_punch', status: 'generated', rejectionCodes: [], generationProvider: 'anthropic', generationModel: 'claude-fable-5',
+      },
+    },
+  ];
+  let capturedPrompt: any = null;
+  let capturedSystem = '';
+  f.input.originalModelCall = async (_stage, options) => {
+    expect(options.excludeProviders).toEqual(expect.arrayContaining(['openai', 'anthropic']));
+    capturedPrompt = JSON.parse(options.prompt!);
+    capturedSystem = options.system || '';
+    return {
+      provider: 'google',
+      model: 'gemini-4-carbon',
+      stopReason: 'stop',
+      text: JSON.stringify({
+        assessments: capturedPrompt.candidates.map((row: { id: string }, index: number) => ({
+          id: row.id,
+          assessment: f.assessments[index],
+        })),
+      }),
+    };
+  };
+  try {
+    const approved = await qualifyContinuousOriginalDrafts({ input: { ...f.input, includeTournamentReserves: true }, evaluations: pair, calls: [] });
+    expect(capturedSystem).toContain('premiseContexts[candidate.ideaId]');
+    expect(Object.keys(capturedPrompt.premiseContexts)).toEqual(['idea', 'idea-compute']);
+    expect(capturedPrompt.sharedContext.author.accountHandle).toBe('geoffwoo');
+    expect(approved[0].draftCandidateId).toBe('draft-1');
+    expect(approved[0].ideaId).toBe('idea-compute');
+    expect(approved[0].assessmentReceipt!.tournamentComparison!.method).toBe('blind_third_party_critic');
+  } finally { vi.unstubAllEnvs(); }
 });

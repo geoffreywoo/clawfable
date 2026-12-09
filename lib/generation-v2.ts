@@ -6627,6 +6627,105 @@ export function originalAssessmentContext(
   };
 }
 
+/** Shared + per-premise semantic input for multi-premise blind shootouts. */
+export function originalMultiPremiseAssessmentContext(
+  entries: DraftEvaluation[],
+  repetitionContext?: OriginalRepetitionContext,
+  fallbackEditorialContext?: OriginalEditorialContext,
+) {
+  const perIdea: Array<{
+    idea: IdeaCandidate;
+    brief: GenerationBriefV2;
+    modelContext: ReturnType<typeof originalModelContext>;
+    sourceComparators: ReturnType<typeof draftSourceCopyInputs>;
+    calibrationFlops: NonNullable<OriginalEditorialContext['calibrationFlops']>;
+  }> = [];
+  const seenIdeas = new Set<string>();
+  for (const entry of entries) {
+    if (seenIdeas.has(entry.idea.id)) continue;
+    seenIdeas.add(entry.idea.id);
+    const supplied = (entry.brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext
+      ?? fallbackEditorialContext;
+    if (!supplied) throw new Error('original_editorial_context_required');
+    const context = entry.idea.contentMode && entry.idea.contentMode !== supplied.contentMode
+      ? contextForOriginalMode(supplied, entry.idea.contentMode) : supplied;
+    const modelContext = originalModelContext(context, { fullRepetition: !repetitionContext });
+    if (repetitionContext) delete modelContext.repetitionHistory;
+    perIdea.push({
+      idea: entry.idea,
+      brief: entry.brief,
+      modelContext,
+      sourceComparators: draftSourceCopyInputs(entry),
+      calibrationFlops: context.calibrationFlops || [],
+    });
+  }
+  const sharedKeys = [
+    'author', 'voiceExamples', 'breakoutExampleIndices', 'stylePreferences',
+    'recentShapes', 'saturatedShapes', 'authoredVoicePolicy', 'groundedTakePolicy',
+    'viralityLessons', 'frontierForecastProfile', 'contrastiveRegister', 'acceptedEdits', 'editorialSteering',
+  ] as const;
+  const sharedContext: Partial<ReturnType<typeof originalModelContext>> = {};
+  const firstCtx = perIdea[0].modelContext;
+  for (const key of sharedKeys) {
+    if (perIdea.every(item => JSON.stringify(item.modelContext[key]) === JSON.stringify(firstCtx[key]))) {
+      if (firstCtx[key] !== undefined) Object.assign(sharedContext, { [key]: firstCtx[key] });
+    }
+  }
+  const sharedRestrictions = firstCtx.ownerRestrictions.filter(rule =>
+    perIdea.every(item => item.modelContext.ownerRestrictions.includes(rule)),
+  );
+  sharedContext.ownerRestrictions = sharedRestrictions;
+  const premiseContexts = Object.fromEntries(perIdea.map(({ idea, brief, modelContext, sourceComparators }) => {
+    const extraShared: Partial<ReturnType<typeof originalModelContext>> = {};
+    for (const key of sharedKeys) {
+      if (!(key in sharedContext) && modelContext[key] !== undefined) {
+        Object.assign(extraShared, { [key]: modelContext[key] });
+      }
+    }
+    return [idea.id, {
+      subject: modelContext.subject,
+      contentMode: modelContext.contentMode,
+      forecastExpectations: modelContext.forecastExpectations,
+      ownerRestrictions: modelContext.ownerRestrictions.filter(rule => !sharedRestrictions.includes(rule)),
+      ...(modelContext.styleMode ? { styleMode: modelContext.styleMode, postureContract: modelContext.postureContract } : {}),
+      ...(modelContext.priorWinningPostId ? { priorWinningPostId: modelContext.priorWinningPostId, returnGuidance: modelContext.returnGuidance } : {}),
+      ...extraShared,
+      supportedFacts: modelContext.supportedFacts,
+      unresolvedClaims: modelContext.unresolvedClaims,
+      ...(modelContext.repetitionHistory ? { repetitionHistory: modelContext.repetitionHistory } : {}),
+      selectedThought: {
+        id: idea.id,
+        ...(idea.takeMode ? { takeMode: idea.takeMode } : {}),
+        publicMove: ideaPublicMove(idea),
+        contentMode: idea.contentMode,
+        evidenceIds: idea.evidenceIds,
+        evidenceMode: brief.evidenceMode,
+      },
+      sourceComparators,
+    }];
+  }));
+  const meaningfulDiagnostics = entries.map(entry => [
+    entry.draft.id,
+    (entry.draft.diagnosticCodes || []).filter(code => !NOISY_REGISTER_FLOOR_DIAGNOSTICS.has(code)),
+  ] as const);
+  const flopsMap = new Map<string, NonNullable<OriginalEditorialContext['calibrationFlops']>[number]>();
+  for (const item of perIdea) {
+    for (const flop of item.calibrationFlops) {
+      if (!flopsMap.has(flop.id) && flopsMap.size < 2) flopsMap.set(flop.id, flop);
+    }
+  }
+  const calibrationFlops = [...flopsMap.values()];
+  return {
+    sharedContext,
+    premiseContexts,
+    ...(meaningfulDiagnostics.some(([, codes]) => codes.length > 0) ? {
+      diagnosticCodes: Object.fromEntries(meaningfulDiagnostics),
+    } : {}),
+    ...(calibrationFlops.length ? { calibrationFlops } : {}),
+    ...(repetitionContext ? { repetitionContext: compactOriginalRepetitionContext(repetitionContext) } : {}),
+  };
+}
+
 async function judgeDrafts(
   evaluations: DraftEvaluation[],
   input: GenerateTweetBatchV2Input,
@@ -7358,6 +7457,9 @@ function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleCon
     : account?.mean ?? .5;
   const localPriorWeight = Math.min(.38, .045 * arms.evidenceArms + .12 * (topic?.confidence || 0));
   const globalPriorWeight = globalSamples ? .10 : .05;
+  const rawJudge = breakoutTakeRankScore(assessment);
+  const prescriptivePenalty = isPrescriptiveDraft(entry.draft.content) ? .15 : 0;
+  const shapePenalty = (entry.draft.diagnosticCodes || []).includes('shape_repeat') ? .08 : 0;
   const judge = breakoutTakeRankScore(assessment, entry.draft.content, entry.draft.diagnosticCodes);
   const measuredArm = policy?.postureArms?.find(a => a.arm === posture && a.outcomePulls > 0)?.breakoutPosterior;
   const features = extractCalibratorFeatures({ content: entry.draft.content, posture, assessment,
@@ -7372,9 +7474,9 @@ function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleCon
   const empiricalWeight = 1 - calibration.calibratedWeight;
   return { rewardPrediction: predicted, predictedEngagementScore: predicted,
     globalPriorWeight: globalPriorWeight * empiricalWeight, localPriorWeight: localPriorWeight * empiricalWeight,
-    scoreProvenance: { localPrior, globalPrior, judge, predictedReward: predicted, measuredArmCount: arms.evidenceArms,
+    scoreProvenance: { localPrior, globalPrior, judge, rawJudge, prescriptivePenalty, shapePenalty, predictedReward: predicted, measuredArmCount: arms.evidenceArms,
       globalSamples, globalPriorSource, ...(topic?.id ? { topicPriorId: topic.id } : {}), calibratorFeatures: features,
-      predictionVersion: calibration.calibrated ? OUTCOME_CALIBRATOR_VERSION : 'human-spread-1' as const,
+      predictionVersion: calibration.calibrated ? OUTCOME_CALIBRATOR_VERSION : 'human-spread-2' as const,
       ...(calibration.calibrated ? { calibration: { pBeatHumanP50: calibration.pBeatHumanP50, pHitHumanP90: calibration.pHitHumanP90,
         calibratedScore: calibration.calibratedScore, empiricalScore: empirical, calibrationWeight: calibration.calibratedWeight,
         p50Active: calibration.p50Active, p90Active: calibration.p90Active, fittedAt: model!.fittedAt, sampleCount: model!.sampleCount } } : {}),
@@ -7473,7 +7575,7 @@ export function selectContinuousTournamentWinner(pool: RankedProtocolTweet[], mo
     const empiricalWeight = calibration.calibrationWeight >= 0 && calibration.calibrationWeight < 1 ? 1 - calibration.calibrationWeight : 1;
     return { ...candidate, rewardPrediction: empirical, predictedEngagementScore: empirical, actionRewardPrediction: zeroActionReward(empirical),
       globalPriorWeight: candidate.globalPriorWeight / empiricalWeight, localPriorWeight: candidate.localPriorWeight / empiricalWeight,
-      scoreProvenance: { ...provenance, predictedReward: empirical, predictionVersion: 'human-spread-1' as const } };
+      scoreProvenance: { ...provenance, predictedReward: empirical, predictionVersion: 'human-spread-2' as const } };
   });
   const { ranked: [winner], comparison } = compareApprovedContenders(eligible, row => ({
     ...row, id: row.draftCandidateId!, editorialDecision: row.assessmentReceipt!.editorialDecision,
@@ -7509,9 +7611,17 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
   const model = (critic || chain[0])?.model;
   if (!model) throw new Error('copy_judgment_failed');
   const repetitionContext = input.originalRepetitionContext;
-  const assessmentContext = originalAssessmentContext(context, first, repetitionContext, orderedEligible.map(entry => entry.draft));
+  const distinctIdeas = new Set(orderedEligible.map(entry => entry.idea.id));
+  const multiPremise = distinctIdeas.size > 1;
+  const assessmentContext = multiPremise
+    ? originalMultiPremiseAssessmentContext(orderedEligible, repetitionContext, input.originalEditorialContext)
+    : originalAssessmentContext(context, first, repetitionContext, orderedEligible.map(entry => entry.draft));
   const request = editorialAssessmentRequest({ stage: 'final', context,
-    variants: orderedEligible.map(entry => ({ id: entry.draft.id, content: entry.draft.content })), model, assessmentContext });
+    variants: orderedEligible.map(entry => ({
+      id: entry.draft.id,
+      ...(multiPremise ? { ideaId: entry.idea.id } : {}),
+      content: entry.draft.content,
+    })), model, assessmentContext });
   const repetitionGuidance = repetitionContext ? `\nFor every candidate, return repetition: {verdict: fresh|repeat|uncertain, matchedTweetIds: [], explanation: string}. Compare its underlying judgment and consequence against repetitionContext.comparators, including paraphrases with different words. Shared topics alone are not the same take. List every supplied prior ID expressing the same core take. A new company wrapper, example, housing expense or synonym does not make the same conclusion fresh. Fresh requires no same-core matches. A repeat needs at least one matched reuseEligible proven winner. List all same-core matches: the server checks every match and its latest family publication for spacing, deleted status and queue reservations. Other returns need not themselves become viral again. The server verifies the winner’s mature measured performance and return capacity. Missing performance is not proof of virality. Otherwise mark substantive_duplicate regardless of a high editorial score. Uncertain comparison cannot authorize publication. Comparators supply no facts, experience or permission to copy wording. A returning take must still satisfy the current evidence and owner restrictions.` : '';
   const system = `${request.system}\nAssess whether each variant is worthwhile, naturally on voice and ready to publish. Return each supplied id exactly once. ${ORIGINAL_EDITORIAL_CRITIC_VERSION}.${repetitionGuidance}`;
   const requestKey = editorialHash([system, request.prompt, model]);
@@ -7589,13 +7699,13 @@ export async function qualifyContinuousOriginalDrafts({ evaluations, input, call
   const writerProviders = [...new Set(
     active.map(row => row.draft.generationProvider).filter((provider): provider is AiProvider => Boolean(provider)),
   )];
-  const blindCritic = usesTournamentRouting() && distinctIdeas.size === 1 && writerProviders.length > 1
+  const blindCritic = usesTournamentRouting() && distinctIdeas.size >= 1 && distinctIdeas.size <= 2 && writerProviders.length > 1
     ? resolveTournamentBlindCriticTarget(writerProviders)
     : null;
   const groups = new Map<string, DraftEvaluation[]>();
   for (const entry of active) {
     const key = blindCritic
-      ? JSON.stringify([entry.brief.id, entry.idea.id, 'blind_shootout'])
+      ? 'blind_shootout'
       : JSON.stringify([entry.brief.id, entry.idea.id, usesTournamentRouting() ? entry.draft.generationProvider : null]);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(entry);

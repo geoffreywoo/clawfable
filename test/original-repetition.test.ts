@@ -272,6 +272,18 @@ describe('full retained public-history retrieval', () => {
     expect(relSlim.comparators.length).toBeLessThanOrEqual(8);
     expect(relSlim.comparators.map(p => p.tweetId)).toContain('queued-nuclear-take');
     expect(relSlim.comparators.map(p => p.tweetId)).toContain('old-nuclear-take');
+    const inferredBot = tweet('inferred-bot', 2, {
+      generationRunId: 'gen-run-1',
+      contentProvenance: undefined as any,
+      content: 'legacy run generated post without v2 provenance.',
+    });
+    const inferredCtx = buildOriginalRepetitionContext({
+      tweets: [inferredBot],
+      performance: [],
+      query: 'legacy',
+      now,
+    });
+    expect(inferredCtx.comparators[0].authorship).toBe('bot_generated');
     const { proof, issue } = assessOriginalRepetition({ context, content: 'A separate fresh thought for proof binding.',
       assessment: { verdict: 'fresh', matchedTweetIds: [], explanation: 'A different judgment.' } });
     expect(issue).toBeNull();

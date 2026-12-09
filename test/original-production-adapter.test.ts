@@ -24,7 +24,7 @@ import { AUTHORED_VOICE_POLICY_VERSION } from '@/lib/authored-voice-policy';
 
 const harness = vi.hoisted(() => ({
   generate: vi.fn(), finalOverall: .99, malformed: false, copyVerdict: 'clear', firstCopyUncertain: false,
-  rejectAllPreflight: false, preflightCalls: [] as any[], normalizationCalls: [] as any[], changePublicMove: false,
+  rejectAllPreflight: false, rejectSecondaryIdeas: false, preflightCalls: [] as any[], normalizationCalls: [] as any[], changePublicMove: false,
   normalizedIdPrefix: 'idea', briefRequests: [] as Array<string | undefined>, blockedTopic: '', network: false,
   repetitionInputs: [] as any[], topicLearningInputs: [] as any[],
   anchors: [
@@ -71,7 +71,7 @@ vi.mock('@/lib/generation-v2', async importOriginal => {
       topic: 'health', storyClusterId: null, claim: row.publicMove, tension: '', implication: '',
       authorReason: 'A worthwhile preference.', factualRisk: 'low', semanticKey: `idea-${index}`,
       noveltyScore: .99, evidenceScore: 1, identityScore: .99, judgeScore: null,
-      status: 'generated', rejectionCodes: [], createdAt: now, updatedAt: now,
+      status: harness.rejectSecondaryIdeas && index > 0 ? 'rejected' : 'generated', rejectionCodes: [], createdAt: now, updatedAt: now,
     })); },
     preflightDraft: ({ draft, idea, brief, documents, anchors, input, blocks }: any) => {
       harness.preflightCalls.push({ draft: structuredClone(draft), allTweets: input.allTweets, blocks });
@@ -87,7 +87,7 @@ vi.mock('@/lib/generation-v2', async importOriginal => {
 
 beforeEach(() => {
   harness.generate.mockReset(); harness.finalOverall = .99; harness.malformed = false; harness.copyVerdict = 'clear'; harness.firstCopyUncertain = false;
-  harness.rejectAllPreflight = false; harness.preflightCalls = []; harness.normalizationCalls = []; harness.changePublicMove = false;
+  harness.rejectAllPreflight = false; harness.rejectSecondaryIdeas = false; harness.preflightCalls = []; harness.normalizationCalls = []; harness.changePublicMove = false;
   harness.normalizedIdPrefix = 'idea'; harness.briefRequests = []; harness.blockedTopic = ''; harness.network = false;
   harness.repetitionInputs = []; harness.topicLearningInputs = [];
   harness.generate.mockImplementation(async (options: GenerateTextOptions) => {
@@ -1224,7 +1224,7 @@ it('persists slot-two exploration, high-voltage posture and empirical prediction
     const request = harness.generate.mock.calls.find(([call]) => call.task === 'tweet_writing')![0];
     expect(request.prompt).toContain('one or two punchy lowercase beats');
     expect(candidate).toMatchObject({ experimentHoldout: true, styleMode: 'shitpoast', posture: 'high_voltage_shitpoast',
-      scoreProvenance: { predictionVersion: 'human-spread-1', globalPrior: policy.accountOutcomePrior!.mean,
+      scoreProvenance: { predictionVersion: 'human-spread-2', globalPrior: policy.accountOutcomePrior!.mean,
         globalPriorSource: 'account_originals', globalSamples: 12 } });
     expect(candidate.scoreProvenance.globalPrior).toBeGreaterThan(.5);
     expect(candidate.scoreProvenance.localPrior).toBeGreaterThan(.5);
@@ -1335,7 +1335,7 @@ it.each([
   } finally { planner.mockRestore(); steering.mockRestore(); vi.unstubAllEnvs(); }
 });
 
-it('runs a 3-provider same-premise blind shootout judged in one call by the non-writing third provider', async () => {
+it('runs a 3-provider 2-premise blind shootout judged in one call by the non-writing third provider', async () => {
   vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
   vi.stubEnv('OPENAI_API_KEY', 'offline-openai');
   vi.stubEnv('ANTHROPIC_API_KEY', 'offline-fable');
@@ -1349,6 +1349,7 @@ it('runs a 3-provider same-premise blind shootout judged in one call by the non-
   const steering = vi.spyOn(steeringStore, 'claimEditorialSteeringForJob').mockResolvedValue([]);
   const normal = harness.generate.getMockImplementation()!;
   let judgedDraftCount = 0;
+  let judgedPrompt: any = null;
   harness.generate.mockImplementation(async (options: GenerateTextOptions) => {
     if (options.task === 'idea_judgment') {
       const ids = JSON.parse(options.prompt!).premises.map((r: any) => r.id);
@@ -1358,7 +1359,8 @@ it('runs a 3-provider same-premise blind shootout judged in one call by the non-
     if (options.task === 'copy_judgment') {
       expect(options.excludeProviders).toEqual(expect.arrayContaining(writers.map(w => w.provider)));
       expect(target.provider).toBe(blindCritic.provider);
-      judgedDraftCount = JSON.parse(options.prompt!).candidates.length;
+      judgedPrompt = JSON.parse(options.prompt!);
+      judgedDraftCount = judgedPrompt.candidates.length;
     }
     const response = await normal(options);
     if (options.task === 'copy_judgment') {
@@ -1372,6 +1374,11 @@ it('runs a 3-provider same-premise blind shootout judged in one call by the non-
   try {
     const [winner] = await generateOriginalProduction(input);
     const job = input.jobSession!.job;
+    const savedDrafts = (await storageStore.getDraftCandidates('13', 1000)).filter(row => row.generationRunId === job.id);
+    expect(new Set(savedDrafts.map(row => row.ideaId)).size).toBe(2);
+    expect(Object.keys(judgedPrompt.premiseContexts || {})).toHaveLength(2);
+    expect(judgedPrompt.sharedContext).toBeTruthy();
+    expect(judgedPrompt.candidates.every((c: any) => typeof c.ideaId === 'string')).toBe(true);
     expect(judgedDraftCount).toBe(6);
     expect(winner.judgeProvider).toBe(blindCritic.provider);
     expect(winner.assessmentReceipt!.tournamentComparison).toMatchObject({
@@ -1384,6 +1391,48 @@ it('runs a 3-provider same-premise blind shootout judged in one call by the non-
     const callCountBeforeReplay = harness.generate.mock.calls.length;
     expect(await generateOriginalProduction({ ...input, jobSession: new GenerationJobSession('13', job) })).toEqual([winner]);
     expect(harness.generate).toHaveBeenCalledTimes(callCountBeforeReplay);
+  } finally { steering.mockRestore(); vi.unstubAllEnvs(); }
+});
+
+it('falls back to same-premise blind shootout when only one qualified premise exists', async () => {
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  vi.stubEnv('OPENAI_API_KEY', 'offline-openai');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'offline-fable');
+  vi.stubEnv('GEMINI_API_KEY', 'offline-carbon');
+  const { resolveTournamentWriterTargets, resolveTournamentBlindCriticTarget } = await import('@/lib/ai');
+  const input = await setup('13');
+  harness.rejectSecondaryIdeas = true;
+  const writers = resolveTournamentWriterTargets(input.jobSession!.job.id);
+  const blindCritic = resolveTournamentBlindCriticTarget(writers.map(w => w.provider))!;
+  const steering = vi.spyOn(steeringStore, 'claimEditorialSteeringForJob').mockResolvedValue([]);
+  const normal = harness.generate.getMockImplementation()!;
+  let judgedPrompt: any = null;
+  harness.generate.mockImplementation(async (options: GenerateTextOptions) => {
+    if (options.task === 'idea_judgment') {
+      const ids = JSON.parse(options.prompt!).premises.map((r: any) => r.id);
+      return { provider: 'openai', model: 'gpt-6.1-sol', text: JSON.stringify({ scores: ids.map((id: string) => ({ id, score: .6 })) }) };
+    }
+    const target = options.modelChain?.[0] ?? { provider: 'openai', model: 'gpt-6-astra' };
+    if (options.task === 'copy_judgment') {
+      judgedPrompt = JSON.parse(options.prompt!);
+    }
+    const response = await normal(options);
+    if (options.task === 'copy_judgment') {
+      const scored = JSON.parse(response.text);
+      scored.assessments[4].assessment.editorialScore = .96;
+      scored.assessments[4].assessment.dimensions.interest.score = .99;
+      response.text = JSON.stringify(scored);
+    }
+    return { ...response, ...target, providerModel: target.model + '-snapshot' };
+  });
+  try {
+    const [winner] = await generateOriginalProduction(input);
+    const savedDrafts = (await storageStore.getDraftCandidates('13', 1000)).filter(row => row.generationRunId === input.jobSession!.job.id);
+    expect(new Set(savedDrafts.map(row => row.ideaId)).size).toBe(1);
+    expect(judgedPrompt.originalEditorialContext).toBeTruthy();
+    expect(judgedPrompt.premiseContexts).toBeUndefined();
+    expect(winner.judgeProvider).toBe(blindCritic.provider);
+    expect(winner.assessmentReceipt!.tournamentComparison!.contenders).toHaveLength(6);
   } finally { steering.mockRestore(); vi.unstubAllEnvs(); }
 });
 
@@ -1424,7 +1473,10 @@ it('penalizes prescriptive and diagnostic premises while weighting fresh verifie
   const [winner, loser] = rankOriginalPremises(ideas, subjects, null, null, comparison);
   expect(winner.id).toBe('sharp-news');
   expect(winner.premiseRanking.comparison).toBe(.9);
+  expect(winner.premiseRanking).toMatchObject({ prescriptivePenalty: 0, diagnosticPenalty: 0 });
+  expect(winner.premiseRanking.freshSourceBoost).toBeCloseTo(.076);
   expect(loser.id).toBe('prescriptive');
+  expect(loser.premiseRanking).toMatchObject({ prescriptivePenalty: .1, diagnosticPenalty: .05, freshSourceBoost: 0 });
   expect(winner.premiseRanking.score - loser.premiseRanking.score).toBeGreaterThan(.08);
 });
 

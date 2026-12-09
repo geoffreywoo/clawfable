@@ -1,6 +1,7 @@
 import {
   activeAiModelPolicy,
   getModelChainForTask,
+  resolveTournamentBlindCriticTarget,
   resolveTournamentIdeationTargets,
   resolveTournamentWriterTargets,
   TOURNAMENT_ROUTING_POLICY,
@@ -89,15 +90,18 @@ export function rankOriginalPremises(ideas: IdeaCandidate[], subjects: Subject[]
     const consequence = .65 * bounded(idea.identityScore) + .35 * Number(shape.hasConcreteStake);
     const topicP90 = .1 + (bounded(prior?.breakoutRate, .1) - .1) * bounded(prior?.confidence, 0);
     const steering = Number(aligned);
+    const prescriptivePenalty = isPrescriptiveDraft(thought) ? .10 : 0;
+    const diagnosticPenalty = .05 * Math.min(3, idea.diagnosticCodes?.length || 0);
+    const freshSourceBoost = brief?.evidenceMode === 'verified_source' && brief.sourceDocumentIds.length > 0
+      ? .08 * bounded(brief.freshnessScore, .5) : 0;
     const local = Math.max(0, Math.min(1,
       .30 * generator + .24 * novelty + .23 * consequence + .15 * steering + .08 * topicP90
-      - (isPrescriptiveDraft(thought) ? .10 : 0)
-      - .05 * Math.min(3, idea.diagnosticCodes?.length || 0)
-      + (brief?.evidenceMode === 'verified_source' && brief.sourceDocumentIds.length > 0 ? .08 * bounded(brief.freshnessScore, .5) : 0),
+      - prescriptivePenalty - diagnosticPenalty + freshSourceBoost,
     ));
     const vote = comparison?.scores.get(idea.id);
     const score = vote === undefined ? local : .60 * local + .40 * vote;
-    return { ...idea, premiseRanking: { generator, novelty, consequence, steering, topicP90, score,
+    return { ...idea, premiseRanking: { generator, novelty, consequence, steering, topicP90,
+      prescriptivePenalty, diagnosticPenalty, freshSourceBoost, score,
       ...(vote !== undefined ? { comparison: vote, comparisonProvider: comparison!.provider, comparisonModel: comparison!.model } : {}) } };
   }).sort((a, b) => b.premiseRanking.score - a.premiseRanking.score || b.identityScore - a.identityScore || a.id.localeCompare(b.id));
 }
@@ -229,7 +233,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
             voiceExamples: selectOriginalProductionVoiceExamples({ agentId: input.agentId, references: referenceRows,
               tweets: input.allTweets, drafts: knownDrafts, attestation, seedRotationKey: runId, subjectTexts: [brief.topic, brief.title, brief.summary] }),
             recentOriginals: recentOriginalShapeContents(input.allTweets), previousPremises: input.recentPosts, portfolioCompanyContext: brief.portfolioCompanyContext,
-            ...(observed ? { calibrationFlops: buildCriticCalibrationFlops(observed) } : {}),
+            ...(observed ? { calibrationFlops: buildCriticCalibrationFlops(observed, brief.topic) } : {}),
             repetitionHistory: continuous ? buildOriginalRepetitionContext({ tweets: input.allTweets, performance, agentId: input.agentId, priorWinningPostId: brief.priorWinningPostId,
               query: [brief.topic, brief.title, brief.summary].filter(Boolean).join(' '), now: Date.now(),
               viralLikesThreshold: input.analysis?.engagementPatterns?.viralThreshold }) : undefined,
@@ -307,12 +311,13 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
       : [];
     const writers = tournament ? await session.checkpoint('tournament_writer_targets', async () => resolveTournamentWriterTargets(runId)) : [];
     const loadRepetitionContextForAssessment = async (
-      idea: IdeaCandidate,
-      subject: Subject,
+      ideasForContext: IdeaCandidate[],
+      subjectsForContext: Subject[],
       evaluations: DraftEvaluation[],
       repetitionKey: string,
     ) => {
-      if (!continuous || legacyPendingJudgmentIdea === idea.id) return undefined;
+      const primaryIdea = ideasForContext[0];
+      if (!continuous || legacyPendingJudgmentIdea === primaryIdea.id) return undefined;
       return session.checkpoint(repetitionKey, async () => {
         // Paid generation can outlive a request-scoped history read. Only
         // a new comparison checkpoint refreshes; retries reuse its bytes.
@@ -320,15 +325,17 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         const [tweets, performance] = await Promise.all([
           getTweets(input.agentId), loadEditorialPerformance(input.agentId),
         ]);
+        const priorWinningPostId = subjectsForContext.find(subject => subject.priorWinningPostId)?.priorWinningPostId ?? null;
         return buildOriginalRepetitionContext({
-          tweets, performance, agentId: input.agentId, priorWinningPostId: subject.priorWinningPostId,
-          query: [idea.publicMove || idea.claim, ...evaluations.map(entry => entry.draft.content)].join('\n'),
+          tweets, performance, agentId: input.agentId, priorWinningPostId,
+          query: [...ideasForContext.map(item => item.publicMove || item.claim), ...evaluations.map(entry => entry.draft.content)].join('\n'),
           now: Date.now(), viralLikesThreshold: input.analysis?.engagementPatterns?.viralThreshold,
         });
       });
     };
     const result = await runOriginalProduction<Subject, DraftEvaluation>({ session, deps: {
       tournamentWriters: writers,
+      hasBlindThirdPartyCritic: Boolean(tournament && resolveTournamentBlindCriticTarget(writers.map(writer => writer.provider))),
       loadSubjects: async () => {
         const steering = await session.checkpoint('editorial_steering', async () => {
           try { return await claimEditorialSteeringForJob(input.agentId, runId); }
@@ -473,21 +480,29 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         const originalEditorialContext = contextForOriginalMode(subject.editorialContext, idea.contentMode || subject.editorialContext.contentMode);
         const samePremiseWriter = slot === 1 && session.job.checkpoints[`tournament:${idea.id}`] === idea.id;
         const repetitionKey = `repetition_context:${idea.id}${samePremiseWriter ? ':second_writer' : ''}`;
-        const originalRepetitionContext = await loadRepetitionContextForAssessment(idea, subject, evaluations, repetitionKey);
+        const originalRepetitionContext = await loadRepetitionContextForAssessment([idea], [subject], evaluations, repetitionKey);
         const selected = await qualifyOriginalDrafts({ evaluations, input: { ...assessmentInput, originalEditorialContext, includeTournamentReserves: includeReserves,
           ...(originalRepetitionContext ? { originalRepetitionContext } : {}) }, calls: [], blocks });
         if (evaluations.some(e => e.draft.rejectionCodes.includes('malformed_copy_judgment'))) throw new Error('malformed_output');
         if (evaluations.some(e => e.draft.rejectionCodes.includes('copy_judge_unavailable'))) throw new Error('copy_judgment_failed');
         return selected;
       },
-      assessBlindTournament: async (evaluations, idea, subjects) => {
-        const subject = subjects.find(row => row.id === idea.briefId)!;
-        const originalEditorialContext = contextForOriginalMode(subject.editorialContext, idea.contentMode || subject.editorialContext.contentMode);
+      assessBlindTournament: async (evaluations, ideaOrIdeas, subjects) => {
+        const activeIdeas = Array.isArray(ideaOrIdeas) ? ideaOrIdeas : [ideaOrIdeas];
+        const primaryIdea = activeIdeas[0];
+        const primarySubject = subjects.find(row => row.id === primaryIdea.briefId)!;
+        const activeSubjects = [...new Map(
+          activeIdeas
+            .map(item => subjects.find(row => row.id === item.briefId))
+            .filter((row): row is Subject => Boolean(row))
+            .map(row => [row.id, row]),
+        ).values()];
+        const originalEditorialContext = contextForOriginalMode(primarySubject.editorialContext, primaryIdea.contentMode || primarySubject.editorialContext.contentMode);
         const originalRepetitionContext = await loadRepetitionContextForAssessment(
-          idea,
-          subject,
+          activeIdeas,
+          activeSubjects.length ? activeSubjects : [primarySubject],
           evaluations,
-          `repetition_context:${idea.id}`,
+          `repetition_context:${primaryIdea.id}`,
         );
         const selected = await qualifyOriginalDrafts({
           evaluations,

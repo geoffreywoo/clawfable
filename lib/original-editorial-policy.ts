@@ -30,7 +30,7 @@ export function originalEditorialPreflightBlockers(codes: string[]): EditorialHa
     // not hard vetoes that strand whole generation batches. Hard boilerplate repeats
     // ("not X, but Y" pivots, "X says/claims") and explicit wishlists remain blocked.
     if (code === 'unearned_authority' || code === 'shape_repeat') return [];
-    if (['blocked_copy_pattern', 'generic_product_wishlist', 'shape_repeat_not_x_pivot', 'shape_repeat_attributed_says'].includes(code)) {
+    if (['blocked_copy_pattern', 'generic_product_wishlist', 'shape_repeat_not_x_pivot', 'shape_repeat_attributed_says', 'shape_repeat_formulaic_streak'].includes(code)) {
       return ['owner_restriction'];
     }
     if (code === 'operator_stripped_event_reintroduced') return ['unsupported_fact'];

@@ -94,6 +94,10 @@ it('identifies prescriptive drafts, line shapes, two-beat saturation, and satura
   expect(classifyDraftShapeSignature('line one.\nline two.').lineShape).toBe('two_beat');
   const twoBeatHistory = ['first claim.\nfirst reason.', 'second claim.\nsecond reason.', 'third claim.\nthird reason.'];
   expect(assessRollingShapeDiversity('fresh premise.\nstill two beats.', twoBeatHistory).diagnosticCodes).toContain('shape_repeat');
+  expect(assessRollingShapeDiversity('claim line.\nsecond line.\nthird micro beat.', twoBeatHistory).diagnosticCodes).toContain('shape_repeat');
+  const longEssay = 'a'.repeat(100) + '\n' + 'b'.repeat(100) + '\n' + 'c'.repeat(100);
+  expect(assessRollingShapeDiversity(longEssay, twoBeatHistory).diagnosticCodes).not.toContain('shape_repeat');
+  expect(assessRollingShapeDiversity('who pays the rent?', Array(4).fill('who sets the price?')).diagnosticCodes).toEqual(['shape_repeat_formulaic_streak']);
   expect(getSaturatedShapes([...twoBeatHistory, "i'd pay for a better agent", 'bet on rent, not the rack.']))
     .toEqual(expect.arrayContaining(['first_person_wishlist', 'two_beat', 'not_x_pivot']));
 });

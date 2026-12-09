@@ -4,7 +4,7 @@ import { buildOutcomeEpisode, computePerformanceLiftReward } from '@/lib/outcome
 import { computeActionRewards } from '@/lib/virality-signals';
 import { buildBanditPolicy, episodeBanditReward } from '@/lib/bandit';
 import { buildEditorialTopicOutcomeLearning } from '@/lib/editorial-topic-learning';
-import { observedEditorialExamples, editorialExamplesForTopic } from '@/lib/editorial-performance';
+import { observedEditorialExamples, editorialExamplesForTopic, buildCriticCalibrationFlops } from '@/lib/editorial-performance';
 import { getPredictedOutcomeValue } from '@/lib/learning-snapshot';
 import { DEFAULT_CONTENT_STYLE, effectiveExplorationRate } from '@/lib/content-style';
 import { buildGenerationBriefsV2, rankOriginalSubjects } from '@/lib/generation-v2';
@@ -153,6 +153,13 @@ describe('human-relative spread and breakout learning', () => {
     expect(examples.contrastiveRegister).toMatchObject({ lowSpreadBot: { text: botRow.content }, humanP90: { text: human.content } });
     expect(examples.contrastiveRegister!.use).toContain('Never copy');
     expect(JSON.stringify(examples)).not.toContain('UNVERIFIED EXAMPLE');
+
+    const globalBad = bot(301, 2, { topic: 'culture', impressions: 1200, content: 'i want a culture bot.' });
+    const zeroImpressions = bot(302, 0, { topic: 'energy', impressions: 10, content: 'zero reach energy glitch.' });
+    const topicFlop = bot(303, 18, { topic: 'energy nuclear', impressions: 1000, content: 'put nuclear permits in software.' });
+    const observedWithFlops = observedEditorialExamples([...rows, globalBad, zeroImpressions, topicFlop], now);
+    const energyFlops = buildCriticCalibrationFlops(observedWithFlops, 'energy');
+    expect(energyFlops.map(f => f.id)).toEqual([topicFlop.xTweetId, globalBad.xTweetId]);
   });
 
   it('does not calibrate legacy zero placeholders or editorial confidence as outcome predictions', () => {
