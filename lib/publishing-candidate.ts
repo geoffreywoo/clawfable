@@ -49,6 +49,10 @@ export interface PublishingCandidate {
   contentProvenance?: 'operator_written' | 'generated_v2' | 'historical_v1' | null;
   generationRunId?: string | null;
   storyClusterId?: string | null;
+  priorWinningPostId?: string | null;
+  networkTopicId?: string | null;
+  ownerSteeringId?: string | null;
+  posture?: string;
   ideaId?: string | null;
   draftCandidateId?: string | null;
   parentTweetId?: string | null;

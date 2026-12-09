@@ -73,3 +73,19 @@ describe('adjacent primary-source attribution', () => {
     }])).toContain('attribution');
   });
 });
+
+describe('source facts in an opinion', () => {
+  it('uses the brief to decide whether a primary-source attribution is required', () => {
+    const judgment = 'annualized revenue run rate is a lousy reason to buy an agent.';
+    expect(getSourceAttributionIssueV2(judgment, [], true, 'operator_opinion')).toBeNull();
+    expect(check(judgment)).toContain('attribution');
+    expect(check('annualized revenue run rate is a lousy reason to buy an agent. Devin crossed $1B.')).toContain('attribution');
+    expect(check('It hit $1B.')).toContain('attribution');
+    expect(check('Devin crossed $1B, per @somebodyelse.')).toContain('attribution');
+  });
+  it.each(['per @cognition, Devin crossed $1B.', "the figure in @cognition's new release is $1B.",
+    '@cognition just reported $1B.', 'the $1B figure comes from @cognition.',
+    'revenue crossed $1B in @cognition’s filing.'])('accepts natural attribution to the actual publisher: %s', text => {
+    expect(check(text)).toBeNull();
+  });
+});

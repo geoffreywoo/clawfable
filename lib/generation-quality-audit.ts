@@ -1,3 +1,6 @@
+import { buildGrowthCalibrationMetrics, humanBreakoutAnchorCounts } from './growth-calibration';
+import { withEditorialProvenance } from './editorial-performance';
+import { getPerformanceHistory } from './kv-storage';
 import type {
   AccountAnalysis,
   Agent,
@@ -63,6 +66,7 @@ import {
 } from './publishing-quality-policy';
 import {
   getVoiceCorpusTextSurfaceExclusions,
+  isVerifiedHuman,
   VOICE_CORPUS_SCHEMA_VERSION,
 } from './voice-corpus';
 import { ACCOUNT_TOPIC_POLICY_VERSION, getAccountTopicPolicyIssue } from './account-topic-policy';
@@ -1190,6 +1194,18 @@ function topCounts(values: string[], limit = 12): Array<{ value: string; count: 
     .map(([value, count]) => ({ value, count }));
 }
 
+export function humanAnchorAudit(entries: VoiceCorpusEntry[]) {
+  const human = entries.filter(entry => isVerifiedHuman(entry.provenance));
+  return {
+    ...humanBreakoutAnchorCounts(entries),
+    topExclusionReasonsByProvenance: {
+      human: topCounts(human.flatMap(entry => entry.exclusionReasons)),
+      known_clawfable_generated: topCounts(entries.filter(entry => entry.provenance === 'known_clawfable_generated')
+        .flatMap(entry => entry.exclusionReasons)),
+    },
+  };
+}
+
 function summarizeCorpusEntry(entry: VoiceCorpusEntry) {
   return {
     xTweetId: entry.xTweetId,
@@ -1305,7 +1321,7 @@ export async function buildGenerationQualityAudit(agent: Agent) {
   const pipelineVersion = 'v2' as const;
   const activeQualityPolicyVersion = getPublishingV2QualityPolicyVersion('original', agent.handle);
   const activeFinalCriticVersion = getPublishingV2FinalCriticVersion('original', agent.handle);
-  const [context, queue, corpus, complaints, allTweets, trendingValue, topicIntelligence, generationV2, sourceDocuments, storyClusters, researchAgenda, semanticBlocks, recentIdeas, analysis, postLog] = await Promise.all([
+  const [context, queue, corpus, complaints, allTweets, trendingValue, topicIntelligence, generationV2, sourceDocuments, storyClusters, researchAgenda, semanticBlocks, recentIdeas, analysis, postLog, performance] = await Promise.all([
     buildGenerationContext(agent, { negativeLimit: 10, directiveLimit: 10 }),
     getQueuedTweets(agent.id),
     getVoiceCorpusSnapshot(agent.id),
@@ -1321,6 +1337,7 @@ export async function buildGenerationQualityAudit(agent: Agent) {
     getIdeaCandidates(agent.id, 300),
     getAnalysis(agent.id),
     getPostLog(agent.id, 200),
+    getPerformanceHistory(agent.id, 5000),
   ]);
   const trending = Array.isArray(trendingValue) ? trendingValue as TrendingTopic[] : [];
   const modelStackAssignment = resolvePublishingV2ModelStacks(agent.handle);
@@ -1765,6 +1782,7 @@ export async function buildGenerationQualityAudit(agent: Agent) {
     surfaceRiskAnchors: corpusSurfaceRiskAnchors.slice(0, 12),
     dispositionCounts: countBy(corpus.entries.flatMap((entry) => entry.dispositions)),
     provenanceCounts: countBy(corpus.entries.map((entry) => entry.provenance)),
+    ...humanAnchorAudit(corpus.entries),
     topExclusionReasons: topCounts(corpus.entries.flatMap((entry) => entry.exclusionReasons)),
     anchors: anchors.map(summarizeCorpusEntry),
   } : null;
@@ -1932,6 +1950,7 @@ export async function buildGenerationQualityAudit(agent: Agent) {
 
   return {
     auditVersion: GENERATION_QUALITY_AUDIT_VERSION,
+    growthCalibration: buildGrowthCalibrationMetrics(withEditorialProvenance(agent.id, performance, corpus), allTweets, Date.now(), corpusSummary?.p90HumanAnchorRecall),
     generatedAt: new Date().toISOString(),
     agentId: agent.id,
     handle: `@${agent.handle}`,

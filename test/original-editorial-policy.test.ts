@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { normalizeIdeaCandidatesV2, preflightDraft, qualifyContinuousOriginalDrafts, originalReturnComparisonTexts, type GenerateTweetBatchV2Input } from '@/lib/generation-v2';
-import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, isCurrentOriginalEditorialDecision, originalEditorialPreflightBlockers } from '@/lib/original-editorial-policy';
+import { normalizeIdeaCandidatesV2, preflightDraft, qualifyContinuousOriginalDrafts, originalReturnComparisonTexts, selectContinuousTournamentWinner, type GenerateTweetBatchV2Input } from '@/lib/generation-v2';
+import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, breakoutTakeRankScore, isCurrentOriginalEditorialDecision, originalEditorialPreflightBlockers } from '@/lib/original-editorial-policy';
 import { EDITORIAL_DIMENSIONS, EDITORIAL_HARD_BLOCKERS, type EditorialAssessment } from '@/lib/editorial-contract';
 import { GROUNDED_TAKE_POLICY_VERSION } from '@/lib/grounded-take-policy';
 import { buildSubjectPacket } from '@/lib/subject-packet';
@@ -243,7 +243,7 @@ describe('continuous original editorial decision', () => {
     Object.assign(assessments[0].dimensions.originality, { score: .95 });
     Object.assign(assessments[2].dimensions.originality, { score: .85 });
     const [selected] = await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] });
-    expect(selected.draftCandidateId).toBe(marked ? 'draft-2' : 'draft-0');
+    expect(selected.draftCandidateId).toBe('draft-2');
     expect(selected.judgeScore).toBe(.85);
     expect(call).toHaveBeenCalledTimes(1);
     expect(call.mock.calls[0][1].system.includes('the line a knowledgeable reader might quote')).toBe(marked);
@@ -284,6 +284,101 @@ describe('continuous original editorial decision', () => {
     expect(run('other-account').status).toBe('rejected');
   });
 
+  it('blocks repeated shapes and unsolicited wishlists before paid judgment, honoring only explicit owner requests', async () => {
+    const { input, evaluations, call } = fixture();
+    const check = (text: string, history: string[], request?: string) => {
+      const entry = structuredClone(evaluations[0]);
+      entry.draft.content = text;
+      entry.brief.operatorTopicContext = { entityRoles: [], strippedEventTerms: [], relationshipStatus: 'unverified',
+        ...(request ? { ownerRequestedTopic: request } : {}) };
+      const tweets = history.map((content, i) => ({ content, id: String(i), type: 'original',
+        status: i ? 'queued' : 'posted', createdAt: new Date(i * 1000).toISOString() })) as Tweet[];
+      return preflightDraft({ ...entry, documents: [], blocks: [], input: { ...input, allTweets: tweets } });
+    };
+    const draft = "aws product idea: charge the person who orders the tokens.";
+    expect(check(draft, []).draft.rejectionCodes).toContain('generic_product_wishlist');
+    expect(check(draft, [], 'write about cloud billing').draft.rejectionCodes).toContain('generic_product_wishlist');
+    expect(check(draft, [], 'write an AWS product idea for cloud billing').draft.rejectionCodes).not.toContain('generic_product_wishlist');
+    for (const steering of ['fewer product ideas', 'enough with the wishlist posts', 'product ideas',
+      'drop the wishlist posts', "don't write more product ideas", 'more cloud billing. product ideas are getting old.',
+      'i read a post about product ideas', 'the draft wishlist was popular']) {
+      expect(check(draft, [], steering).draft.rejectionCodes).toContain('generic_product_wishlist');
+    }
+    expect(check(draft, [], 'give me more wishlist posts').draft.rejectionCodes).not.toContain('generic_product_wishlist');
+    expect(check('cheap tokens tax attention.', ['rent is due.', 'walk home together.']).draft.rejectionCodes).not.toContain('shape_repeat');
+    const repeated = check('cheap tokens tax attention.', ['rent is due.', 'walk home together.', 'winter is early.', 'sell the desk.']);
+    expect(repeated.draft.rejectionCodes).toContain('shape_repeat');
+    expect(originalEditorialPreflightBlockers(['shape_repeat', 'generic_product_wishlist'])).toEqual(['owner_restriction']);
+    expect(await qualifyContinuousOriginalDrafts({ input, calls: [], evaluations: [repeated] })).toEqual([]);
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it('ranks a breakout exactly five points below the best eligible score and enforces voice and substance floors', async () => {
+    const { input, evaluations, assessments, call } = fixture([.88, .83, .99]);
+    evaluations[0].draft.diagnosticCodes = ['generated_writing_pattern'];
+    evaluations[1].draft.diagnosticCodes = ['final_stiffness_risk'];
+    assessments[1].dimensions.interest.score = .97;
+    assessments[1].dimensions.originality.score = .93;
+    assessments[1].dimensions.conviction.score = .98;
+    assessments[2].dimensions.voice.score = .779;
+    const [winner] = await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] });
+    expect(winner.draftCandidateId).toBe('draft-1');
+    expect(evaluations[2].draft.status).toBe('rejected');
+    expect(JSON.parse(call.mock.calls[0][1].prompt).diagnosticCodes).toEqual({
+      'draft-0': ['generated_writing_pattern'], 'draft-1': ['final_stiffness_risk'], 'draft-2': [],
+    });
+    const assessment = assessments[1];
+    const score = breakoutTakeRankScore(assessment);
+    expect(score).toBeCloseTo(.26 * .97 + .22 * .93 + .18 * .98 + .14 * .8 + .12 * .8 + .08 * .8);
+    expect(call.mock.calls[0][1].system).not.toMatch(/0?\.78\b|0?\.72\b/);
+    expect(breakoutTakeRankScore(assessment, "i'd pay for a rack dashboard")).toBeCloseTo(score - .15);
+    assessment.dimensions.substance.score = .9;
+    expect(breakoutTakeRankScore(assessment)).toBeCloseTo(score + .12 * .1);
+    assessment.dimensions.voice.score = .78;
+    assessment.dimensions.substance.score = .72;
+    expect(Number.isFinite(breakoutTakeRankScore(assessment))).toBe(true);
+    assessment.dimensions.substance.score = .719;
+    expect(breakoutTakeRankScore(assessment)).toBe(-Infinity);
+  });
+
+  it('requires affirmative authenticated steering for the matching idea topic and respects an explicit veto', () => {
+    const { input, evaluations: [entry] } = fixture();
+    const steering = { instruction: 'want more product ideas', topic: entry.brief.topic, provenance: 'explicit_authenticated_owner' };
+    const codes = (editorialSteering: typeof steering[]) => normalizeIdeaCandidatesV2({
+      agentId: input.agentId, runId: 'wishlist', briefs: [{ ...entry.brief, editorialContext: { ...input.originalEditorialContext, editorialSteering } }],
+      raw: [{ briefId: entry.brief.id, publicMove: "i'd happily pay for a dinner pager.", contentMode: 'opinion', evidenceIds: [] }],
+      voiceProfile: input.voiceProfile, recentPosts: [], blocks: [], simpleContract: true, now: '2026-12-08T00:00:00Z',
+    })[0].rejectionCodes;
+    expect(codes([steering])).not.toContain('generic_product_wishlist');
+    expect(codes([{ ...steering, topic: 'railways' }])).toContain('generic_product_wishlist');
+    expect(codes([{ ...steering, provenance: 'learned' }])).toContain('generic_product_wishlist');
+    expect(codes([steering, { ...steering, instruction: 'fewer product ideas' }])).toContain('generic_product_wishlist');
+    expect(codes([{ ...steering, instruction: 'write more agi takes, not product ideas' }])).toContain('generic_product_wishlist');
+    expect(codes([{ ...steering, instruction: 'post anything except product ideas' }])).toContain('generic_product_wishlist');
+    expect(codes([{ ...steering, instruction: "i'm tired of product ideas, write more agi takes" }])).toContain('generic_product_wishlist');
+  });
+
+  it('keeps candidates outside the top editorial band in editorial-score order', async () => {
+    const { input, evaluations, assessments } = fixture([.89, .839, .79]);
+    assessments[1].dimensions.interest.score = .95;
+    assessments[2].dimensions.interest.score = 1;
+    const [winner] = await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] });
+    expect(winner.draftCandidateId).toBe('draft-0');
+    expect(evaluations.map(entry => entry.draft.status)).toEqual(['selected', 'reserve', 'reserve']);
+  });
+
+  it.each(['opinion', 'prediction'])('keeps verified-source draft preflight strict for model mode %s', contentMode => {
+    const { input, evaluations } = fixture();
+    const entry = evaluations[0];
+    entry.brief.evidenceMode = 'verified_source';
+    entry.idea = { ...entry.idea, contentMode, evidenceIds: ['source'] };
+    entry.draft.content = 'i would bet on the gross margins.';
+    const documents = [{ id: 'source', title: 'A dinner booking', excerpt: 'One table is available.',
+      sourceType: 'x', isPrimary: true, publisher: '@host', entities: [], claims: [{ id: 'claim', text: 'The company says a table is available.' }] }];
+    expect(preflightDraft({ ...entry, documents, input, blocks: [] }).draft.rejectionCodes)
+      .toEqual(expect.arrayContaining(['claim_evidence', 'source_attribution_dropped']));
+  });
+
   it('keeps duplicate and unsupported factual preflight blockers', () => {
     const { input, evaluations } = fixture();
     const duplicate = structuredClone(evaluations[0]);
@@ -306,4 +401,105 @@ describe('continuous original editorial decision', () => {
       blocks: [{ scope: 'copy', semanticKey: evaluations[0].draft.content }] as any }).draft;
     expect(blocked.rejectionCodes).toContain('blocked_copy_pattern');
   });
+});
+
+it('judges mixed premises against their own facts and compares every approved draft in one editorial band', async () => {
+  const { input, evaluations, assessments } = fixture([.95, .92, .899]);
+  const a = evaluations[0], b = evaluations[1], c = evaluations[2];
+  const second = { ...a.brief, id: 'compute-subject', title: 'A metered rack', topic: 'compute', summary: 'Power changes the bill.' };
+  second.subjectPacket = buildSubjectPacket(second, []);
+  second.editorialContext = buildOriginalEditorialContext({ voiceProfile: input.voiceProfile, subject: second.subjectPacket,
+    contentMode: 'opinion', voiceExamples: [] });
+  for (const row of [b, c]) {
+    row.brief = second;
+    row.idea = { ...row.idea, id: 'compute-idea', briefId: second.id, topic: 'compute', publicMove: 'The rack sets the bill.' };
+    row.draft.ideaId = row.idea.id;
+  }
+  assessments[1].dimensions.interest.score = .97;
+  assessments[2].dimensions.interest.score = 1;
+  assessments[2].dimensions.originality.score = 1;
+  const calls: Array<{ ids: string[]; subject: string; idea: string }> = [];
+  input.originalModelCall = async (_stage, options) => {
+    const body = JSON.parse(options.prompt!);
+    const ids = body.candidates.map((r: any) => r.id);
+    calls.push({ ids, subject: body.originalEditorialContext.subject.subject, idea: body.selectedThought.id });
+    return { provider: 'openai', model: 'gpt-6-astra', stopReason: 'stop', text: JSON.stringify({
+      assessments: ids.map((id: string) => ({ id, assessment: assessments[Number(id.split('-')[1])] })),
+    }) };
+  };
+  const [winner] = await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] });
+  expect(calls).toEqual([{ ids: [a.draft.id], subject: input.originalEditorialContext!.subject.subject, idea: a.idea.id },
+    { ids: [b.draft.id, c.draft.id], subject: second.editorialContext.subject.subject, idea: 'compute-idea' }]);
+  expect(winner.draftCandidateId).toBe(b.draft.id);
+  expect(winner.assessmentReceipt!.editorialDecision!.contextHash).not.toBe(a.draft.editorialDecision.contextHash);
+});
+
+it('normalizes the editorial band and dimensional rank across actual tournament critics', async () => {
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  try {
+    const { input, evaluations, assessments } = fixture([.79, .83, .96]);
+    evaluations[2].draft.generationProvider = 'anthropic';
+    assessments[0].dimensions.interest.score = .72;
+    assessments[1].dimensions.interest.score = .84;
+    assessments[2].dimensions.interest.score = .99;
+    input.originalModelCall = async (_stage, options) => {
+      const ids = JSON.parse(options.prompt!).candidates.map((row: { id: string }) => row.id);
+      const strict = ids.includes('draft-0');
+      return { provider: strict ? 'anthropic' : 'openai', model: strict ? 'fable' : 'astra', stopReason: 'stop',
+        text: JSON.stringify({ assessments: ids.map((id: string) => ({ id, assessment: assessments[Number(id.slice(-1))] })) }) };
+    };
+    const [winner] = await qualifyContinuousOriginalDrafts({ evaluations, input, calls: [] });
+    expect(winner.draftCandidateId).toBe('draft-1');
+    expect(winner.scoreProvenance.calibratorFeatures![0]).toBe(.83);
+    expect(winner.assessmentReceipt!.editorialDecision!.assessment).toEqual(assessments[1]);
+    const comparison = winner.assessmentReceipt!.tournamentComparison!.contenders;
+    const strict = comparison.find(r => r.draftId === 'draft-1')!, loose = comparison.find(r => r.draftId === 'draft-2')!;
+    expect([strict.criticGroupSize, loose.criticGroupSize]).toEqual([2, 1]);
+    expect(strict.rawOutcome).toBeLessThan(loose.rawOutcome);
+    expect(strict.adjustedOutcome).toBeGreaterThan(loose.adjustedOutcome);
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('drops the pre-CV blend from a paid contender before a pending tournament ranks it', async () => {
+  const { input, evaluations, assessments } = fixture([.85, .85, .85]);
+  assessments[1].dimensions.interest.score = .99;
+  const approved = await qualifyContinuousOriginalDrafts({ input: { ...input, includeTournamentReserves: true }, evaluations, calls: [] });
+  const legacy = approved.map(candidate => {
+    const probability = candidate.draftCandidateId === 'draft-1' ? .1 : .9;
+    const blend = .15 * candidate.rewardPrediction + .85 * probability;
+    return { ...candidate, rewardPrediction: blend, predictedEngagementScore: blend, globalPriorWeight: candidate.globalPriorWeight * .15,
+      localPriorWeight: candidate.localPriorWeight * .15, scoreProvenance: { ...candidate.scoreProvenance, predictedReward: blend,
+        predictionVersion: 'ridge-logistic-spread-1' as const, calibration: { empiricalScore: candidate.rewardPrediction, calibrationWeight: .85,
+          pBeatHumanP50: probability, pHitHumanP90: probability, calibratedScore: probability, fittedAt: null, sampleCount: 20 } } };
+  });
+  const winner = selectContinuousTournamentWinner(legacy)!;
+  expect(legacy.find(row => row.draftCandidateId === 'draft-1')!.rewardPrediction).toBeLessThan(legacy[1].rewardPrediction);
+  expect(winner.draftCandidateId).toBe('draft-1');
+  expect(winner.rewardPrediction).toBe(approved[0].rewardPrediction);
+  expect(winner.globalPriorWeight).toBeCloseTo(approved[0].globalPriorWeight);
+  expect(winner.scoreProvenance.predictionVersion).toBe('human-spread-1');
+  expect(winner.scoreProvenance.calibration).toBeUndefined();
+});
+
+it('persists fitted probabilities on the winning draft while leaving the voice, substance and editorial floors binding', async () => {
+  const { CALIBRATED_OUTCOME_WEIGHT, extractCalibratorFeatures, fitOutcomeCalibrator } = await import('@/lib/outcome-calibrator');
+  const { input, evaluations, assessments } = fixture([.93, .92, .93]);
+  const data = Array.from({ length: 60 }, (_, i) => ({ features: extractCalibratorFeatures({
+    content: 'an agent prices the seat.', assessment: { ...assessments[0], editorialScore: .8 + i / 300 } }),
+    beatHumanP50: i >= 25, hitHumanP90: i >= 45 }));
+  input.learnings!.outcomeCalibrator = fitOutcomeCalibrator(data, { fittedAt: new Date().toISOString() });
+  expect(input.learnings!.outcomeCalibrator).toMatchObject({ calibrated: true, p50: { active: true }, p90: { active: true } });
+  assessments[1].dimensions.voice.score = .77;
+  assessments[2].dimensions.substance.score = .71;
+  const [winner] = await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] });
+  expect(winner.scoreProvenance).toMatchObject({ predictionVersion: 'ridge-logistic-spread-2',
+    calibration: { sampleCount: 60, calibrationWeight: .30, pHitHumanP90: expect.any(Number), pBeatHumanP50: expect.any(Number) } });
+  expect(winner.scoreProvenance).toEqual(evaluations[0].draft.scoreProvenance);
+  const { calibration, judge, localPrior, globalPrior } = winner.scoreProvenance!;
+  expect(calibration!.calibrationWeight).toBe(CALIBRATED_OUTCOME_WEIGHT);
+  const judgeWeight = 1 - CALIBRATED_OUTCOME_WEIGHT - winner.localPriorWeight! - winner.globalPriorWeight!;
+  expect(winner.rewardPrediction).toBeCloseTo(calibration!.calibratedScore * CALIBRATED_OUTCOME_WEIGHT
+    + judge * judgeWeight + localPrior * winner.localPriorWeight! + globalPrior * winner.globalPriorWeight!);
+  expect(winner.rewardPrediction).toBe(winner.predictedEngagementScore);
+  expect(evaluations.slice(1).map(r => r.draft.status)).toEqual(['rejected', 'rejected']);
 });

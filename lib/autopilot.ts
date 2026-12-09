@@ -1,10 +1,14 @@
+import { loadEditorialPerformance } from './editorial-performance';
+import { latestMatureMeasurements } from './human-spread';
+import { unionHumanOriginals } from './original-repetition';
 import { isCurrentSourceEvidence } from './source-validity';
 import { repairTweetIndexes } from './kv-storage';
 import { durableGenerationEnabled, acknowledgeGenerationQueue, recordGenerationCanary, getGenerationCanary, getGenerationJob } from './generation-job';
 import { originalQueueBlockerReason, generationFailureDiagnostics } from './original-queue-blocker';
 import { recordEmptyQueueRun } from './generation-efficiency';
 import { checkManualOriginalDispatch,dispatchOriginalPost,reconcileOriginalPostDispatch,OriginalDispatchPendingError } from './original-post-dispatch';
-import { originalPostingCadence } from './original-post-cadence';
+export { forecastUpcomingPostingSlots } from './original-post-cadence';
+import { originalPostingCadence, forecastUpcomingPostingSlots, queuedDraftExpiresAt, isSuccessfulOriginalPostLogEntry } from './original-post-cadence';
 import { recordAutopostReadyOutput } from './ai-budget';
 /**
  * Autopilot engine.
@@ -129,6 +133,11 @@ export interface AutopilotResult {
 }
 
 export interface AutopilotQueueHealth {
+  coveredSlots: number;
+  uncoveredSlots: number;
+  refillableSlots: number;
+  beyondFreshHorizonUncoveredSlots: number;
+  expiringBeforeSlotIds: string[];
   queueDepth: number;
   activeQueueDepth: number;
   postableQueueDepth: number;
@@ -250,33 +259,6 @@ function isAutopostableQueuedTweetForAgent(agent: Agent | null, tweet: Tweet): b
     && !getQueuedEntityMentionPolicyIssue(tweet);
 }
 
-const NON_ORIGINAL_LOG_FORMATS = new Set([
-  'auto_reply',
-  'auto_reply_high_value',
-  'proactive_reply',
-  'proactive_like',
-  'auto_follow',
-  'cron',
-  'learning',
-  'queue_refresh',
-  'system',
-]);
-
-function isSuccessfulOriginalPostLogEntry(entry: PostLogEntry): boolean {
-  const format = (entry.format || '').toLowerCase();
-  if (NON_ORIGINAL_LOG_FORMATS.has(format)) return false;
-  if (format.startsWith('auto_reply')) return false;
-  if (format.endsWith('_error')) return false;
-  if (entry.action === 'replied') return false;
-  if (entry.topic?.startsWith('Reply to')) return false;
-  return Boolean(
-    entry.content
-    && entry.xTweetId
-    && (entry.action === 'posted' || !entry.action)
-    && (entry.source === 'autopilot' || entry.source === 'cron' || entry.source === 'manual')
-  );
-}
-
 function latestSuccessfulOriginalPostAt(postLog: PostLogEntry[]): string | null {
   return postLog.find(isSuccessfulOriginalPostLogEntry)?.postedAt || null;
 }
@@ -343,7 +325,7 @@ function getTwitterBackoff(error: unknown): { kind: 'Rate limited' | 'API error'
 type QueuedNativeVoiceContext = Pick<
   Awaited<ReturnType<typeof buildGenerationContext>>,
   'voiceProfile' | 'learnings' | 'memory' | 'allTweets'
-> & { recentOriginalLog?: PostLogEntry[] };
+> & { recentOriginalLog?: PostLogEntry[]; repetitionHistory?: Tweet[] };
 
 function queuedOperatorEvidence(context: QueuedNativeVoiceContext | null): string[] {
   return [
@@ -391,6 +373,18 @@ export function getQueuedSourceCopyIssue(tweet: Tweet): string | null {
     : null;
 }
 
+async function liveRepetitionHistory(agentId: string, tweets: Tweet[], candidates: Array<{ assessmentReceipt?: Tweet['assessmentReceipt'] }>) {
+  // Consult external history only for returns whose frozen proof uses timeline originals.
+  const external = candidates.some(row => {
+    const proof = row.assessmentReceipt?.editorialDecision?.repetition;
+    return isValidOriginalRepetitionProof(proof) && proof.assessment.verdict === 'repeat' && (proof.history.includesExternalOriginals || proof.matchedPosts.some(p => p.tweetId.startsWith('timeline:'))
+      || proof.history.recentOriginals.some(p => p.tweetId.startsWith('timeline:'))
+      || proof.comparedPosts.some(p => p.tweetId.startsWith('timeline:')));
+  });
+  if (!external) return tweets;
+  return unionHumanOriginals(tweets, latestMatureMeasurements(await loadEditorialPerformance(agentId), Date.now()), agentId);
+}
+
 /** Only the exact historical identities approved for a spaced return bypass fuzzy checks. */
 function repetitionAwareFuzzyHistory(
   candidate: Pick<Tweet, 'content' | 'assessmentReceipt'> & { id?: string },
@@ -425,7 +419,7 @@ function clearsQueuedPostPreflight(
   nativeContext: QueuedNativeVoiceContext | null = null,
 ): boolean {
   const fuzzyHistory = repetitionAwareFuzzyHistory(tweet, recentPostedContent,
-    nativeContext?.allTweets || [], nativeContext?.recentOriginalLog);
+    nativeContext?.repetitionHistory || nativeContext?.allTweets || [], nativeContext?.recentOriginalLog);
   return (
     tweet.status === 'queued'
     && !tweet.quarantinedAt
@@ -440,7 +434,7 @@ function clearsQueuedPostPreflight(
     && (hasCurrentProductionEditorialReceipt(tweet) || !getAuthorityProofIssue(tweet.content))
     && !getQueuedClaimEvidenceIssue(tweet, queuedOperatorEvidence(nativeContext))
     && !getQueuedSourceCopyIssue(tweet)
-    && !getOriginalRepetitionPublishIssue(tweet, nativeContext?.allTweets || [])
+    && !getOriginalRepetitionPublishIssue(tweet, nativeContext?.repetitionHistory || nativeContext?.allTweets || [])
     && !getRecentPostDuplicateIssue(tweet.content, fuzzyHistory)
     && !getSemanticHistoryIssue(agent, tweet, fuzzyHistory)
   );
@@ -488,11 +482,23 @@ async function rescoreQueuedTweetsForCurrentPolicy(
   }> = [];
   const requiredAutopostMargin = getPublishingV2AutopostQualityMargin(agent.handle);
   const currentVoiceCorpusVersion = context?.learnings?.voiceCorpus?.snapshotId || null;
-  const repetitionHistory = context?.allTweets || (queuedTweets.some(tweet => tweet.assessmentReceipt?.editorialDecision?.repetition)
-    ? await getTweets(agent.id) : []);
+  const repetitionHistory = (context as QueuedNativeVoiceContext)?.repetitionHistory || await liveRepetitionHistory(agent.id,
+    context?.allTweets || (queuedTweets.some(tweet => tweet.assessmentReceipt?.editorialDecision?.repetition) ? await getTweets(agent.id) : []), queuedTweets);
   const needsEvidence = queuedTweets.some(t=>t.assessmentReceipt?.evidence?.length);
   const [currentSources,currentStories] = needsEvidence ? await Promise.all([getSourceDocuments(agent.id),getStoryClusters(agent.id)]) : [[],[]];
   for (const tweet of queuedTweets) {
+    if (queuedDraftExpiresAt(tweet) <= Date.now()) {
+      // Expiry invalidates a scheduling/evidence receipt. It says nothing about the owner's taste.
+      invalid.push({ tweet, issue: EXPIRED_ORIGINAL_RECEIPT_MESSAGE, policyGate: 'generation_origin' });
+      continue;
+    }
+    if (tweet.assessmentReceipt?.evidence?.some(ref => !currentSources.some(source =>
+      source.id === ref.sourceDocumentId && source.contentHash === ref.contentHash && isCurrentSourceEvidence(source)))
+      || tweet.storyClusterId && tweet.assessmentReceipt?.evidence?.length
+        && !currentStories.some(story => story.id === tweet.storyClusterId && story.evidenceQualified && !story.blockReason)) {
+      invalid.push({ tweet, issue: 'Subject evidence changed or was withdrawn; reassessment is required.', policyGate: 'generation_origin' });
+      continue;
+    }
     const accountTopicIssue = getAccountTopicPolicyIssue(
       agent.handle,
       `${tweet.topic || ''} ${tweet.content}`,
@@ -503,12 +509,7 @@ async function rescoreQueuedTweetsForCurrentPolicy(
       agent.handle,
       `${tweet.topic || ''} ${tweet.content}`,
     );
-    const originIssue = getGeneratedPublishIssue(tweet, {
-      currentVoiceCorpusVersion,
-      accountHandle: agent.handle,
-    }) || (tweet.assessmentReceipt?.evidence?.some(e=>!currentSources.some(source=>source.id===e.sourceDocumentId && source.contentHash===e.contentHash && isCurrentSourceEvidence(source)))
-      || (tweet.storyClusterId && tweet.assessmentReceipt?.evidence?.length && !currentStories.some(story=>story.id===tweet.storyClusterId && story.evidenceQualified && !story.blockReason))
-      ? 'Subject evidence changed or was withdrawn; reassessment is required.' : null);
+    const originIssue = getGeneratedPublishIssue(tweet, { currentVoiceCorpusVersion, accountHandle: agent.handle });
     const portfolioCompanyIssue = isGeoffreyAccount(agent.handle) || tweet.portfolioCompanyContext
       ? getAntiFundPortfolioPolicyIssue(tweet.content, tweet.portfolioCompanyContext)
       : null;
@@ -851,7 +852,7 @@ async function validateQueuedTweetsForPosting(
   prebuiltContext?: Awaited<ReturnType<typeof buildGenerationContext>>,
 ): Promise<Tweet[]> {
   const baseContext = prebuiltContext ?? await buildGenerationContext(agent, { negativeLimit: 10, directiveLimit: 10 });
-  const nativeContext = { ...baseContext,
+  const nativeContext = { ...baseContext, repetitionHistory: await liveRepetitionHistory(agent.id, baseContext.allTweets, queuedTweets),
     recentOriginalLog: recentLog.filter(isSuccessfulOriginalPostLogEntry) };
   const semanticHistoryContent = [...new Set([
     ...recentPostedContent,
@@ -1083,7 +1084,7 @@ async function validateQueuedTweetsForPosting(
     }
 
     const fuzzyHistory = repetitionAwareFuzzyHistory(queuedTweet, semanticHistoryContent,
-      nativeContext.allTweets, nativeContext.recentOriginalLog);
+      nativeContext.repetitionHistory, nativeContext.recentOriginalLog);
     const duplicateIssue = getRecentPostDuplicateIssue(queuedTweet.content, fuzzyHistory)
       || getSemanticHistoryIssue(agent, queuedTweet, fuzzyHistory);
     if (duplicateIssue) {
@@ -1222,21 +1223,26 @@ export async function archiveStaleNetworkTopicQueue(
 export async function inspectAutopilotQueue(
   agentId: string,
   settingsArg?: ProtocolSettings,
+  postLogArg?: PostLogEntry[],
 ): Promise<AutopilotQueueHealth> {
   const settings = settingsArg || await getProtocolSettings(agentId);
   const threshold = getAutonomyConfidenceThreshold(settings.autonomyMode || 'balanced');
-  const [queue, agent] = await Promise.all([getQueuedTweets(agentId), getAgent(agentId)]);
+  const [queue, agent, postLog] = await Promise.all([getQueuedTweets(agentId), getAgent(agentId),
+    postLogArg || getPostLog(agentId, AUTOPILOT_POST_LOG_WINDOW)]);
   const activeQueue = queue.filter((tweet) => isAutopostableQueuedTweetForAgent(agent, tweet));
   const completeQueue = activeQueue.filter((tweet) => !getTweetCompletenessIssue(tweet.content));
   const confidenceValues = completeQueue.map(effectiveConfidence);
   const staleCutoff = Date.now() - STALE_LOW_CONFIDENCE_QUEUE_MS;
 
+  const postable = completeQueue.filter(tweet => isConfidenceEligibleForAutopost(tweet, settings.autonomyMode || 'balanced', threshold));
+  const forecast = forecastUpcomingPostingSlots(agentId, postLog, postable, settings.minQueueSize, settings.postsPerDay);
   return {
+    coveredSlots: forecast.coveredSlots, uncoveredSlots: forecast.uncoveredSlots,
+    refillableSlots: forecast.refillableSlots, beyondFreshHorizonUncoveredSlots: forecast.beyondFreshHorizonUncoveredSlots,
+    expiringBeforeSlotIds: forecast.expiringBeforeSlotIds,
     queueDepth: queue.length,
     activeQueueDepth: activeQueue.length,
-    postableQueueDepth: completeQueue.filter((tweet) =>
-      isConfidenceEligibleForAutopost(tweet, settings.autonomyMode || 'balanced', threshold)
-    ).length,
+    postableQueueDepth: postable.length,
     lowConfidenceDepth: completeQueue.filter((tweet) =>
       !isConfidenceEligibleForAutopost(tweet, settings.autonomyMode || 'balanced', threshold)
     ).length,
@@ -1259,6 +1265,11 @@ export async function selfHealAutopilotQueue(
   const before = await inspectAutopilotQueue(agent.id, settings);
 
   if (before.postableQueueDepth > 0) {
+    if (before.refillableSlots > 0) {
+      const generated = await refillQueue(agent, before.refillableSlots);
+      return { archived: 0, generated, before, after: generated ? await inspectAutopilotQueue(agent.id, settings) : before,
+        action: `${before.refillableSlots} upcoming slots need drafts; generated ${generated}` };
+    }
     return {
       archived: 0,
       generated: 0,
@@ -1279,7 +1290,7 @@ export async function selfHealAutopilotQueue(
     Date.now(),
     options.forceArchiveLowConfidence,
   );
-  const generated = await refillQueue(agent, Math.max(settings.minQueueSize + 3, archived, 3));
+  const generated = before.refillableSlots > 0 ? await refillQueue(agent, before.refillableSlots) : 0;
   const after = await inspectAutopilotQueue(agent.id, settings);
 
   return {
@@ -1432,8 +1443,9 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
   let activeQueue = queue.filter((tweet) => isAutopostableQueuedTweetForAgent(agent, tweet));
 
   // Ensure queue has content
-  if (activeQueue.length < settings.minQueueSize) {
-    const generated = await refillQueue(agent, settings.minQueueSize - activeQueue.length + 3, {
+  const { refillableSlots } = forecastUpcomingPostingSlots(agentId, postLog, activeQueue, settings.minQueueSize, settings.postsPerDay);
+  if (refillableSlots > 0) {
+    const generated = await refillQueue(agent, refillableSlots, {
       scheduledTopic: todaysTopic,
       momentumTopic,
     });
@@ -1594,7 +1606,7 @@ export async function runAutopilot(agent: Agent): Promise<AutopilotResult> {
   // Reuse the paid editorial proof against the current committed history.
   // The queue-version check below still fences concurrent edits and posts.
   resetReadCache();
-  const selectionHistory = await getTweets(agentId);
+  const selectionHistory = await liveRepetitionHistory(agentId, await getTweets(agentId), rankedQueue);
   const selectionPool = [...rankedQueue];
   let tweet: Tweet | null = null;
   while (selectionPool.length > 0) {
@@ -1815,17 +1827,18 @@ export async function refillQueue(
     });
     if (isGeoffreyAccount(agent.handle)) {
       const settings = context.settings;
-      const currentQueue = await getQueuedTweets(agent.id);
+      const [currentQueue, postLog] = await Promise.all([getQueuedTweets(agent.id), getPostLog(agent.id, AUTOPILOT_POST_LOG_WINDOW)]);
       const valid = await validateQueuedTweetsForPosting(
         agent,
         currentQueue.filter(tweet => !tweet.quarantinedAt && tweet.type !== 'reply' && !tweet.followupForTweetId),
         [],
-        [],
+        postLog,
         context,
       );
-      refillCount = Math.min(refillCount, Math.max(0, settings.minQueueSize - valid.length));
+      const forecast = forecastUpcomingPostingSlots(agent.id, postLog, valid, settings.minQueueSize, settings.postsPerDay);
+      refillCount = Math.min(refillCount, forecast.refillableSlots);
       if (process.env.NODE_ENV !== 'test') {
-        console.info('[refill]', JSON.stringify({ agentId: agent.id, requested: count, queued: currentQueue.length, valid: valid.length, minQueueSize: settings.minQueueSize, refillCount }));
+        console.info('[refill]', JSON.stringify({ agentId: agent.id, requested: count, queued: currentQueue.length, valid: valid.length, coveredSlots: forecast.coveredSlots, minQueueSize: settings.minQueueSize, refillCount }));
       }
       if (refillCount === 0) return 0;
     }
@@ -1893,6 +1906,14 @@ export async function refillQueue(
       ...(learnings?.operatorVoiceReference?.bestPerformers || []),
     ].map((entry) => entry.content);
     const contentMixHistory = [...admissionHistory];
+    let repetitionHistory = [...admissionHistory];
+    let includedTimeline = false;
+    const refreshReturnHistory = async (candidate: Pick<Tweet, 'assessmentReceipt'>) => {
+      if (includedTimeline) return;
+      const history = await liveRepetitionHistory(agent.id, repetitionHistory, [candidate]);
+      includedTimeline = history !== repetitionHistory;
+      repetitionHistory = history;
+    };
 
     const addBatchItems = async (items: typeof allBatch): Promise<number> => {
       let addedFromBatch = 0;
@@ -1972,8 +1993,9 @@ export async function refillQueue(
           }
           // A crash replay can find its own queued copy after another return
           // consumed the allowance. Preserve known X receipts for reconciliation.
+          if (committed.status === 'queued' && !committed.xTweetId) await refreshReturnHistory(committed);
           const repetitionIssue = committed.status === 'queued' && !committed.xTweetId
-            ? getOriginalRepetitionPublishIssue(committed, contentMixHistory) : null;
+            ? getOriginalRepetitionPublishIssue(committed, repetitionHistory) : null;
           if (repetitionIssue) {
             await updateTweet(committed.id, {
               status: 'quarantined', preQuarantineStatus: 'queued',
@@ -1999,7 +2021,8 @@ export async function refillQueue(
           await rejectCandidate(item, 'generated_publish_issue', originIssue);
           continue;
         }
-        const repetitionIssue = getOriginalRepetitionPublishIssue(item, contentMixHistory);
+        await refreshReturnHistory(item);
+        const repetitionIssue = getOriginalRepetitionPublishIssue(item, repetitionHistory);
         if (repetitionIssue) {
           await rejectCandidate(item, 'original_repetition', repetitionIssue);
           continue;
@@ -2071,7 +2094,7 @@ export async function refillQueue(
           await rejectCandidate(item, 'claim_evidence', claimEvidenceIssue);
           continue;
         }
-        const fuzzyHistory = repetitionAwareFuzzyHistory(item, recentContent, contentMixHistory);
+        const fuzzyHistory = repetitionAwareFuzzyHistory(item, recentContent, repetitionHistory);
         if (isNearDuplicate(item.content, fuzzyHistory, 0.55).isDuplicate) {
           await rejectCandidate(item, 'recent_copy_duplicate');
           continue;
@@ -2102,7 +2125,7 @@ export async function refillQueue(
             status: holdStatus,
             topic: item.targetTopic,
           });
-          contentMixHistory.push(heldTweet);
+          contentMixHistory.push(heldTweet); repetitionHistory.push(heldTweet);
           if (durableGenerationEnabled(agent.id,settings) && item.generationRunId) await acknowledgeGenerationQueue(agent.id,item.generationRunId,true);
           recentContent.unshift(item.content);
           await Promise.allSettled([
@@ -2134,7 +2157,7 @@ export async function refillQueue(
           status: 'queued',
           topic: item.targetTopic,
         });
-        contentMixHistory.push(persistedTweet);
+        contentMixHistory.push(persistedTweet); repetitionHistory.push(persistedTweet);
         if (durableGenerationEnabled(agent.id,settings)) await recordGenerationCanary(agent.id,{queuedId:persistedTweet.id});
         if (durableGenerationEnabled(agent.id,settings) && item.generationRunId) await acknowledgeGenerationQueue(agent.id,item.generationRunId,true);
         if (isGeoffreyAccount(agent.handle)) await recordAutopostReadyOutput(agent.id, persistedTweet).catch(() => console.warn('[ai:yield] receipt pending', persistedTweet.id));

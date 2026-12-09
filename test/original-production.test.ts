@@ -65,6 +65,28 @@ describe('single-path original production', () => {
     });
   });
 
+  it.each(['first', 'challenger'])('replays the funded sibling before unwritten reserves when %s expires', async expired => {
+    const { session, deps } = await setup();
+    deps.loadSubjects.mockResolvedValue([{ id: 'subject', valid: true }, { id: 'other', valid: true }]);
+    deps.ideate.mockResolvedValue([idea('first'), idea('unwritten'), { ...idea('challenger'), briefId: 'other' }]);
+    const tournament = { ...deps, selectTournamentWinner: (rows: RankedPublishingCandidate[]) =>
+      rows.find(row => row.ideaId === expired) || rows[0] };
+    const initial = await runOriginalProduction({ session, deps: tournament });
+    expect(initial.selected.map(row => row.ideaId)).toEqual([expired]);
+    await session.finish(initial.selected, initial.outcome);
+    await session.finishExpiredOriginalIdeas([expired], 'subject_expired');
+    const sibling = expired === 'first' ? 'challenger' : 'first';
+    const job = (await claimGenerationJob(session.agentId, {}, 'policy', session.job.nextAttemptAt + 1))!;
+    const recovered = await runOriginalProduction({ session: new GenerationJobSession(session.agentId, job), deps: tournament });
+    expect(recovered.selected.map(row => row.ideaId)).toEqual([sibling]);
+    expect(deps.write).toHaveBeenCalledTimes(2);
+    expect(deps.assess).toHaveBeenCalledTimes(2);
+    await acknowledgeGenerationQueue(session.agentId, job.id, true);
+    const saved = (await getGenerationJob(session.agentId))!;
+    expect(saved.checkpoints.queuedIdeas).toEqual([sibling]);
+    expect(saved.checkpoints.attemptedIdeas).toEqual(expect.arrayContaining([expired, sibling]));
+  });
+
   it('resumes a failed judge without repurchasing ideas or writing', async () => {
     const args = await setup();
     args.deps.assess.mockRejectedValueOnce(new Error('provider_pending'));

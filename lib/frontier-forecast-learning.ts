@@ -12,7 +12,7 @@ import {
   computeRelativeSpreadSignal,
 } from './performance-signals';
 
-export const FRONTIER_FORECAST_LEARNING_VERSION = 'frontier-forecast-learning-3';
+export const FRONTIER_FORECAST_LEARNING_VERSION = 'frontier-forecast-learning-4';
 
 export interface FrontierForecastFeatures {
   domain: FrontierForecastDomain | null;
@@ -26,20 +26,20 @@ export interface FrontierForecastFeatures {
 
 const ROBOTICS_PATTERN = /\b(?:robot(?:ics?|ic)?|humanoid|actuator|autonomous\s+(?:vehicle|system|machine)|embodied\s+ai|physical\s+ai|manipulation|gripper|fleet\s+learning)\b/i;
 const COMPUTE_POWER_PATTERN = /\b(?:gpu|tpu|asic|inference\s+chip|compute|token\s+cost|tokens?\s+per\s+dollar|data[ -]?cent(?:er|re)|power\s+density|megawatt|gigawatt|hbm|interconnect|training\s+run)\b/i;
-const AI_PATTERN = /\b(?:ai|artificial\s+intelligence|llm|model|openai|chatgpt|gpt[- ]?\d|claude|anthropic|gemini|codex|devin|cognition|cursor|agentic|agents?)\b/i;
+const AI_PATTERN = /\b(?:ai|agi|asi|post[- ]agi|singularity|artificial\s+intelligence|llm|model|openai|chatgpt|gpt[- ]?\d|claude|anthropic|gemini|codex|devin|cognition|cursor|agentic|agents?)\b/i;
 const ADOPTION_PATTERN = /\b(?:adopt|use|users?|engineers?|developers?|employees?|jobs?|work|workflow|company|companies|teams?|default|replace|hire|headcount|labor|customer|consumer|teenagers?|students?)\b/i;
 const STARTUP_ORG_PATTERN = /\b(?:startups?|founders?|series\s+[abc]|seed\s+round|org\s+chart|headcount|employees?|teams?|compan(?:y|ies)|venture|funding|valuation|ipo)\b/i;
 const FORECAST_PATTERN = /\b(?:next\s+(?:quarter|year|(?:the\s+)?(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s*(?:-|to)\s*(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve))?\s+months?)|within\s+(?:the\s+next\s+)?(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s*(?:-|to)\s*(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve))?\s+(?:months?|years?)|in\s+(?:the\s+next\s+)?(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s*(?:-|to)\s*(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve))?\s+(?:months?|years?)|by\s+20\d{2}|before\s+20\d{2}|will|going\s+to|base\s+case|prediction|i(?:['’]d|\s+would)\s+bet|i\s+expect|soon|inevitable)\b/i;
 const WISH_PATTERN = /^(?:i\s+)?(?:want|hope)\b|\b(?:should|needs?\s+to)\b/i;
 const COMMITTED_PATTERN = /\b(?:will|going\s+to|base\s+case|inevitable|by\s+20\d{2}|before\s+20\d{2}|next\s+(?:quarter|year))\b/i;
 const OWNED_BET_PATTERN = /\bi(?:['’]d|\s+would)\s+bet\b|\bi\s+(?:expect|think|believe)\b/i;
-const CURVE_PATTERN = /\b(?:exponential|doubl(?:e|es|ed|ing)|compound(?:s|ed|ing)?|scaling\s+(?:curve|law)|learning\s+curve|cost\s+curve|price[- ]performance|tokens?\s+per\s+dollar|capability\s+(?:gain|jump|improvement)|each\s+(?:generation|model)|fleet\s+data|reliability\s+curve|iteration\s+rate|threshold|recursive\s+improvement)\b/i;
+const CURVE_PATTERN = /\b(?:orders?[- ]of[- ]magnitude|(?:10|100)x|exponential|doubl(?:e|es|ed|ing)|compound(?:s|ed|ing)?|scaling\s+(?:curve|law)|learning\s+curve|cost\s+curve|price[- ]performance|tokens?\s+per\s+dollar|capability\s+(?:gain|jump|improvement)|each\s+(?:generation|model)|fleet\s+data|reliability\s+curve|iteration\s+rate|threshold|recursive\s+improvement)\b/i;
 const TIME_COMPRESSION_PATTERN = /\bcompress(?:es|ed|ing)?\b[^.!?\n]{0,100}\b(?:years?|quarters?|months?)\b[^.!?\n]{0,60}\b(?:into|to)\b[^.!?\n]{0,30}\b(?:quarters?|months?|weeks?|days?)\b/i;
 const SMALL_CHANGE_PATTERN = /\b(?:small|modest|marginal|incremental)\s+(?:capability|reliability|performance|cost|latency|adoption)\s+(?:gain|gains|improvement|improvements|drop|drops|reduction|reductions)\b/i;
 const SCALE_AMPLIFIER_PATTERN = /\b(?:distribution|installed\s+base|deployment\s+base|fleet|usage|adoption|default|reach)\b/i;
 const SECOND_ORDER_BREAK_PATTERN = /\b(?:shock|collapse|replace|replacement|default|unfundable|obsolete|compress|eliminate|remove|shrink|shrinks|explode|explodes|reprice|reprices|rewrite|rewrites)\b/i;
 const REPEATED_LEARNING_PATTERN = /\b(?:field|fleet|deployment|usage)\s+data\b[\s\S]{0,180}\b(?:loop|compound|transfer|improve|learn)\w*\b|\b(?:learning|feedback)\s+loop\b/i;
-const MECHANISM_PATTERN = /\b(?:inference|training|compute|data|cost|latency|reliability|deployment|utilization|power|capability|automation|headcount|labor|fleet|simulation|teleoperation|distillation|memory|context|tool\s+use)\b/i;
+const MECHANISM_PATTERN = /\b(?:scarcity|scarce|inference|training|compute|data|cost|latency|reliability|deployment|utilization|power|capability|automation|headcount|labor|fleet|simulation|teleoperation|distillation|memory|context|tool\s+use)\b/i;
 const THRESHOLD_BEHAVIOR_PATTERN = /\b(?:once|until|before|after|when)\b[\s\S]{0,120}\b(?:default|replace|choose|stop|start|ask|hire|build|buy|use|ship|work)\b/i;
 const ACTOR_PATTERN = /\b(?:openai|anthropic|claude|chatgpt|gemini|codex|devin|cognition|cursor|founders?|startups?|companies|engineers?|developers?|teenagers?|students?|workers?|factories|customers?|investors?)\b/i;
 
@@ -77,7 +77,7 @@ function horizonFromText(text: string, now: Date): FrontierForecastHorizon {
   }
   if (/\bnext\s+quarter\b|\bthis\s+year\b/i.test(text)) return 'under_6_months';
   if (/\bnext\s+year\b/i.test(text)) return '6_12_months';
-  const year = text.match(/\b(?:by|before)\s+(20\d{2})\b/i);
+  const year = text.match(/\b(?:by|before|in)\s+(20\d{2})\b/i);
   if (year) {
     const delta = Number(year[1]) - now.getUTCFullYear();
     if (delta <= 0) return 'under_6_months';
@@ -105,12 +105,13 @@ export function extractFrontierForecastFeatures(
   const text = `${topic || ''} ${content}`;
   const domain = domainFromText(text);
   const horizon = horizonFromText(text, now);
-  const isForecast = Boolean(domain && (horizon !== 'implicit' || FORECAST_PATTERN.test(text)));
+  const postAgi = /\bpost[- ](?:agi|singularity)\b/i.test(text);
+  const isForecast = Boolean(domain && (postAgi || horizon !== 'implicit' || FORECAST_PATTERN.test(text)));
   const posture: FrontierForecastPosture = WISH_PATTERN.test(content.trim())
     ? 'wish_or_request'
     : OWNED_BET_PATTERN.test(text)
       ? 'owned_bet'
-      : COMMITTED_PATTERN.test(text) || horizon !== 'implicit'
+      : postAgi || COMMITTED_PATTERN.test(text) || horizon !== 'implicit'
         ? 'committed_prediction'
         : content.includes('?')
           ? 'question'

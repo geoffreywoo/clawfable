@@ -20,6 +20,8 @@ export interface AiSpendContext {
   task?: string;
   runId: string;
   runLimitUsd?: number;
+  /** Optional hard cap for experiments, including days with an operator-funded account top-up. */
+  dailyLimitUsd?: number;
   evaluation?: boolean;
   downstreamReserveUsd?: number;
   campaignId?: string;
@@ -139,6 +141,10 @@ export function reserveAiSpendInLedger(ledger: AiSpendLedger | null, context: Ai
   const value: AiSpendLedger = ledger || { version: AI_BUDGET_VERSION, day, attempts: {} };
   if (value.attempts[attempt.id]) return value;
   if (context.operation === 'generation') dailyLimitUsd += generationTopUpUsd(value, day);
+  if (context.dailyLimitUsd !== undefined) {
+    if (!Number.isFinite(context.dailyLimitUsd) || context.dailyLimitUsd < 0) throw new AiBudgetError('budget_unavailable');
+    dailyLimitUsd = Math.min(dailyLimitUsd, context.dailyLimitUsd);
+  }
   const attempts = Object.values(value.attempts);
   if (context.allocationPolicy && context.operation !== 'generation') {
     const research = new Set(['research-pipeline','network-topic-intelligence','seed-synthesis']);

@@ -1,3 +1,4 @@
+import { EDITORIAL_DIMENSIONS } from '@/lib/editorial-contract';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({ calls: [] as any[], store: new Map<string, any>() }));
@@ -21,7 +22,7 @@ vi.mock('@/lib/ai', async importOriginal => ({
     } : { assessments: payload.candidates.map((candidate: any) => ({
       id: candidate.id, assessment: { editorialScore: .91, explanation: 'Specific attributed opinion.',
         hardBlockers: [], diagnostics: [], dimensions: Object.fromEntries(
-          ['voice', 'clarity', 'substance', 'interest', 'originality'].map(dimension => [dimension, { score: .91, explanation: dimension }]),
+          EDITORIAL_DIMENSIONS.map(dimension => [dimension, { score: .91, explanation: dimension }]),
         ) },
     })) };
     return { provider: 'openai', model: 'gpt-6-astra', text: JSON.stringify(response), stopReason: 'stop' };

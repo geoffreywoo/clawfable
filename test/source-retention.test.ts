@@ -86,3 +86,28 @@ it('requires attribution for primary company claims even from a verified X accou
   expect(getSourceAttributionIssueV2('Acme reached $100 million revenue.', [source()], true)).toContain('attribution');
   expect(getSourceAttributionIssueV2('@acme says it reached $100 million revenue.', [source()], true)).toBeNull();
 });
+
+it('separates a 72-hour opinion horizon from factual source deadlines', () => {
+  const hour = 3600_000;
+  const brief = { title: 'The cost of a seat', evidenceMode: 'operator_opinion', sourceDocumentIds: [], evidence: [],
+    summary: 'An owner judgment.', identityScore: .9 } as any;
+  for (const [observed, expected] of [[now - 7 * hour, now + 65 * hour], [now + hour, now + 72 * hour]]) {
+    const packet = buildSubjectPacket({ ...brief, observedAt: new Date(observed).toISOString() }, [], now);
+    expect(packet.clockKind).toBe('editorial_horizon');
+    expect(Date.parse(packet.expiresAt)).toBe(expected);
+  }
+  expect(Date.parse(buildSubjectPacket(brief, [], now).expiresAt)).toBe(now + 72 * hour);
+  const primary = { ...source(), metadata: { observedAt: new Date(now).toISOString() }, isPrimary: true };
+  const factual = { ...brief, evidenceMode: 'verified_source', sourceDocumentIds: [primary.id] };
+  for (const sourceType of ['arxiv', 'sec_edgar', 'official_publications', 'github_releases', 'x', 'hacker_news'] as const) {
+    const hours = ['x', 'hacker_news'].includes(sourceType) ? 24 : 36;
+    const doc = { ...primary, sourceType };
+    const packet = buildSubjectPacket(factual, [doc], now);
+    expect(packet.clockKind).toBe('factual_source');
+    expect(Date.parse(packet.expiresAt)).toBe(now + hours * hour);
+    expect(isCurrentSourceEvidence(doc, now + hours * hour)).toBe(false);
+  }
+  const early = { ...primary, sourceType: 'arxiv' as const, metadata: { ...primary.metadata, expiresAt: new Date(now + hour).toISOString() } };
+  expect(Date.parse(buildSubjectPacket(factual, [early], now).expiresAt)).toBe(now + hour);
+  expect(isCurrentSourceEvidence({ ...primary, sourceType: 'official', isPrimary: false }, now + 25 * hour)).toBe(false);
+});

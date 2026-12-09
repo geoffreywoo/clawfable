@@ -1,13 +1,18 @@
-import { contextForOriginalMode, originalAuthorIdentity, ORIGINAL_EDITORIAL_CONTEXT_VERSION, type OriginalEditorialContext } from './original-editorial-context';
-import { ORIGINAL_PROMPT_VERSION, originalModelContext } from './original-prompts';
+import { effectiveExplorationRate } from './content-style';
+import { seededBanditRandom } from './bandit-sampling';
+import type { EditorialSteeringGuidance } from './editorial-steering';
+import { assessRollingShapeDiversity, PRODUCT_WISHLIST_TEMPLATE, recentOriginalShapeContents } from './shape-signature';
+import { contextForOriginalMode, originalAuthorIdentity, MIN_ORIGINAL_VOICE_EXAMPLES, ORIGINAL_EDITORIAL_CONTEXT_VERSION, type OriginalEditorialContext } from './original-editorial-context';
+import { ORIGINAL_PROMPT_VERSION, originalModelContext, originalTakeMode } from './original-prompts';
 import { authoredVoiceInstruction } from './authored-voice-policy';
 import { assessSourceCopy, bindSourceCopyAssessment, SOURCE_COPY_ASSESSMENT_VERSION, SOURCE_COPY_JUDGMENT_SCHEMA, SOURCE_COPY_JUDGE_GUIDANCE, type SourceCopyAssessment } from './source-copy-assessment';
 import { createOriginalAssessmentReceipt, getOriginalAssessmentReceiptIssue } from './original-assessment-receipt';
-import { assessOriginalRepetition, compactOriginalRepetitionContext, parseOriginalRepetitionAssessment, type OriginalRepetitionContext } from './original-repetition';
+import { buildOriginalRepetitionContext, assessOriginalRepetition, compactOriginalRepetitionContext, matchesOriginalCopy, isProactiveReturnWinner, hasRequiredReturnProof, parseOriginalRepetitionAssessment, type OriginalRepetitionComparator, type OriginalRepetitionContext } from './original-repetition';
 import { finalCopyRejectionCodes } from './final-copy-policy';
 import { originalModelRequestKey, runOriginalModelStage } from './original-model-stage';
-import { EDITORIAL_PRINCIPLES as DURABLE_EDITORIAL_CONTRACT, editorialAssessmentRequest, EDITORIAL_ASSESSMENT_SCHEMA, parseEditorialAssessment, candidateEditorialDecision, editorialHash } from './editorial-contract';
-import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, originalEditorialPreflightBlockers, groundedTakeTieBreak, type OriginalEditorialDecision } from './original-editorial-policy';
+import { EDITORIAL_PRINCIPLES as DURABLE_EDITORIAL_CONTRACT, editorialAssessmentRequest, EDITORIAL_ASSESSMENT_SCHEMA, parseEditorialAssessment, candidateEditorialDecision, editorialHash, type EditorialAssessment } from './editorial-contract';
+import { blendCalibratedOutcome, criticCalibratorFeatures, extractCalibratorFeatures, predictOutcomeCalibrator, OUTCOME_CALIBRATOR_VERSION, type OutcomeCalibrator } from './outcome-calibrator';
+import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, originalEditorialPreflightBlockers, breakoutTakeRankScore, type OriginalEditorialDecision } from './original-editorial-policy';
 import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import { buildSubjectPacket, type SubjectPacket } from './subject-packet';
 import { attributedSourceClaim, EXPIRED_ORIGINAL_RECEIPT_MESSAGE, isCurrentSourceEvidence, sourceEvidenceWindow } from './source-validity';
@@ -45,6 +50,7 @@ import type {
 } from './types';
 import type { VoiceProfile } from './soul-parser';
 import type { ContentStyleConfig } from './content-style';
+import type { TournamentComparison } from './types';
 import type { RankedPublishingCandidate as RankedProtocolTweet } from './publishing-candidate';
 import type { TopicEntityRole, TrendingTopic } from './trending';
 import {
@@ -61,7 +67,7 @@ import {
 import {
   estimateAiUsageCostUsd,
   generateText,
-  getModelChainForTask,
+  getModelChainForTask, usesTournamentRouting,
   hasTextGenerationProvider,
   PUBLISHING_V2_CONTROL_MODEL_STACK,
   PUBLISHING_V2_GPT_CONTROL_MODEL_STACK,
@@ -527,6 +533,7 @@ export interface OperatorTopicContextV2 {
   entityRoles: TopicEntityRole[];
   strippedEventTerms: string[];
   relationshipStatus: 'unverified';
+  ownerRequestedTopic?: string;
 }
 
 export interface GenerationBriefV2 {
@@ -553,6 +560,11 @@ export interface GenerationBriefV2 {
     claim: string;
   }>;
   sourceBrief: string;
+  networkTopicId?: string | null;
+  ownerSteeringId?: string | null;
+  priorWinningPostId?: string | null;
+  experimentHoldout?: boolean;
+  styleMode?: 'standard' | 'shitpoast';
   trendTopicId: string | null;
   trendHeadline: string | null;
   explorationReserved?: boolean;
@@ -618,6 +630,8 @@ export interface GenerateTweetBatchV2Input {
   originalModelCall?: typeof trackedGenerate;
   /** Exact writer context. The original judge must not rebuild a different author. */
   originalEditorialContext?: OriginalEditorialContext;
+  /** Return each approved contender to the durable tournament for global ranking. */
+  includeTournamentReserves?: boolean;
   /** Current committed take comparisons, frozen once before buying this assessment. */
   originalRepetitionContext?: OriginalRepetitionContext;
   /** Internal durable-original contract; never selected by a public request. */
@@ -885,6 +899,14 @@ function operatorTopicEvidenceReference(
   brief: GenerationBriefV2,
   input: GenerateTweetBatchV2Input,
 ): GenerationEvidenceReference {
+  if (brief.priorWinningPostId) {
+    const prior = input.originalRepetitionContext?.comparators.find(row => row.tweetId === brief.priorWinningPostId);
+    return { id: stableResearchId('measured-return', input.agentId, brief.priorWinningPostId), kind: 'operator_topic',
+      sourceDocumentId: null, url: prior?.xTweetId && /^\d+$/.test(prior.xTweetId) ? `https://x.com/i/status/${prior.xTweetId}` : null,
+      title: `Measured prior original: ${brief.topic}`, publisher: 'Account performance history',
+      content: 'Prior measured spread supports revisiting this subject. New factual claims require current evidence.',
+      publishedAt: prior?.postedAt || null, verifiedAt: prior?.viralEvidence?.checkedAt || null, expiresAt: null, trustTier: null };
+  }
   if (brief.trendTopicId) {
     const topic = input.trending?.find((entry) => (
       String(entry.networkTopicId || entry.id) === brief.trendTopicId
@@ -1683,8 +1705,8 @@ function storyBrief(story: StoryCluster, documents: SourceDocument[], now = Date
       ...claims.map((claim) => `Evidence: ${claim}`),
       ...sources.map((source) => `Source: ${source.publisher} ${source.url}`),
     ].join('\n').slice(0, 1800),
-    trendTopicId: story.id,
-    trendHeadline: story.title,
+    trendTopicId: null,
+    trendHeadline: null,
     identityScore: story.scores.identityFit,
     evidenceScore: story.scores.evidenceStrength,
     freshnessScore: story.scores.freshness,
@@ -1791,7 +1813,7 @@ export function prioritizeCurrentInterestBriefsV2<T extends {
     const exploratory = (b: T) => Boolean(b.trendTopicId) && b.identityScore !== undefined && b.identityScore < .45;
     const ordered = [...briefs.filter(b => !exploratory(b)), ...briefs.filter(exploratory)];
     const opinion = ordered.filter(b => !b.storyClusterId);
-    const first = sourced.find(b => b.trendTopicId) || rotateBudgetedBriefsV2(sourced, runId)[0];
+    const first = sourced.find(b => b.trendTopicId) || sourced[0];
     const reservedExploration = briefs.find((b) => b.explorationReserved && b !== first);
     const second = reservedExploration
       || opinion.find(b => b.trendTopicId && !exploratory(b))
@@ -1803,6 +1825,43 @@ export function prioritizeCurrentInterestBriefsV2<T extends {
     ...briefs.filter(brief => Boolean(brief.trendTopicId) && !brief.storyClusterId),
     ...rotateBudgetedBriefsV2(briefs.filter(brief => !brief.trendTopicId || brief.storyClusterId), runId),
   ];
+}
+
+/** Shared operator/worker subject allocation. Each experiment is a reproducible run-level draw. */
+export function rankOriginalSubjects(build: (requested?: string | null) => GenerationBriefV2[], options: {
+  runId: string; durable: boolean; requestedTopic?: string | null; steering: EditorialSteeringGuidance[]; style: ContentStyleConfig;
+}): GenerationBriefV2[] {
+  const { requestedTopic, durable, runId, style } = options;
+  const eligible = (brief: GenerationBriefV2) => !durable || (brief.evidenceMode === 'operator_opinion'
+    ? brief.sourceLane === 'banger_return' || brief.sourceLane === 'manual_core_exploit' && brief.identityScore >= .68
+      || Boolean(brief.networkTopicId) && ['trend_aligned_exploit', 'trend_adjacent_explore'].includes(brief.sourceLane)
+    : brief.sourceDocumentIds.length > 0 && brief.qualifiedClaimIds.length > 0);
+  const ranked = prioritizeCurrentInterestBriefsV2(build(requestedTopic).filter(eligible), runId, durable);
+  if (!durable) return ranked;
+  // The legacy planner reserves a subject in every batch. Only the run's
+  // exploration draw may promote that reservation into a funded slot.
+  const ordinary = [...ranked.filter(b => !b.explorationReserved), ...ranked.filter(b => b.explorationReserved)];
+  const owner = !requestedTopic && options.steering.find(row => row.kind === 'topic' && row.topic && row.provenance === 'explicit_authenticated_owner');
+  const preferred = owner ? build(owner.topic).filter(eligible).map(brief => ({ ...brief, ownerSteeringId: owner.id })) : [];
+  const returns = ordinary.filter(b => b.sourceLane === 'banger_return');
+  const combined = [...preferred, ...returns, ...ordinary].filter((b, i, all) => all.findIndex(o => o.id === b.id) === i);
+  if (!requestedTopic && combined.length > 1 && !combined[1].priorWinningPostId
+    && seededBanditRandom(runId + ':explore')() < effectiveExplorationRate(style.autonomyMode, style.exploration?.rate) / 100) {
+    const upsides = combined.slice(1).filter(b => {
+      const prior = scoreTopicBanditSignal(style.banditPolicy, b.topic);
+      return b.identityScore >= .68 && prior.underTested && prior.prior >= 0;
+    })
+      .sort((a, b) => Number(!!b.explorationReserved) - Number(!!a.explorationReserved)
+        || (b.topicOutcomeLearning?.breakoutRate || 0) - (a.topicOutcomeLearning?.breakoutRate || 0)
+        || b.identityScore - a.identityScore);
+    if (upsides.length) {
+      const index = combined.indexOf(upsides[0]);
+      combined.splice(index, 1);
+      combined.splice(1, 0, { ...upsides[0], experimentHoldout: true });
+    }
+  }
+  return combined.map(b => style.shitpoastEnabled && b.evidenceMode === 'operator_opinion' && !b.portfolioCompanyContext
+    && !b.networkTopicId && seededBanditRandom(runId + ':high_voltage:' + b.id)() < .225 ? { ...b, styleMode: 'shitpoast' } : b);
 }
 
 const COMMITTED_TWEET_STATUSES = new Set<Tweet['status']>(['queued', 'posted', 'deleted_from_x']);
@@ -2109,7 +2168,7 @@ export function buildGenerationBriefsV2({
   seedRotationKey = '',
   dynamicIdeaSeeds = [],
   durable = false,
-  topicOutcomeLearning,
+  topicOutcomeLearning, performance = [], agentId,
   now = new Date(),
 }: {
   count: number;
@@ -2129,6 +2188,8 @@ export function buildGenerationBriefsV2({
   dynamicIdeaSeeds?: FrontierIdeaSeed[];
   durable?: boolean;
   topicOutcomeLearning?: EditorialTopicOutcomeLearning | null;
+  performance?: TweetPerformance[];
+  agentId?: string;
   now?: Date;
 }): GenerationBriefV2[] {
   const briefCount = Math.max(4, Math.min(8, count * 2));
@@ -2246,6 +2307,7 @@ export function buildGenerationBriefsV2({
     )) return [];
     const requestedBrief: GenerationBriefV2 = {
       id: stableResearchId('brief', 'operator-request', requested),
+      operatorTopicContext: { entityRoles: [], strippedEventTerms: [], relationshipStatus: 'unverified', ownerRequestedTopic: requested },
       topic: requested,
       sourceLane: 'manual_core_exploit',
       storyClusterId: null,
@@ -2285,13 +2347,39 @@ export function buildGenerationBriefsV2({
     return briefs;
   }
 
+  if (durable && performance.length) {
+    const topics = new Map(performance.filter(row => row.topic).map(row => [row.xTweetId, row.topic]));
+    for (const tweet of allTweets) if (tweet.xTweetId && tweet.topic) topics.set(tweet.xTweetId, tweet.topic);
+    const returnTopic = (post: OriginalRepetitionComparator) => {
+      const topic = topics.get(post.xTweetId || '');
+      if (topic && !['general', 'unknown'].includes(topic.toLowerCase())) return topic;
+      const domain = classifyGeoffreyTopicDomain(post.content);
+      return domain === 'other' ? 'Prior published opinion' : domain.replace(/_/g, ' ');
+    };
+    const preferReturn = (post: OriginalRepetitionComparator) => isProactiveReturnWinner(post, now.getTime())
+      && portfolioAllowsTopic(post.content) && portfolioAllowsTopic(returnTopic(post))
+      && !blocks.some(block => matchesDurableRejectedSubject(block, post.content + ' ' + returnTopic(post)));
+    const history = buildOriginalRepetitionContext({ tweets: allTweets, performance, agentId, preferReturn,
+      query: '', now: now.getTime(), viralLikesThreshold: analysis.engagementPatterns?.viralThreshold });
+    const winner = history.comparators.find(preferReturn);
+    if (winner) {
+      const topic = returnTopic(winner);
+      const direction = `Revisit comparator ${winner.tweetId}. Evolve its thesis with a fresh ${now.getUTCFullYear()} angle, hook or sharper consequence. Never copy previous wording or assert new facts without evidence.`;
+      briefs.push({ id: stableResearchId('brief', 'banger-return', winner.tweetId), priorWinningPostId: winner.tweetId,
+        topic, title: topic, summary: direction, authorOpportunity: direction, sourceBrief: direction,
+        sourceLane: 'banger_return', evidenceMode: 'operator_opinion', storyClusterId: null, trendTopicId: null, trendHeadline: null,
+        evidence: [], evidenceIds: [], sourceDocumentIds: [], qualifiedClaimIds: [], identityScore: .9, evidenceScore: .5, freshnessScore: .5 });
+      usedTopics.add(topicKey(topic));
+    }
+  }
+
   const appendStory = (story: StoryCluster, trendTopicId?: string): boolean => {
     const key = topicKey(`${story.topic} ${story.entities.join(' ')}`);
     if (usedTopics.has(key)) return false;
     const subject = storySubject(story);
     if (usedStorySubjects.some((used) => researchTokenSimilarity(subject, used) >= 0.52)) return false;
     const brief = storyBrief(story, documents, now.getTime());
-    if (trendTopicId) brief.trendTopicId = trendTopicId;
+    if (trendTopicId) { brief.networkTopicId = brief.trendTopicId = trendTopicId; brief.trendHeadline = story.title; }
     if (durable) brief.evidence = brief.evidence.map(e => {
       const source = documents.find(d => d.id === e.sourceDocumentId);
       return source ? { ...e, claim: attributedSourceClaim(source, e.claim) } : e;
@@ -2311,7 +2399,7 @@ export function buildGenerationBriefsV2({
 
   const recentTopicKeys = new Set(committedTweets.slice(0, 4).map((tweet) => topicKey(tweet.topic || '')));
   const operatorCandidates = operatorTopicCandidates({ voiceProfile, analysis, learnings, style })
-    .filter((candidate) => !geoffreyPortfolio || !['crypto', 'politics_geopolitics'].includes(operatorCandidateDomain(candidate)))
+    .filter((candidate) => !geoffreyPortfolio || operatorCandidateDomain(candidate) !== 'crypto')
     .filter((candidate) => !isGenerationSubjectBlocked(
       voiceProfile,
       `${candidate.topic} ${candidate.historicalAngle || ''} ${(candidate.personalTopicSignals || []).join(' ')}`,
@@ -2428,7 +2516,7 @@ export function buildGenerationBriefsV2({
     briefs.push({
       ...brief,
       id: stableResearchId('brief', 'operator-topic-signal', signal.id),
-      trendTopicId: signal.id,
+      networkTopicId: signal.id, trendTopicId: signal.id,
       observedAt: signal.observedAt,
       authorOpportunity: operatorTopicSignalAuthorOpportunity(signal),
       operatorTopicContext: {
@@ -3559,7 +3647,7 @@ export function getGeoffreyAIAmbitionIssueV2(value: string, topicContext = ''): 
   return null;
 }
 
-const OPERATOR_SPECULATIVE_NUMBER_POSTURE = /\b(?:should\s+(?:buy|sell|pay|be\s+worth)|worth\s+[$£€]?\s*\d|will\s+be\s+worth|i(?:['’]d|\s+would)\s+(?:pay|value|buy|sell|bet)|first\s+[$£€]?\s*\d|(?:next|within|in)\s+(?:the\s+next\s+)?(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s*(?:-|to)\s*(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve))?\s+(?:months?|years?)|before\s+20\d{2}|by\s+20\d{2}|prediction|price\s+target|valuation\s+target)\b/i;
+const OPERATOR_SPECULATIVE_NUMBER_POSTURE = /\b(?:should\s+(?:buy|sell|pay|be\s+worth)|worth\s+[$£€]?\s*\d|will\s+be\s+worth|i(?:['’]d|\s+would)\s+(?:pay|value|buy|sell|bet)|first\s+[$£€]?\s*\d|(?:next|within|in)\s+(?:the\s+next\s+)?(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s*(?:-|to)\s*(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve))?\s+(?:months?|years?)|(?:before|by|in)\s+20[2-9]\d|prediction|price\s+target|valuation\s+target)\b/i;
 const OPERATOR_ASSERTED_NUMBER = /\b20\d{2}\b|[$£€]\s*\d|\b\d+(?:\.\d+)?(?:%|x)(?![a-z0-9_])|\b\d+(?:\.\d+)?-(?:person|employee|engineer|developer)\b|\b\d+(?:\.\d+)?\s*(?:api\s+calls?|customers?|users?|people|persons?|employees?|engineers?|developers?|plants?|factories?|lines?|suppliers?|parts?|samples?|models?|sensors?|chips?|racks?|boards?|minutes?|hours?|days?|weeks?|months?|years?|shifts?|incidents?|failures?|defects?)\b/i;
 const OPERATOR_NEAR_TERM_FORECAST_HORIZON = /\b(?:next\s+(?:quarter|year)|(?:next|within|in)\s+(?:the\s+next\s+)?(?:[1-9]|1[0-2]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s*(?:-|to)\s*(?:[1-9]|1[0-2]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve))?\s+months?)\b/i;
 const OPERATOR_FORECAST_MODAL = /\b(?:will|could|going\s+to|base\s+case|i\s+(?:think|expect|believe)|i(?:['’]d|\s+would)\s+bet)\b/i;
@@ -3568,31 +3656,60 @@ function hasExplicitNearTermOperatorForecast(text: string): boolean {
   return OPERATOR_NEAR_TERM_FORECAST_HORIZON.test(text) && OPERATOR_FORECAST_MODAL.test(text);
 }
 
-function hasUnsupportedOperatorNumber(text: string): boolean {
-  const withoutSpeculativeNumbers = text
+function withoutSpeculativeOperatorNumbers(text: string, now: number): string {
+  const currentYear = new Date(now).getUTCFullYear();
+  // Evaluate each year in its own sentence, before masking any modal price.
+  const datedText = text.split(/((?<=[.!?;])\s+|\n+)/).map(sentence => {
+    const sentenceForPastCheck = sentence.replace(/\b(?:will|going\s+to|could|might)\s+(?:hit|beat)\b/gi, ' ');
+    const forecast = /\b(?:will|going\s+to|could|might|expect|bet)\b/i.test(sentence)
+      && !/\b(?:passed|beat|hit|reached|grew|fell|dropped|surpassed|overtook|raised|closed|announced|shipped|launched|won|lost)\b/i.test(sentenceForPastCheck);
+    return sentence.replace(/\b(?:before|by|in)\s+(20\d{2})\b/gi, (match, year) =>
+      Number(year) > currentYear || (Number(year) === currentYear && forecast) ? ' ' : match);
+  }).join('');
+  return datedText
     .replace(/\b(?:next|within|in)\s+(?:the\s+next\s+)?(?:[1-9]|1[0-2]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s*(?:-|to)\s*(?:[1-9]|1[0-2]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve))?\s+months?\b/gi, ' ')
-    .replace(/\b(?:worth|value(?:d)?\s+at|pay|bet)\s+[$£€]?\s*\d[\d,.]*(?:\.\d+)?\s*(?:[kmbt]|million|billion|trillion)?\b/gi, ' ')
-    .replace(/\b(?:buy|sell|acquire)\b.{0,60}?\bfor\s+[$£€]?\s*\d[\d,.]*(?:\.\d+)?\s*(?:[kmbt]|million|billion|trillion)?\b/gi, ' ')
-    .replace(/\bfirst\s+[$£€]?\s*\d[\d,.]*(?:\.\d+)?\s*(?:[kmbt]|million|billion|trillion)?\b/gi, ' ')
-    .replace(/\b(?:price|valuation)\s+target\b.{0,30}?[$£€]?\s*\d[\d,.]*(?:\.\d+)?\s*(?:[kmbt]|million|billion|trillion)?\b/gi, ' ')
-    .replace(/\b(?:before|by)\s+20\d{2}\b/gi, ' ');
-  return OPERATOR_ASSERTED_NUMBER.test(withoutSpeculativeNumbers);
+    // Only mask the proposed price itself. A horizon elsewhere cannot certify
+    // what customers currently pay, a past valuation or a completed purchase.
+    .replace(/\b(?:(?:is|are|(?:will|would|could|should|might)\s+be)\s+worth|(?:i['’]d|will|would|could|should|might)\s+(?:pay|bet|(?:be\s+)?valued?\s+at))\s+[$£€]?\s*\d[\d,.]*(?:\.\d+)?\s*(?:[kmbt]|million|billion|trillion)?\b/gi, ' ')
+    .replace(/\b(?:i['’]d|would|could|should|will|might)\s+(?:buy|sell|acquire)\b[^.!?;\n]{0,60}?\bfor\s+[$£€]?\s*\d[\d,.]*(?:\.\d+)?\s*(?:[kmbt]|million|billion|trillion)?\b/gi, ' ')
+    .replace(/\b(?:will|would|could|might)\s+(?:be|become|build|create|produce)\s+the\s+first\s+[$£€]?\s*\d[\d,.]*(?:\.\d+)?\s*(?:[kmbt]|million|billion|trillion)?\b/gi, ' ')
+    .replace(/\b(?:price|valuation)\s+target\b.{0,30}?[$£€]?\s*\d[\d,.]*(?:\.\d+)?\s*(?:[kmbt]|million|billion|trillion)?\b/gi, ' ');
 }
 
-function unsupportedOperatorFact(text: string): boolean {
+function hasUnsupportedOperatorNumber(text: string, now = Date.now()): boolean {
+  return OPERATOR_ASSERTED_NUMBER.test(withoutSpeculativeOperatorNumbers(text, now));
+}
+
+function unsupportedOperatorFact(text: string, now: number): boolean {
   // "If signed contracts could ..." describes a generic condition, not a
   // signing event. Keep named/definite contracts, active signing claims, dates,
   // measurements and every assertion outside that narrow condition intact.
   const assertionText = text.replace(/(^|[.!?]\s+)(if|assuming|supposing)\s+signed\s+((?:(?:customer|purchase|sales|service)\s+)?(?:work|contracts|orders|agreements|receivables))(?=\s+(?:can|could|would)\b)/gi, '$1$2 $3');
-  const assertedEventOrExperience = /\b(?:according to|announced|reported|signed|filed|acquired|launched|launching|merged\s+with|this week|today|yesterday)\b|\b(?:merger|acquisition)(?:\s+of\s+[a-z0-9@._-]+){0,3}\s+(?:is|has|puts?|makes?|created|closed)\b|\b(?:landed in|folding into|folded into|putting .{0,80} inside|bundling into|bundled into|rolled out|shipping with|shipped with)\b|\b(?:one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:rounds?|years?|months?|days?|people|employees?|customers?|companies?)\b|\bi\s+(?:read|bought|sold|ran|run|talked|spoke|met|saw|heard|used|use|tried|tested|built|hired|fired|invested|backed|visited|asked|told)\b|\b(?:when|whenever)\s+i\s+(?:see|meet|hear|talk|visit|use|try|test|ask|notice)\b|\bi\s+(?:keep|maintain|track|notice)\s+(?:a|an|the|my)\b|\b(?:founders?|people|companies|investors?|teams?)\s+i\s+(?:know|meet|talk|see|back(?:ed)?)\b/i.test(assertionText);
-  const assertedNumber = hasUnsupportedOperatorNumber(text);
+  const assertedEventOrExperience = /\b(?:according to|announced|reported|met with|held a meeting|signed|filed|acquired|launched|launching|merged\s+with|this week|today|yesterday)\b|\b(?:merger|acquisition)(?:\s+of\s+[a-z0-9@._-]+){0,3}\s+(?:is|has|puts?|makes?|created|closed)\b|\b(?:landed in|folding into|folded into|putting .{0,80} inside|bundling into|bundled into|rolled out|shipping with|shipped with)\b|\b(?:one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:rounds?|years?|months?|days?|people|employees?|customers?|companies?)\b|\bi\s+(?:read|bought|sold|ran|run|talked|spoke|met|saw|heard|used|use|tried|tested|built|hired|fired|invested|backed|visited|asked|told)\b|\b(?:when|whenever)\s+i\s+(?:see|meet|hear|talk|visit|use|try|test|ask|notice)\b|\bi\s+(?:keep|maintain|track|notice)\s+(?:a|an|the|my)\b|\b(?:founders?|people|companies|investors?|teams?)\s+i\s+(?:know|meet|talk|see|back(?:ed)?)\b/i.test(assertionText);
+  const assertedNumber = hasUnsupportedOperatorNumber(text, now);
   return assertedEventOrExperience || assertedNumber;
 }
 
-const OPERATOR_JUDGMENT_POSTURE = /\b(?:i\s+do\s+(?:want|prefer)|would\s+make\s+me\s+prefer|i(?:['’]d| would|['’]ll| will| can| prefer| rather| trust| distrust| discount| want| care| choose| take| accept| avoid| refuse| own| buy| sell| long| short| judge| rate| treat| believe| think)|i(?:['’]m|\s+am)\s+(?:in|out|long|short)|my (?:rule|preference|preferred|test|view|default|philosophy)|give me|should\s+(?:buy|sell|pay|be|hire|fire|acquire)|deserves?|is\s+(?:a\s+)?(?:good|bad|great|terrible|overpriced|underpriced)|(?:more|less)\s+interesting|(?:sounds?|feels?|looks?)\s+(?:miserable|great|terrible|good|bad|expensive|cheap|interesting|boring|awkward)|worth\s+(?:caring|buying|owning|watching|backing|funding))\b/i;
 
 export function isGenericOperatorProductWishlistV2(text: string): boolean {
-  return /\b(?:i\s+want(?!\s+to\s+(?:know|understand|learn|ask|figure\s+out|decide)\b)(?:\s+to\s+(?:fund|back|build|see|give|create|launch))?|i(?:'d|\s+would)\s+(?:fund|back)|who(?:'s|\s+is)\s+building|someone\s+should\s+build)\b.{0,55}\b(?:an?|more|the(?:\s+first)?|\d+(?:-person|\s+person))\s+(?:ai(?:-native)?\s+)?(?:startup|company|model|agent|app|product|tool|platform)\b/i.test(text);
+  return PRODUCT_WISHLIST_TEMPLATE.test(text)
+    || /\b(?:i\s+want(?!\s+to\s+(?:know|understand|learn|ask|figure\s+out|decide)\b)(?:\s+to\s+(?:fund|back|build|see|give|create|launch))?|i(?:['’]d|\s+would)\s+(?:fund|back)|who(?:'s|\s+is)\s+building|someone\s+should\s+build)\b.{0,55}\b(?:an?|more|the(?:\s+first)?|\d+(?:-person|\s+person))\s+(?:ai(?:-native)?\s+)?(?:startup|company|model|agent|app|product|tool|platform)\b/i.test(text);
+}
+
+function ownerRequestedWishlist(brief: GenerationBriefV2, context?: OriginalEditorialContext): boolean {
+  const subject = /\b(?:product ideas?|wish\s?lists?|feature requests?|what (?:someone|they|aws|we) should build|someone should build|inference product i['’]d like)\b/i;
+  const requests = [brief.operatorTopicContext?.ownerRequestedTopic || '', ...(context?.editorialSteering || [])
+    .filter(row => row.provenance === 'explicit_authenticated_owner'
+      && (!row.topic || brief.topic.toLowerCase().includes(row.topic.toLowerCase())))
+    .map(row => row.instruction)].filter(text => subject.test(text));
+  if (requests.some(text => /\b(?:fewer|less|stop|enough|no|not|except|without|instead\s+of|rather\s+than|tired\s+of|sick\s+of|avoid|don['’]t|do not|never|skip|quit|drop|ban)\b/i.test(text))) return false;
+  return requests.some(text => text.split(/[.!?;\n]/).some(clause => {
+    const topic = subject.exec(clause);
+    if (!topic) return false;
+    const requestLead = /(?:^|[:,]\s*|\b(?:please|let['’]s|(?:can|could|would|will)\s+(?:you|we)|i(?:\s+want|\s+need|['’]d\s+like)(?:\s+(?:you|us)\s+to)?)\s+)(?:more|want\s+more|write|post|give\s+me|share|draft|generate)\b.{0,64}$/i;
+    return requestLead.test(clause.slice(0, topic.index).trimStart())
+      || /^\s*[:–—-]\s*(?:write|post|give\s+me|share|draft|generate)\b/i.test(clause.slice(topic.index + topic[0].length));
+  }));
 }
 
 const GEOFFREY_GENERIC_PRODUCT_OPS_OBJECT = /\b(?:permission(?:s)?|authority|veto(?:\s+power)?|escalation|control plane|implementation options?|freeze(?:s|ing)?\s+(?:a\s+|the\s+)?(?:software\s+)?release|task continuity|week-long task|workflow handoffs?)\b/i;
@@ -3656,22 +3773,15 @@ export function isGenericInvestorSelectionTemplateV2(content: string): boolean {
   return /^(?:the\s+)?(?:[a-z0-9&+/-]+\s+){0,6}(?:startup|company|agent|product)\s+i(?:['’]d|\s+would)\s+(?:back|buy|bet\s+on)\b/i.test(opening);
 }
 
-export function hasUnsupportedOperatorEvidenceV2(text: string, lockEvidenceConcepts = true): boolean {
+export function hasUnsupportedOperatorEvidenceV2(text: string, lockEvidenceConcepts = true, now = Date.now()): boolean {
   const explicitNearTermForecast = hasExplicitNearTermOperatorForecast(text);
-  const lockConcepts = lockEvidenceConcepts
-    && !OPERATOR_JUDGMENT_POSTURE.test(text)
-    && !explicitNearTermForecast;
-  const assessment = assessClaimEvidence(text, [], {
-    lockEvidenceConcepts: lockConcepts,
-    allowForecastTimingNumbers: explicitNearTermForecast,
-  });
-  const speculativeNumbers = OPERATOR_SPECULATIVE_NUMBER_POSTURE.test(text)
-    && !hasUnsupportedOperatorNumber(text);
-  return unsupportedOperatorFact(withoutHypotheticalOperatorRole(text))
-    || (assessment.hasPersonalExperienceClaim && !assessment.personalExperienceSupported)
-    || (!speculativeNumbers && assessment.unsupportedNumbers.length > 0)
-    || assessment.unsupportedQuotes.length > 0
-    || (lockConcepts && assessment.unsupportedEvidenceConcepts.length > 0);
+  const assessment = assessClaimEvidence(text, [], { allowForecastTimingNumbers: explicitNearTermForecast,
+    lockEvidenceConcepts: lockEvidenceConcepts ? 'asserted' : false });
+  const unsupportedNumbers = OPERATOR_SPECULATIVE_NUMBER_POSTURE.test(text)
+    ? assessClaimEvidence(withoutSpeculativeOperatorNumbers(text, now), []).unsupportedNumbers : assessment.unsupportedNumbers;
+  return unsupportedOperatorFact(withoutHypotheticalOperatorRole(text), now)
+    || !assessment.personalExperienceSupported || unsupportedNumbers.length > 0
+    || assessment.unsupportedQuotes.length > 0 || assessment.unsupportedEvidenceConcepts.length > 0;
 }
 
 function regexLiteral(value: string): string {
@@ -3962,12 +4072,10 @@ export function normalizeIdeaCandidatesV2({
   const qualityPolicyVersion = getGenerationPolicyVersions(voiceProfile, surface).qualityPolicyVersion;
   const candidates = raw.flatMap((entry, index) => {
     const briefId = stringField(entry, 'briefId', 100) || stringField(entry, 'brief_id', 100);
-    const sourceBrief = briefs.find((item) => item.id === briefId);
-    if (!sourceBrief) return [];
+    const brief = briefs.find((item) => item.id === briefId);
+    if (!brief) return [];
     const originalContext = simpleContract
-      ? (sourceBrief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext : undefined;
-    const subjectiveOnly = simpleContract && entry.contentMode === 'opinion' && Array.isArray(entry.evidenceIds) && entry.evidenceIds.length === 0;
-    const brief = subjectiveOnly ? subjectiveBrief(sourceBrief) : sourceBrief;
+      ? (brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext : undefined;
     const rawPublicMove = stringField(entry, 'publicMove', 280) || stringField(entry, 'public_move', 280);
     const publicMove = normalizeDirectComparisonPublicMoveV2(rawPublicMove, brief);
     const claim = stringField(entry, 'claim', 240) || (simpleContract ? brief.evidenceMode === 'verified_source' ? brief.evidence.find(e=>Array.isArray(entry.evidenceIds) && entry.evidenceIds.includes(e.sourceDocumentId))?.claim || '' : publicMove : '');
@@ -4011,7 +4119,7 @@ export function normalizeIdeaCandidatesV2({
           && Number.isFinite(entry.rankScore) && entry.rankScore >= 0 && entry.rankScore <= 1 ? entry.rankScore : 0,
         supportingReasoning: rawPublicMove === publicMove ? stringField(entry, 'supportingReasoning', 400) : '',
       } : {}),
-      ...(simpleContract ? {contentMode: ['observation','opinion','prediction','factual_claim'].includes(String(entry.contentMode)) ? entry.contentMode as IdeaCandidate['contentMode'] : 'opinion' as const} : {}),
+      ...(simpleContract ? {takeMode: originalTakeMode(entry.takeMode), contentMode: ['observation','opinion','prediction','factual_claim'].includes(String(entry.contentMode)) ? entry.contentMode as IdeaCandidate['contentMode'] : 'opinion' as const} : {}),
       claim,
       tension,
       implication,
@@ -4046,18 +4154,16 @@ export function normalizeIdeaCandidatesV2({
         ...citedEvidence.map((document) => document.excerpt?.slice(0, 2400)),
       ], 20);
       if (claimTexts.length === 0) candidate.rejectionCodes.push('unresolvable_verified_evidence');
-      else if (assessClaimEvidence(
-        candidate.claim,
-        evidenceSupport,
-        { lockEvidenceConcepts: true, allowForecastTimingNumbers: true },
-      ).issue || (
+      else if ([candidate.claim, ...(simpleContract ? [publicMove] : [])].some(text => assessClaimEvidence(
+        text, evidenceSupport, { lockEvidenceConcepts: true, allowForecastTimingNumbers: true },
+      ).issue) || (
         Math.max(...claimTexts.map((claim) => researchTokenSimilarity(candidate.claim, claim))) < 0.12
         && !claimTexts.some((claim) => hasDistinctiveEvidencePhrase(candidate.claim, claim))
       )) {
         candidate.rejectionCodes.push('claim_not_grounded_in_evidence');
       }
     }
-    if (brief.evidenceMode === 'operator_opinion' && hasUnsupportedOperatorEvidenceV2(ideaText(candidate))) {
+    if (brief.evidenceMode === 'operator_opinion' && hasUnsupportedOperatorEvidenceV2(ideaText(candidate), true, Date.parse(now))) {
       candidate.rejectionCodes.push('unsupported_operator_fact');
     }
     if (getVoiceProfileTopicPolicyIssue(
@@ -4083,7 +4189,7 @@ export function normalizeIdeaCandidatesV2({
       ideaText(candidate),
       brief.operatorTopicContext,
     ));
-    if (isGenericOperatorProductWishlistV2(ideaText(candidate))) {
+    if (isGenericOperatorProductWishlistV2(ideaText(candidate)) && !ownerRequestedWishlist(brief, originalContext)) {
       candidate.rejectionCodes.push('generic_product_wishlist');
     }
     if (
@@ -4149,7 +4255,7 @@ export function normalizeIdeaCandidatesV2({
     if (blockIssue) candidate.rejectionCodes.push(blockIssue);
     if (simpleContract) {
       // Historical cues inform topic selection but are not required subjects in the compact contract.
-      const editorial = new Set(['generic_product_wishlist','generic_product_ops_take','synthetic_status_framing','behind_frontier_baseline','basic_ai_take','abstract_comparative_public_move','generated_idea_pattern','personal_topic_subject_dropped']);
+      const editorial = new Set(['generic_product_ops_take','synthetic_status_framing','behind_frontier_baseline','basic_ai_take','abstract_comparative_public_move','generated_idea_pattern','personal_topic_subject_dropped']);
       candidate.diagnosticCodes = candidate.rejectionCodes.filter(code=>editorial.has(code) || (candidate.contentMode !== 'prediction' && code.startsWith('idea_frontier_')));
       candidate.rejectionCodes = candidate.rejectionCodes.filter(code=>!candidate.diagnosticCodes!.includes(code));
     }
@@ -4186,16 +4292,6 @@ export function normalizeIdeaCandidatesV2({
   return candidates;
 }
 
-/** A subject may support both sourced claims and an independent opinion.
- * The latter gets stricter no-evidence factual checks, never borrowed facts. */
-function subjectiveBrief(brief:GenerationBriefV2):GenerationBriefV2 {
-  return {...brief,evidenceMode:'operator_opinion',evidenceIds:[],sourceDocumentIds:[],qualifiedClaimIds:[],evidence:[],
-    sourceBrief:'Subject cue only. This idea is a subjective opinion with no cited facts.'};
-}
-export function briefForIdea(brief:GenerationBriefV2|undefined,idea:IdeaCandidate):GenerationBriefV2|undefined {
-  return brief && idea.contentMode==='opinion' && !idea.evidenceIds.length ? subjectiveBrief(brief) : brief;
-}
-
 function isCuratedOperatorReference(
   entry: TweetPerformance,
   learnings: AgentLearnings | null,
@@ -4206,7 +4302,7 @@ function isCuratedOperatorReference(
       || entry.authorshipProvenance === 'operator_composed'
       || (
         learnings?.voiceCorpus?.active === true
-        && entry.authorshipProvenance === 'timeline_unmatched'
+        && (entry.authorshipProvenance === 'timeline_unmatched' || entry.authorshipProvenance === 'attested_owner_external')
       )
     );
 }
@@ -4993,7 +5089,7 @@ async function selectIdeas({
       requirement: 'ranking and scores must each contain every required ID exactly once, including ideas that should fail a threshold',
     },
     ideas: shuffled.map((idea) => {
-      const brief = briefForIdea(briefs.find((entry) => entry.id === idea.briefId),idea);
+      const brief = briefs.find(entry => entry.id === idea.briefId);
       return {
         id: idea.id,
         briefId: idea.briefId,
@@ -5317,7 +5413,7 @@ export function collectOperatorAnchors(input: GenerateTweetBatchV2Input): Dictio
 }
 
 export function isV2VoiceReady(input: GenerateTweetBatchV2Input): boolean {
-  const requiredAnchors = Math.max(1, Math.min(3, input.learnings?.voiceCorpus?.minimumAnchorCount || 3));
+  const requiredAnchors = Math.max(1, Math.min(MIN_ORIGINAL_VOICE_EXAMPLES, input.learnings?.voiceCorpus?.minimumAnchorCount || MIN_ORIGINAL_VOICE_EXAMPLES));
   return input.learnings?.voiceCorpus?.active === true && collectOperatorAnchors(input).length >= requiredAnchors;
 }
 
@@ -5925,13 +6021,18 @@ export function getSourceAttributionIssueV2(
   content: string,
   documents: SourceDocument[],
   primaryClaimsRequireAttribution = false,
+  evidenceMode: GenerationBriefV2['evidenceMode'] = 'verified_source',
 ): string | null {
+  if (evidenceMode === 'operator_opinion') return null;
   const requiresAttribution = documents.some((document) => (
     (primaryClaimsRequireAttribution && document.sourceType === 'x' && document.isPrimary)
     || document.claims.some((claim) => ATTRIBUTED_SOURCE_CLAIM.test(claim.text))
   ));
   if (!requiresAttribution || GENERIC_COPY_ATTRIBUTION.test(content)) return null;
   const sourceTokens = sourceAttributionTokens(documents);
+  const publishers = new Set(documents.map(doc => doc.publisher?.trim().replace(/^@/, '').toLowerCase()).filter(Boolean));
+  const naturalAttribution = /\b(?:per|from)\s+@(\w+)\b|@(\w+)(?:['’]s\s+(?:new|report|filing|paper|post|note|update|release)|\s+just)\b/gi;
+  if ([...content.matchAll(naturalAttribution)].some(match => publishers.has((match[1] || match[2]).toLowerCase()))) return null;
   const namedAttribution = [...content.matchAll(NAMED_COPY_ATTRIBUTION)].some((match) => (
     sourceTokens.has((match[1] || '').replace(/^@/, '').toLocaleLowerCase())
   ));
@@ -5980,14 +6081,12 @@ export function preflightDraft({
     allowedMentions: verifiedEntityMentions.map((entry) => entry.handle),
   });
   const authorityIssue = getAuthorityProofIssue(content);
-  const claimIssue = assessClaimEvidence(content, claims, {
+  const claimIssue = brief.evidenceMode === 'verified_source' && assessClaimEvidence(content, claims, {
     lockEvidenceConcepts: true,
     allowForecastTimingNumbers: true,
   }).issue;
-  const sourceAttributionIssue = brief.evidenceMode === 'verified_source'
-    ? getSourceAttributionIssueV2(content, documents, Boolean(input.jobSession
-      || input.agentId === '13' && (input.durableGeneration || input.originalModelCall)))
-    : null;
+  const sourceAttributionIssue = getSourceAttributionIssueV2(content, documents, Boolean(input.jobSession
+    || input.agentId === '13' && (input.durableGeneration || input.originalModelCall)), brief.evidenceMode);
   const repetitionHistory = input.originalModelCall
     ? (brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext?.repetitionHistory : undefined;
   const recentDuplicate = isNearDuplicate(content, originalReturnComparisonTexts(content, [
@@ -6069,11 +6168,15 @@ export function preflightDraft({
   if (contentMixDecision?.issue && !input.originalModelCall) codes.push('company_content_mix');
   codes.push(...portfolioPolicyIssues);
   if (authorityIssue) codes.push('unearned_authority');
-  if (brief.evidenceMode === 'verified_source' && claimIssue) codes.push('claim_evidence');
+  if (brief.evidenceMode === 'verified_source' && (claimIssue || !documents.some(doc => idea.evidenceIds.includes(doc.id)))) codes.push('claim_evidence');
   if (sourceAttributionIssue) codes.push('source_attribution_dropped');
   if (brief.evidenceMode === 'operator_opinion' && hasUnsupportedOperatorEvidenceV2(content)) codes.push('unsupported_operator_fact');
   codes.push(...getOperatorTopicConstraintIssuesV2(content, brief.operatorTopicContext));
-  if (isGenericOperatorProductWishlistV2(content)) codes.push('generic_product_wishlist');
+  if (isGenericOperatorProductWishlistV2(content) && !ownerRequestedWishlist(brief,
+    (brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext || input.originalEditorialContext)) codes.push('generic_product_wishlist');
+  if ((draft.surface || 'original') === 'original') {
+    codes.push(...assessRollingShapeDiversity(content, recentOriginalShapeContents(input.allTweets)).diagnosticCodes);
+  }
   if (isGeoffreyVoiceProfile(input.voiceProfile) && isGenericGeoffreyProductOpsIdeaV2(content)) {
     codes.push('generic_product_ops_take');
   }
@@ -6162,7 +6265,7 @@ async function generateDraftEvaluations({
       ))[0]?.id || null
     : null;
   const outputs = await Promise.all(ideas.map(async (idea) => {
-    const brief = briefForIdea(briefs.find((entry) => entry.id === idea.briefId),idea);
+    const brief = briefs.find(entry => entry.id === idea.briefId);
     if (!brief) return [];
     const sourceDocuments = sourceDocumentsForBrief(brief, documents);
     const anchors = anchorsForIdea(idea, anchorPool);
@@ -6440,8 +6543,9 @@ export function draftSourceCopyInputs(evaluation: Pick<DraftEvaluation, 'sourceD
 /** Shared semantic input; policy instructions and decision thresholds stay with each judge. */
 export function originalAssessmentContext(
   context: OriginalEditorialContext,
-  evaluation: Pick<DraftEvaluation, 'idea' | 'brief' | 'sourceDocuments'>,
+  evaluation: Pick<DraftEvaluation, 'idea' | 'brief' | 'sourceDocuments'> & Partial<Pick<DraftEvaluation, 'draft'>>,
   repetitionContext?: OriginalRepetitionContext,
+  drafts = evaluation.draft ? [evaluation.draft] : [],
 ) {
   const modelContext = originalModelContext(context);
   // The fresh final comparison set replaces the writer's older set. Keep the
@@ -6449,7 +6553,10 @@ export function originalAssessmentContext(
   if (repetitionContext) delete modelContext.repetitionHistory;
   return {
     originalEditorialContext: modelContext,
-    selectedThought: { id: evaluation.idea.id, publicMove: ideaPublicMove(evaluation.idea),
+    ...(drafts.some(draft => draft.diagnosticCodes?.length) ? {
+      diagnosticCodes: Object.fromEntries(drafts.map(draft => [draft.id, draft.diagnosticCodes || []])),
+    } : {}),
+    selectedThought: { id: evaluation.idea.id, ...(evaluation.idea.takeMode ? { takeMode: evaluation.idea.takeMode } : {}), publicMove: ideaPublicMove(evaluation.idea),
       contentMode: evaluation.idea.contentMode, evidenceIds: evaluation.idea.evidenceIds,
       evidenceMode: evaluation.brief.evidenceMode },
     sourceComparators: draftSourceCopyInputs(evaluation),
@@ -6549,7 +6656,7 @@ async function judgeDraftsOnce(
       judgmentSchema.properties.scores.items.properties.repairDecision = REPAIR_DECISION_SCHEMA;
     }
     const originalContextPayload = input.originalEditorialContext
-      ? originalAssessmentContext(input.originalEditorialContext, shuffled[0]) : null;
+      ? originalAssessmentContext(input.originalEditorialContext, shuffled[0], undefined, shuffled.map(entry => entry.draft)) : null;
     const result = await (input.originalModelCall || trackedGenerate)('copy_judgment', {
       task: 'copy_judgment',
       modelStack: usesBudgetJudge(input) ? budgetJudgeStack() : input.previewJudgeModelStack || input.modelStack,
@@ -6562,6 +6669,7 @@ async function judgeDraftsOnce(
         originalEditorialContext: originalContextPayload.originalEditorialContext,
         activeAutopostQualityMargin: getRequiredFinalQualityMarginV2(input),
         selectedThought: originalContextPayload.selectedThought,
+        diagnosticCodes: originalContextPayload.diagnosticCodes,
         sourceComparators: originalContextPayload.sourceComparators,
         candidates: shuffled.map(entry => ({ id: entry.draft.id, ideaId: entry.idea.id, post: entry.draft.content })),
       } : {
@@ -7165,24 +7273,142 @@ export async function qualifyOriginalDrafts(options: { evaluations: DraftEvaluat
   return winner?.qualifiedCandidate ? [winner.qualifiedCandidate] : [];
 }
 
-/** One completed editorial verdict. The dimensions are explanations, never extra vetoes. */
-export async function qualifyContinuousOriginalDrafts({ evaluations, input, calls }: {
-  evaluations: DraftEvaluation[]; input: GenerateTweetBatchV2Input; calls: GenerationModelCallTrace[];
-}): Promise<RankedProtocolTweet[]> {
-  if (input.agentId !== '13' || !input.originalModelCall || !input.originalEditorialContext
-    || input.originalEditorialPolicy !== ORIGINAL_EDITORIAL_POLICY_VERSION) throw new Error('original_editorial_context_required');
-  const eligible = evaluations.filter(entry => entry.draft.status !== 'rejected');
-  if (!eligible.length) return [];
-  const model = getModelChainForTask('copy_judgment', input.modelStack)[0]?.model;
+function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleConfig, assessment: EditorialAssessment, model?: OutcomeCalibrator) {
+  const policy = style.banditPolicy;
+  const tags = extractCandidateFeatureTags(entry.draft.content, { topic: entry.idea.topic });
+  const posture = entry.brief.styleMode === 'shitpoast' ? 'high_voltage_shitpoast' : entry.draft.takeMode || entry.idea.takeMode;
+  const arms = scoreLearnedArmPrior(policy, { ...tags, format: entry.draft.format, topic: entry.idea.topic, posture });
+  const topic = entry.brief.topicOutcomeLearning;
+  const localPrior = clampResearchScore(.5 + .4 * arms.prior + (topic?.adjustment || 0) * .4);
+  const groups = [policy?.formatArms?.find(a => a.arm === entry.draft.format), policy?.hookArms?.find(a => a.arm === tags.hook),
+    policy?.postureArms?.find(a => a.arm === posture)].filter(arm => arm && arm.globalPulls > 0);
+  const sharedPulls = groups.reduce((sum, arm) => sum + arm!.globalPulls, 0);
+  const account = policy?.accountOutcomePrior;
+  const globalSamples = sharedPulls || account?.samples || 0;
+  const globalPriorSource = sharedPulls ? 'shared_arms' as const : account?.samples ? 'account_originals' as const : 'neutral' as const;
+  const globalPrior = sharedPulls
+    ? groups.reduce((sum, arm) => sum + arm!.globalMeanReward * arm!.globalPulls, 0) / sharedPulls
+    : account?.mean ?? .5;
+  const localPriorWeight = Math.min(.38, .045 * arms.evidenceArms + .12 * (topic?.confidence || 0));
+  const globalPriorWeight = globalSamples ? .10 : .05;
+  const judge = breakoutTakeRankScore(assessment, entry.draft.content);
+  const measuredArm = policy?.postureArms?.find(a => a.arm === posture && a.outcomePulls > 0)?.breakoutPosterior;
+  const features = extractCalibratorFeatures({ content: entry.draft.content, posture, assessment,
+    topicP90Prior: topic?.breakoutRate, armBreakoutPrior: measuredArm ? measuredArm.alpha / (measuredArm.alpha + measuredArm.beta) : undefined });
+  const calibration = predictOutcomeCalibrator(model, features);
+  const empirical = clampResearchScore(judge * (1 - localPriorWeight - globalPriorWeight) + localPrior * localPriorWeight + globalPrior * globalPriorWeight);
+  const predicted = blendCalibratedOutcome(empirical, calibration);
+  const empiricalWeight = 1 - calibration.calibratedWeight;
+  return { rewardPrediction: predicted, predictedEngagementScore: predicted,
+    globalPriorWeight: globalPriorWeight * empiricalWeight, localPriorWeight: localPriorWeight * empiricalWeight,
+    scoreProvenance: { localPrior, globalPrior, judge, predictedReward: predicted, measuredArmCount: arms.evidenceArms,
+      globalSamples, globalPriorSource, ...(topic?.id ? { topicPriorId: topic.id } : {}), calibratorFeatures: features,
+      predictionVersion: calibration.calibrated ? OUTCOME_CALIBRATOR_VERSION : 'human-spread-1' as const,
+      ...(calibration.calibrated ? { calibration: { pBeatHumanP50: calibration.pBeatHumanP50, pHitHumanP90: calibration.pHitHumanP90,
+        calibratedScore: calibration.calibratedScore, empiricalScore: empirical, calibrationWeight: calibration.calibratedWeight,
+        p50Active: calibration.p50Active, p90Active: calibration.p90Active, fittedAt: model!.fittedAt, sampleCount: model!.sampleCount } } : {}),
+      noveltyCoverage: assessment.dimensions.originality.score, riskPenalty: 0 } };
+}
+
+type ApprovedContender = Pick<DraftCandidate, 'id' | 'editorialDecision' | 'rewardPrediction' | 'scoreProvenance' | 'localPriorWeight' | 'globalPriorWeight'>;
+
+/** Compare predicted outcomes within five points of the best eligible editorial score. */
+export function rankContinuousContenders<T>(entries: T[], editorial: (entry: T) => number, outcome: (entry: T) => number): T[] {
+  const floor = Math.max(...entries.map(editorial)) - .05 - Number.EPSILON;
+  return [...entries].sort((a, b) => {
+    const byEditorial = editorial(b) - editorial(a);
+    return editorial(a) < floor || editorial(b) < floor ? byEditorial : outcome(b) - outcome(a) || byEditorial;
+  });
+}
+
+/** Compare approved copy on one critic scale. The original assessment and training vector stay bound to the draft. */
+function compareApprovedContenders<T>(entries: T[], describe: (entry: T) => ApprovedContender, tournament: boolean, model?: OutcomeCalibrator) {
+  const contenders = entries.map(entry => {
+    const draft = describe(entry), decision = draft.editorialDecision!;
+    const critic = JSON.stringify([decision.provider, decision.model]);
+    const measures = [...criticCalibratorFeatures(decision.assessment), breakoutTakeRankScore(decision.assessment)];
+    return { entry, draft, decision, critic, measures, editorial: decision.assessment.editorialScore, outcome: draft.rewardPrediction! };
+  });
+  const groups = new Map<string, typeof contenders>();
+  for (const row of contenders) {
+    if (!groups.has(row.critic)) groups.set(row.critic, []);
+    groups.get(row.critic)!.push(row);
+  }
+  let comparison: TournamentComparison | undefined;
+  if (tournament && groups.size > 1) {
+    comparison = { method: 'critic_mean_centering', contenders: [] };
+    const means = (rows: typeof contenders) =>
+      rows[0].measures.map((_, i) => rows.reduce((sum, row) => sum + row.measures[i], 0) / rows.length);
+    const common = means(contenders);
+    for (const group of groups.values()) {
+      const center = means(group);
+      for (const row of group) {
+        // The last measure is the weighted sum of the critic dimensions, before the explicit copy penalty.
+        const adjusted = row.measures.map((v, i) => v - center[i] + common[i]);
+        const adjustedBreakout = adjusted.pop()!;
+        const rawBreakout = row.measures[row.measures.length - 1];
+        const provenance = row.draft.scoreProvenance;
+        const calibration = provenance?.calibration;
+        const empiricalShare = 1 - (calibration?.calibrationWeight ?? 0);
+        const judgeShare = 1 - ((row.draft.localPriorWeight || 0) + (row.draft.globalPriorWeight || 0)) / empiricalShare;
+        const empirical = (calibration?.empiricalScore ?? row.outcome) + judgeShare * (adjustedBreakout - rawBreakout);
+        const features = [...adjusted.map(v => Math.max(0, Math.min(1, v))), ...(provenance?.calibratorFeatures || []).slice(adjusted.length)];
+        const outcome = calibration ? blendCalibratedOutcome(empirical, predictOutcomeCalibrator(model, features)) : empirical;
+        // Ignore machine-precision differences between identical centered scores from different judges.
+        row.editorial = Number(adjusted[0].toFixed(12));
+        row.outcome = Number(outcome.toFixed(12));
+        comparison.contenders.push({ draftId: row.draft.id, provider: row.decision.provider, model: row.decision.model, criticGroupSize: group.length,
+          rawEditorial: row.measures[0], adjustedEditorial: row.editorial, rawBreakout, adjustedBreakout,
+          rawOutcome: row.draft.rewardPrediction!, adjustedOutcome: row.outcome });
+      }
+    }
+  }
+  const ranked = rankContinuousContenders(contenders, row => row.editorial, row => row.outcome);
+  return { ranked: ranked.map(row => row.entry), comparison };
+}
+
+/** The durable worker calls this once across the reserves from all funded premises. */
+export function selectContinuousTournamentWinner(pool: RankedProtocolTweet[], model?: OutcomeCalibrator) {
+  // A paid assessment checkpoint can predate the CV gate. Preserve its critic and remove any unvalidated blend
+  // before a pending tournament can use it to choose a winner, including a tournament with a single critic.
+  const eligible = pool.map(candidate => {
+    if (!candidate.scoreProvenance?.calibration) return candidate;
+    const { calibration, ...provenance } = candidate.scoreProvenance;
+    const prediction = predictOutcomeCalibrator(model, provenance.calibratorFeatures || []);
+    if (provenance.predictionVersion === OUTCOME_CALIBRATOR_VERSION && prediction.calibrated
+      && prediction.calibratedWeight === calibration.calibrationWeight) return candidate;
+    const empirical = calibration.empiricalScore;
+    const empiricalWeight = calibration.calibrationWeight >= 0 && calibration.calibrationWeight < 1 ? 1 - calibration.calibrationWeight : 1;
+    return { ...candidate, rewardPrediction: empirical, predictedEngagementScore: empirical, actionRewardPrediction: zeroActionReward(empirical),
+      globalPriorWeight: candidate.globalPriorWeight / empiricalWeight, localPriorWeight: candidate.localPriorWeight / empiricalWeight,
+      scoreProvenance: { ...provenance, predictedReward: empirical, predictionVersion: 'human-spread-1' as const } };
+  });
+  const { ranked: [winner], comparison } = compareApprovedContenders(eligible, row => ({
+    ...row, id: row.draftCandidateId!, editorialDecision: row.assessmentReceipt!.editorialDecision,
+  }), true, model);
+  if (!winner || !comparison) return winner;
+  const receipt = winner.assessmentReceipt!;
+  return { ...winner, assessmentReceipt: createOriginalAssessmentReceipt({ ...winner, agentId: receipt.agentId }, { ...receipt, tournamentComparison: comparison }) };
+}
+
+async function assessContinuousGroup(eligible: DraftEvaluation[], input: GenerateTweetBatchV2Input, calls: GenerationModelCallTrace[]) {
+  const first = eligible[0];
+  const supplied = (first.brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext ?? input.originalEditorialContext;
+  if (!supplied) throw new Error('original_editorial_context_required');
+  const context = first.idea.contentMode && first.idea.contentMode !== supplied.contentMode
+    ? contextForOriginalMode(supplied, first.idea.contentMode) : supplied;
+  const chain = getModelChainForTask('copy_judgment', input.modelStack);
+  const critic = usesTournamentRouting() ? chain.find(target => target.provider !== first.draft.generationProvider) : undefined;
+  const model = (critic || chain[0])?.model;
   if (!model) throw new Error('copy_judgment_failed');
   const repetitionContext = input.originalRepetitionContext;
-  const assessmentContext = originalAssessmentContext(input.originalEditorialContext, eligible[0], repetitionContext);
-  const request = editorialAssessmentRequest({ stage: 'final', context: input.originalEditorialContext,
+  const assessmentContext = originalAssessmentContext(context, first, repetitionContext, eligible.map(entry => entry.draft));
+  const request = editorialAssessmentRequest({ stage: 'final', context,
     variants: eligible.map(entry => ({ id: entry.draft.id, content: entry.draft.content })), model, assessmentContext });
   const repetitionGuidance = repetitionContext ? `\nFor every candidate, return repetition: {verdict: fresh|repeat|uncertain, matchedTweetIds: [], explanation: string}. Compare its underlying judgment and consequence against repetitionContext.comparators, including paraphrases with different words. Shared topics alone are not the same take. List every supplied prior ID expressing the same core take. A new company wrapper, example, housing expense or synonym does not make the same conclusion fresh. Fresh requires no same-core matches. A repeat needs at least one matched reuseEligible proven winner. List all same-core matches: the server checks every match and its latest family publication for spacing, deleted status and queue reservations. Other returns need not themselves become viral again. The server verifies the winner’s mature measured performance and return capacity. Missing performance is not proof of virality. Otherwise mark substantive_duplicate regardless of a high editorial score. Uncertain comparison cannot authorize publication. Comparators supply no facts, experience or permission to copy wording. A returning take must still satisfy the current evidence and owner restrictions.` : '';
-  const system = `${request.system}\nPublication cutoff: ${ORIGINAL_EDITORIAL_QUALITY_THRESHOLD}. A score at or above the cutoff means a worthwhile, naturally on-voice thought ready to publish. Below the cutoff means it needs a substantive change. Assess each variant independently. Return each supplied id exactly once. ${ORIGINAL_EDITORIAL_CRITIC_VERSION}.${repetitionGuidance}`;
+  const system = `${request.system}\nAssess whether each variant is worthwhile, naturally on voice and ready to publish. Return each supplied id exactly once. ${ORIGINAL_EDITORIAL_CRITIC_VERSION}.${repetitionGuidance}`;
   const requestKey = editorialHash([system, request.prompt, model]);
-  const result = await input.originalModelCall('copy_judgment', { task: 'copy_judgment', modelStack: input.modelStack,
+  const result = await input.originalModelCall!('copy_judgment', { task: 'copy_judgment', modelStack: input.modelStack, ...(critic ? { modelChain: [critic] } : {}),
     system, prompt: request.prompt, openAiReasoningEffort: 'medium', maxTokens: 2200, timeoutMs: 90_000,
     jsonSchema: { type: 'object', additionalProperties: false, required: ['assessments'], properties: {
       assessments: { type: 'array', minItems: eligible.length, maxItems: eligible.length,
@@ -7197,6 +7423,7 @@ export async function qualifyContinuousOriginalDrafts({ evaluations, input, call
               } } } : {}) } } },
     } },
   }, calls);
+  const judgedModel = usesTournamentRouting() ? result.providerModel || result.model : result.model;
   const raw = parseJsonRoot(result.text)?.assessments;
   const complete = Array.isArray(raw) && raw.length === eligible.length
     && eligible.every(entry => raw.filter(row => row?.id === entry.draft.id).length === 1);
@@ -7218,39 +7445,52 @@ export async function qualifyContinuousOriginalDrafts({ evaluations, input, call
       ? assessOriginalRepetition({ context: repetitionContext, assessment: repetition, content: entry.draft.content }) : null;
     const decision: OriginalEditorialDecision = { assessment: assessment!, threshold: ORIGINAL_EDITORIAL_QUALITY_THRESHOLD,
       contextHash: editorialHash(assessmentContext), assessmentHash: editorialHash(assessment), requestKey,
-      provider: result.provider, model: result.model,
+      provider: result.provider, model: judgedModel,
       policyVersion: ORIGINAL_EDITORIAL_POLICY_VERSION, criticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION,
       ...(repetitionDecision?.proof ? { repetition: repetitionDecision.proof } : {}) };
     Object.assign(entry.draft, { editorialDecision: decision, judgeScore: assessment!.editorialScore,
-      judgeProvider: result.provider, judgeModel: result.model, judgePolicyVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION,
+      judgeProvider: result.provider, judgeModel: judgedModel, judgePolicyVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION,
       judgeNotes: assessment!.explanation, judgeRawNotes: assessment!.explanation, judgeBreakdown: null,
       updatedAt: new Date().toISOString() });
     const verdict = candidateEditorialDecision(assessment, decision.threshold, [
       ...originalEditorialPreflightBlockers(entry.draft.rejectionCodes),
-      ...(repetitionDecision?.issue ? ['substantive_duplicate' as const] : []),
+      ...(repetitionDecision?.issue || repetitionContext && matchesOriginalCopy(repetitionContext, entry.draft.content)
+        || !hasRequiredReturnProof(entry.brief, repetitionDecision?.proof) ? ['substantive_duplicate' as const] : []),
     ]);
-    if (!verdict.accepted) {
+    if (!verdict.accepted || !Number.isFinite(breakoutTakeRankScore(assessment!, entry.draft.content))) {
       entry.draft.status = 'rejected'; entry.draft.failureCategory = 'editorial';
       entry.draft.rejectionCodes = verdict.blockers.length ? verdict.blockers.map(code => `editorial_${code}`) : ['editorial_below_threshold'];
       continue;
     }
+    Object.assign(entry.draft, predictContinuousOutcome(entry, input.style, assessment!, input.learnings?.outcomeCalibrator));
     entry.draft.rejectionCodes = []; qualified.push(entry);
   }
-  const preferGroundedTake = input.originalEditorialContext.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
-  qualified.sort((a, b) => {
-    const left = a.draft.editorialDecision!.assessment;
-    const right = b.draft.editorialDecision!.assessment;
-    const byEditorialScore = right.editorialScore - left.editorialScore;
-    if (byEditorialScore || !preferGroundedTake) return byEditorialScore;
-    return groundedTakeTieBreak(right) - groundedTakeTieBreak(left)
-      || right.dimensions.interest.score - left.dimensions.interest.score;
+  return qualified;
+}
+
+export async function qualifyContinuousOriginalDrafts({ evaluations, input, calls }: {
+  evaluations: DraftEvaluation[]; input: GenerateTweetBatchV2Input; calls: GenerationModelCallTrace[];
+}): Promise<RankedProtocolTweet[]> {
+  if (input.agentId !== '13' || !input.originalModelCall || input.originalEditorialPolicy !== ORIGINAL_EDITORIAL_POLICY_VERSION)
+    throw new Error('original_editorial_context_required');
+  const groups = new Map<string, DraftEvaluation[]>();
+  for (const entry of evaluations.filter(row => row.draft.status !== 'rejected')) {
+    const key = JSON.stringify([entry.brief.id, entry.idea.id, usesTournamentRouting() ? entry.draft.generationProvider : null]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(entry);
+  }
+  // Paid checkpoints and the worker lease are sequential. Each critic sees only its own facts and selected thought.
+  const approved: DraftEvaluation[] = [];
+  for (const group of groups.values()) approved.push(...await assessContinuousGroup(group, input, calls));
+  const { ranked, comparison } = compareApprovedContenders(approved, row => row.draft, usesTournamentRouting(), input.learnings?.outcomeCalibrator);
+  ranked.forEach(({ draft }, index) => {
+    draft.status = index === 0 ? 'selected' : 'reserve';
+    draft.failureCategory = index === 0 ? undefined : 'selection';
   });
-  qualified.forEach((entry, index) => {
-    entry.draft.status = index === 0 ? 'selected' : 'reserve';
-    entry.draft.failureCategory = index === 0 ? undefined : 'selection';
-  });
-  const winner = qualified[0];
-  if (!winner) return [];
+  return (input.includeTournamentReserves ? ranked : ranked.slice(0, 1)).map(entry => continuousCandidate(entry, input, comparison));
+}
+
+function continuousCandidate(winner: DraftEvaluation, input: GenerateTweetBatchV2Input, comparison?: TournamentComparison): RankedProtocolTweet {
   const { draft, idea, brief, sourceDocuments } = winner;
   const decision = draft.editorialDecision!, assessment = decision.assessment;
   const score = assessment.editorialScore, dimensions = assessment.dimensions;
@@ -7270,37 +7510,39 @@ export async function qualifyContinuousOriginalDrafts({ evaluations, input, call
     portfolioCompanyContext: brief.portfolioCompanyContext || null,
     allowedMentionHandles: usedVerifiedMentionHandles(draft.content, verifiedEntityMentionsForIdea(brief, idea, draft.content)),
     generationModelStack: draft.generationModelStack || input.modelStack, generationProvider: draft.generationProvider,
-    generationModel: draft.generationModel, judgeProvider: result.provider, judgeModel: result.model,
+    generationModel: draft.generationModel, judgeProvider: decision.provider, judgeModel: decision.model,
     qualityPolicyVersion: ORIGINAL_EDITORIAL_POLICY_VERSION, voiceCorpusVersion: input.learnings?.voiceCorpus?.snapshotId || null,
-    finalCriticProvider: result.provider, finalCriticModel: result.model, finalCriticVerdict: 'allow',
+    finalCriticProvider: decision.provider, finalCriticModel: decision.model, finalCriticVerdict: 'allow',
     finalCriticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION, finalCriticScores: null,
     generationMode: input.style.autonomyMode, candidateScore: Math.round(score * 100), confidenceScore: score,
     voiceScore: dimensions.voice.score, noveltyScore: dimensions.originality.score, surpriseScore: dimensions.interest.score,
-    creativeRiskScore: slopScore, slopScore, replyBaitScore: replyPotential, predictedEngagementScore: dimensions.interest.score,
+    creativeRiskScore: slopScore, slopScore, replyBaitScore: replyPotential,
     freshnessScore: brief.freshnessScore, repetitionRiskScore: 1 - idea.noveltyScore, policyRiskScore: 0,
     featureTags, coverageCluster: buildCoverageCluster(draft.content, idea.topic, ideaPublicMove(idea)),
     judgeScore: score, judgeBreakdown: null, judgeNotes: assessment.explanation, mutationRound: 0,
-    rewardPrediction: 0, globalPriorWeight: 0, localPriorWeight: 0,
-    scoreProvenance: { localPrior: 0, globalPrior: 0, judge: score, predictedReward: 0,
-      noveltyCoverage: dimensions.originality.score, riskPenalty: 0 },
-    styleMode: 'standard', creativeLane: brief.evidenceMode === 'verified_source' ? 'trend_riff' : 'operator_take',
+    rewardPrediction: draft.rewardPrediction!, predictedEngagementScore: draft.predictedEngagementScore!, scoreProvenance: draft.scoreProvenance!,
+    globalPriorWeight: draft.globalPriorWeight!, localPriorWeight: draft.localPriorWeight!,
+    styleMode: brief.styleMode || 'standard', creativeLane: brief.styleMode === 'shitpoast' ? 'weird_memetic' : brief.evidenceMode === 'verified_source' ? 'trend_riff' : 'operator_take',
+    posture: brief.styleMode === 'shitpoast' ? 'high_voltage_shitpoast' : draft.takeMode || idea.takeMode || 'named_conviction',
+    priorWinningPostId: brief.priorWinningPostId, networkTopicId: brief.networkTopicId, ownerSteeringId: brief.ownerSteeringId,
+    trendTopicId: brief.trendTopicId, trendHeadline: brief.trendHeadline,
     draftExperimentId: draft.id, experimentBatchId: draft.generationRunId, experimentHypothesis: ideaPublicMove(idea),
-    experimentHoldout: false, promptVariant: ORIGINAL_EDITORIAL_POLICY_VERSION,
+    experimentHoldout: brief.experimentHoldout === true, promptVariant: ORIGINAL_EDITORIAL_POLICY_VERSION,
     targetAudienceSegment: inferAudienceSegment(draft.content, idea.topic), segmentHypothesis: '',
     promptStrategy: inferPromptStrategy({ content: draft.content, sourceLane: brief.sourceLane, featureTags }),
     mediaExperimentType: 'text_only', mediaBrief: null, portfolioRole: brief.evidenceMode === 'verified_source' ? 'proof' : 'contrarian',
     relationshipTargetHandle: null, trendFitScore: brief.identityScore,
     criticScores: { voice: dimensions.voice.score, audience: dimensions.interest.score, novelty: dimensions.originality.score,
-      slop: 1 - slopScore, factualRisk: 0, replyPotential }, actionRewardPrediction: zeroActionReward(0),
+      slop: 1 - slopScore, factualRisk: 0, replyPotential }, actionRewardPrediction: zeroActionReward(draft.rewardPrediction!),
   };
   candidate.assessmentReceipt = createOriginalAssessmentReceipt({ ...candidate, agentId: input.agentId }, {
     contentHash: jobFingerprint(candidate.content), policyVersion: ORIGINAL_EDITORIAL_POLICY_VERSION,
     criticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION, assessedAt: new Date().toISOString(),
     validUntil: brief.subjectPacket?.expiresAt, evidence: sourceDocuments.map(document => ({ sourceDocumentId: document.id, contentHash: document.contentHash })),
-    editorialDecision: decision,
+    editorialDecision: decision, ...(comparison ? { tournamentComparison: comparison } : {}),
   });
   winner.qualifiedCandidate = candidate;
-  return [candidate];
+  return candidate;
 }
 
 export async function selectFinalTweets({

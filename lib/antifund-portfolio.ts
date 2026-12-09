@@ -1,11 +1,11 @@
 import type { LearningSignal, PortfolioCompanyGenerationContext, Tweet } from './types';
 
 export const ANTIFUND_PORTFOLIO_SOURCE_URL = 'https://antifund.com/#portfolio';
-export const ANTIFUND_PORTFOLIO_SNAPSHOT_VERSION = 'antifund-portfolio-2026-08-21';
+export const ANTIFUND_PORTFOLIO_SNAPSHOT_VERSION = 'antifund-portfolio-2026-12-08';
 export const ANTIFUND_PORTFOLIO_POLICY_VERSION = 'antifund-portfolio-alignment-3';
 export const ANTIFUND_PORTFOLIO_CONVICTION_DETECTOR_VERSION = 'antifund-portfolio-conviction-detector-2';
 export const ANTIFUND_PORTFOLIO_PROMOTION_POLICY_VERSION = 'antifund-priority-promotion-2';
-export const ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT = '2026-11-19T00:00:00.000Z';
+export const ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT = '2027-03-08T00:00:00.000Z';
 
 export function isAntiFundPortfolioSnapshotExpired(now = Date.now()): boolean {
   return now >= Date.parse(ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT);
@@ -75,6 +75,9 @@ const ROWS: PortfolioRow[] = [
   ['Anduril', 'https://www.anduril.com/', 'Autonomous defense systems and manufacturing.', 'ai_infrastructure_national_resilience', [], ['anduriltech']],
   ['Helion', 'https://www.helionenergy.com/', 'Commercial fusion energy.', 'ai_infrastructure_national_resilience', [], ['helion_energy']],
   ['Saronic', 'https://www.saronic.com/', 'Autonomous surface vessels for maritime defense.', 'ai_infrastructure_national_resilience', [], ['saronic']],
+  ['Cathedral', 'https://cathedral.com/', 'AI-powered cybersecurity for critical American infrastructure.', 'ai_infrastructure_national_resilience'],
+  ['The Boring Company', 'https://www.boringcompany.com/', 'Tunnel boring machines and underground transportation infrastructure.', 'ai_infrastructure_national_resilience', ['Boring Company']],
+  ['Tachyon', 'https://www.tachyonindustrial.com/', 'Particle accelerators for advanced electronics testing.', 'ai_infrastructure_national_resilience', ['Tachyon Industrial']],
   ['General Matter', 'https://generalmatter.com/', 'Nuclear fuel infrastructure.', 'ai_infrastructure_national_resilience', [], ['generalmatter']],
   ['General Galactic', 'https://www.gengalactic.com/', 'Spacecraft and propulsion for orbital logistics.', 'ai_infrastructure_national_resilience'],
   ['Aeon', 'https://www.aeonindustrial.com/', 'Autonomous tactical systems for U.S. and allied defense.', 'ai_infrastructure_national_resilience', ['Aeon Industrial']],
@@ -97,18 +100,21 @@ const ROWS: PortfolioRow[] = [
   ['Polymarket', 'https://polymarket.com/', 'Global prediction-market platform.', 'software_finance_applied_ai', [], ['polymarket']],
   ['Archive', 'https://archive.com/', 'AI-powered creator marketing infrastructure.', 'software_finance_applied_ai', ['Archive.com']],
   ['WithCoverage', 'https://withcoverage.com/', 'Insurance and risk infrastructure for ambitious businesses.', 'software_finance_applied_ai', ['With Coverage']],
-  ['Cluely', 'https://cluely.com/', 'Real-time AI desktop assistance.', 'software_finance_applied_ai'],
+  ['Manifest OS', 'https://manifestos.com/', 'AI-native software and operations for law firms.', 'software_finance_applied_ai'],
   ['Melius', 'https://www.melius.com/', 'Creative workspace for AI agents and generative models.', 'software_finance_applied_ai'],
   ['Natural', 'https://www.natural.co/', 'Payments infrastructure for AI agents.', 'software_finance_applied_ai', ['Natural.co']],
-  ['Creed', 'https://usecreed.com/', 'AI-guided Bible study and prayer.', 'software_finance_applied_ai', ['Use Creed']],
   ['Pensive', 'https://www.pensive.com/', 'AI grading and tutoring for higher education.', 'software_finance_applied_ai'],
+  ['Whop', 'https://whop.com/', 'Payments and commerce infrastructure for internet businesses.', 'software_finance_applied_ai'],
+  ['Liquid', 'https://www.liquid.trade/', '24/7, non-custodial trading across crypto, stocks, commodities, FX, and prediction markets.', 'software_finance_applied_ai', ['Liquid Trade']],
+  ['Entropy', 'https://x.com/entropyio', 'Perpetual futures for private-market and other hard-to-access assets.', 'software_finance_applied_ai', [], ['entropyio']],
+  ['Catalyst', 'https://catalyst.app/', 'AI agents that turn trading ideas into automated strategies.', 'software_finance_applied_ai'],
+  ['Healthier Intelligence', 'https://www.healthier.inc/', 'AI clinical reasoning for oncology.', 'software_finance_applied_ai'],
   ['Olipop', 'https://drinkolipop.com/', 'Prebiotic soda.', 'consumer_platforms_brands'],
   ['Wander', 'https://www.wander.com/', 'Luxury travel platform with hotel-grade hospitality.', 'consumer_platforms_brands'],
   ['Oats Overnight', 'https://www.oatsovernight.com/', 'High-protein overnight oats sold direct-to-consumer.', 'consumer_platforms_brands'],
   ['Palm Tree Crew', 'https://www.palmtreecrew.com/', 'Live entertainment and lifestyle platform.', 'consumer_platforms_brands'],
   ['Kings League', 'https://kingsleague.pro/', 'Global, creator-led 7 vs 7 soccer league.', 'consumer_platforms_brands', [], ['kingsleague']],
   ['Happy Dad', 'https://happydad.com/', 'Hard seltzer and ready-to-drink beverages.', 'consumer_platforms_brands'],
-  ['Passes', 'https://www.passes.com/', 'Creator commerce infrastructure.', 'consumer_platforms_brands'],
   ['Sesh', 'https://seshproducts.com/', 'Tobacco-free nicotine pouch brand.', 'consumer_platforms_brands'],
   ['Ketone-IQ', 'https://ketone.com/', 'Ketone-based energy and performance products.', 'consumer_platforms_brands', ['Ketone IQ'], ['ketone']],
   ['SipMargs', 'https://www.sipmargs.com/', 'Sparkling margarita ready-to-drink beverages.', 'consumer_platforms_brands', ['Sip Margs']],
@@ -180,9 +186,8 @@ export function getAntiFundAutonomousPromotionPolicyIssue(
 }
 
 const GENERIC_COMPANY_NAMES = new Set([
-  'aeon', 'archive', 'creed', 'enigma', 'lighter', 'merge', 'modal', 'monaco',
-  'natural', 'orbital', 'passes', 'pensive', 'pi', 'poke', 'rail', 'ramp', 'sesh',
-  'trajectory', 'wander', 'w',
+  'aeon', 'archive', 'cathedral', 'catalyst', 'enigma', 'entropy', 'lighter', 'liquid', 'merge', 'modal', 'monaco',
+  'natural', 'orbital', 'pensive', 'pi', 'poke', 'rail', 'ramp', 'sesh', 'tachyon', 'trajectory', 'wander', 'w',
 ]);
 
 function regexLiteral(value: string): string {
@@ -217,8 +222,9 @@ export function isAntiFundPortfolioCompanyMentioned(
     return true;
   }
   try {
-    const host = new URL(company.url).hostname.replace(/^www\./, '').toLowerCase();
-    if (host && lower.includes(host)) return true;
+    const url = new URL(company.url);
+    const address = url.hostname.replace(/^www\./, '') + url.pathname.replace(/\/$/, '');
+    if (new RegExp(`\\b${regexLiteral(address)}\\b`, 'i').test(lower)) return true;
   } catch {
     // The registry is static and validated in tests; malformed URLs simply lose domain matching.
   }

@@ -23,6 +23,10 @@ export interface OriginalPaidRecovery {
   excludedIdeaIds: string[];
 }
 type RecoveryJob = Pick<GenerationJob, 'policy' | 'status' | 'checkpoints'>;
+const writerStages = [
+  { drafts: 'drafts_ready:', assessment: 'assessed:' },
+  { drafts: 'tournament_writer_drafts:', assessment: 'tournament_writer_assessed:' },
+] as const;
 
 export function hasOriginalModelJudgment(draft: DraftCandidate): boolean {
   return [draft.judgeProvider, draft.judgeModel, draft.judgeScore, draft.judgeBreakdown,
@@ -61,9 +65,10 @@ export function captureOriginalPaidRecovery(job: RecoveryJob): OriginalPaidRecov
   // Preserve evidence of a genuine final decision before its derived snapshot
   // is invalidated. Never reinterpret queued or judge-rejected work as pending.
   for (const [key, value] of Object.entries(job.checkpoints)) {
-    if (!key.startsWith('drafts_ready:') && !key.startsWith('assessed:')) continue;
+    const stages = writerStages.find(stage => key.startsWith(stage.drafts) || key.startsWith(stage.assessment));
+    if (!stages) continue;
     const id = key.slice(key.indexOf(':') + 1);
-    const assessment = key.startsWith('assessed:') ? value as { drafts?: unknown; selected?: unknown[] } : null;
+    const assessment = key.startsWith(stages.assessment) ? value as { drafts?: unknown; selected?: unknown[] } : null;
     const rows = evaluations(assessment ? assessment.drafts : value);
     if (assessment?.selected?.length || rows && hasFinalDecision(rows)) excluded.add(id);
   }
@@ -73,28 +78,34 @@ export function captureOriginalPaidRecovery(job: RecoveryJob): OriginalPaidRecov
 
   const captured = new Set(entries.map(entry => entry.idea.id));
   const draftIds = new Set(entries.flatMap(entry => entry.drafts.map(row => row.draft.id)));
-  for (const [key, value] of Object.entries(job.checkpoints)) {
-    if (!key.startsWith('drafts_ready:')) continue;
-    const id = key.slice('drafts_ready:'.length);
+  for (const idea of ideas) {
+    const id = idea.id;
     if (captured.has(id) || excluded.has(id) || entries.length >= ORIGINAL_PAID_RECOVERY_MAX_IDEAS) continue;
-    const drafts = evaluations(value);
-    const idea = ideas.find(candidate => candidate.id === id);
-    const matchingSubjects = subjects.filter(subject => subject.id === idea?.briefId);
-    if (!drafts?.length || !idea || matchingSubjects.length !== 1 || new Set(drafts.map(row => row.draft.id)).size !== drafts.length
-      || drafts.some(row => row.draft.ideaId !== id
-      || row.idea?.id !== id || row.brief?.id !== idea.briefId || draftIds.has(row.draft.id))) continue;
-    if (draftIds.size + drafts.length > ORIGINAL_PAID_RECOVERY_MAX_DRAFTS) continue;
-    const previous = job.checkpoints[`assessed:${id}`] as { drafts?: unknown; selected?: unknown[] } | undefined;
-    const assessedDrafts = previous ? evaluations(previous.drafts) : null;
-    if (previous && (!attempted.has(id) || !Array.isArray(previous.selected) || previous.selected.length
-      || !assessedDrafts?.length || assessedDrafts.length !== drafts.length
-      || assessedDrafts.some(row => row.draft.ideaId !== id || row.idea?.id !== id || row.brief?.id !== idea.briefId
-        || !drafts.some(written => written.draft.id === row.draft.id
-        && written.draft.content === row.draft.content)))) continue;
-    entries.push(structuredClone({ originPolicy: job.policy, idea, subject: matchingSubjects[0], drafts,
-      ...(previous ? { assessment: { drafts: assessedDrafts!, selected: [] as [] } } : {}) }));
+    const matchingSubjects = subjects.filter(subject => subject.id === idea.briefId);
+    if (matchingSubjects.length !== 1) continue;
+    const recovered: DraftEvaluation[] = [], reviewed: DraftEvaluation[] = [];
+    for (const stage of writerStages) {
+      const drafts = evaluations(job.checkpoints[stage.drafts + id]);
+      if (!drafts?.length || draftIds.size + drafts.length > ORIGINAL_PAID_RECOVERY_MAX_DRAFTS
+        || new Set(drafts.map(row => row.draft.id)).size !== drafts.length
+        || drafts.some(row => row.draft.ideaId !== id || row.idea?.id !== id
+          || row.brief?.id !== idea.briefId || draftIds.has(row.draft.id))) continue;
+      const previous = job.checkpoints[stage.assessment + id] as { drafts?: unknown; selected?: unknown[] } | undefined;
+      if (previous) {
+        const assessed = evaluations(previous.drafts);
+        if (!attempted.has(id) || !Array.isArray(previous.selected) || previous.selected.length
+          || !assessed?.length || assessed.length !== drafts.length
+          || assessed.some(row => row.draft.ideaId !== id || row.idea?.id !== id || row.brief?.id !== idea.briefId
+            || !drafts.some(written => written.draft.id === row.draft.id && written.draft.content === row.draft.content))) continue;
+        reviewed.push(...assessed);
+      }
+      recovered.push(...drafts);
+      for (const row of drafts) draftIds.add(row.draft.id);
+    }
+    if (!recovered.length) continue;
+    entries.push(structuredClone({ originPolicy: job.policy, idea, subject: matchingSubjects[0], drafts: recovered,
+      ...(reviewed.length ? { assessment: { drafts: reviewed, selected: [] as [] } } : {}) }));
     captured.add(id);
-    for (const row of drafts) draftIds.add(row.draft.id);
   }
   return entries.length || excluded.size || ideas.length || subjects.length
     ? { version: 1, subjects, ideas, entries, excludedIdeaIds: [...excluded] } : null;

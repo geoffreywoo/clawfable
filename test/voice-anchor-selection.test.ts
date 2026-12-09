@@ -35,6 +35,12 @@ describe('selectCrossTopicDictionAnchors', () => {
 });
 
 describe('selectRegisterMatchedDictionAnchors', () => {
+  it('matches frontier AI shorthand and specific topics outside the known registers', () => {
+    const ai = { topic: 'AI', content: 'the lab locked the side door again' };
+    const cooking = { topic: 'cooking', content: 'the butter always goes in last' };
+    expect(selectRegisterMatchedDictionAnchors([cooking, ai], ['ASI'], 2)).toEqual([ai]);
+    expect(selectRegisterMatchedDictionAnchors([ai, cooking], ['Cooking'], 2)).toEqual([cooking]);
+  });
   it('finds a local conversational register without using unrelated personal diction', () => {
     const anchors = [
       { topic: 'personal', content: 'quitting caffeine for two weeks. who is in?' },

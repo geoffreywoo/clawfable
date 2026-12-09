@@ -179,11 +179,14 @@ describe('one original editorial context', () => {
     expect(other.ownerRestrictions.some(rule => rule.id.startsWith('account:'))).toBe(false);
   });
 
-  it('uses at most three relevant, provenance-checked examples with traceable identities', () => {
+  it('uses at most six relevant, provenance-checked examples with traceable identities', () => {
     const context = build({ voiceExamples: [
       example('generated', { provenance: 'known_clawfable_generated', relevance: 100 }),
       example('unknown', { provenance: 'unknown' }),
       example('unattested', { provenance: 'timeline_unmatched' }),
+      example('external-missing', { provenance: 'attested_owner_external', relevance: 100 }),
+      example('external-blank', { provenance: 'attested_owner_external', authorshipAttestationId: '  ', relevance: 100 }),
+      example('timeline-blank', { provenance: 'timeline_unmatched', authorshipAttestationId: '  ', relevance: 100 }),
       example('negative', { dispositions: ['negative', 'diction_anchor'] }),
       example('copied', { copied: true }),
       example('holdout', { reservedForEvaluation: true }),
@@ -196,10 +199,13 @@ describe('one original editorial context', () => {
       example('best', { content: 'Different text with the same identity.', relevance: .8 }),
       example('same-text', { content: '  A concrete OWNER example best. ', relevance: .7 }),
       example('middle', { relevance: .5 }),
+      example('verified', { provenance: 'attested_owner_external', authorshipAttestationId: 'external-attestation', relevance: .45 }),
+      example('sixth', { relevance: .05 }), example('outside', { relevance: .01 }),
     ] });
-    expect(context.exampleRefs.map(ref => ref.id)).toEqual(['best', 'attested', 'middle']);
+    expect(context.exampleRefs.map(ref => ref.id)).toEqual(['best', 'attested', 'middle', 'verified', 'low', 'sixth']);
     expect(context.exampleRefs[1].authorshipAttestationId).toBe('owner-attestation');
-    expect(context.voiceExamples).toHaveLength(3);
+    expect(context.exampleRefs[3].authorshipAttestationId).toBe('external-attestation');
+    expect(context.voiceExamples).toHaveLength(6);
     expect(context.supportedFacts.some(fact => fact.includes('owner example'))).toBe(false);
   });
 
@@ -334,4 +340,17 @@ it('keeps whole bounded learning examples auditable and separate from evidence a
   expect(JSON.stringify(context.ownerRestrictions)).not.toContain('surprising mechanism');
   expect(editorialHash(context)).not.toBe(editorialHash(build()));
   expect(JSON.stringify(context).length).toBeLessThanOrEqual(ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS);
+});
+
+it('retains explicit guidance while omitting optional learned preferences that exceed either budget', () => {
+  const style = (id: string, text: string) => ({ id, text, kind: 'preference' as const, source: 'account_policy' as const });
+  const owner = { id: 'owner', text: 'Do not publish embargoed figures.', kind: 'restriction' as const, source: 'owner_directive' as const };
+  const optional = Array.from({ length: 20 }, (_, i) => style('learned:' + i, String(i) + 'x'.repeat(1450)));
+  const baseline = build({ ownerGuidance: [owner] });
+  const built = build({ ownerGuidance: [owner, style('guide', 'x'.repeat(1700)), ...optional] });
+  expect(built.ownerRestrictions).toEqual(baseline.ownerRestrictions);
+  expect(built.stylePreferences.map(rule => rule.id)).toContain('learned:0');
+  expect(built.stylePreferences.map(rule => rule.id)).not.toContain('guide');
+  expect(built.stylePreferences.map(rule => rule.id)).not.toContain('learned:19');
+  expect(JSON.stringify(originalModelContext(built)).length).toBeLessThanOrEqual(ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS);
 });

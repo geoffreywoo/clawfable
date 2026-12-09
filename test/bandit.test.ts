@@ -204,8 +204,8 @@ describe('bandit policy', () => {
     });
 
     expect(policy.trainingSource).toBe('mixed');
-    expect(policy.formatArms[0]?.arm).toBe('hot_take');
-    expect(policy.topicArms[0]?.arm).toBe('health');
+    expect(policy.formatArms.find(row => row.arm === 'hot_take')!.meanReward).toBeGreaterThan(policy.formatArms.find(row => row.arm === 'analysis')!.meanReward);
+    expect(policy.topicArms.find(row => row.arm === 'health')!.meanReward).toBeGreaterThan(Math.min(...policy.topicArms.map(row => row.meanReward)));
     expect(policy.toneArms.find((arm) => arm.arm === 'provocative')?.localPulls).toBeGreaterThan(0);
   });
 
@@ -263,7 +263,7 @@ describe('bandit policy', () => {
       operatorWrittenPosts: 1,
       systemWrittenPosts: 1,
     });
-    expect(policy.formatArms[0]?.arm).toBe('hot_take');
+    expect(policy.formatArms.find(row => row.arm === 'hot_take')!.meanReward).toBeGreaterThan(policy.formatArms.find(row => row.arm === 'analysis')!.meanReward);
     expect(policy.summary[0]).toContain('2 mature unique posts');
   });
 

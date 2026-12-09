@@ -1,3 +1,6 @@
+import type { editorialExamplesForTopic } from './editorial-performance';
+type ObservedLessons = ReturnType<typeof editorialExamplesForTopic>;
+import { classifyDraftShapeSignature } from './shape-signature';
 import type { EditorialContext } from './editorial-contract';
 import type { VoiceProfile } from './soul-parser';
 import type { SubjectPacket } from './subject-packet';
@@ -14,8 +17,10 @@ import { AUTHORED_VOICE_POLICY_VERSION } from './authored-voice-policy';
 import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import { EDITORIAL_STEERING_GUIDANCE_LIMIT } from './editorial-steering-policy';
 
-export const ORIGINAL_EDITORIAL_CONTEXT_VERSION = 'original-editorial-context-3';
-export const ORIGINAL_VOICE_EXAMPLE_LIMIT = 3;
+export const ORIGINAL_EDITORIAL_CONTEXT_VERSION = 'original-editorial-context-4';
+export const SUPPORTED_ORIGINAL_CONTEXT_VERSIONS = ['original-editorial-context-2', 'original-editorial-context-3', ORIGINAL_EDITORIAL_CONTEXT_VERSION] as const;
+export const ORIGINAL_VOICE_EXAMPLE_LIMIT = 6;
+export const MIN_ORIGINAL_VOICE_EXAMPLES = 3;
 export const ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS = 20_000;
 
 export class EditorialContextError extends Error {
@@ -39,19 +44,20 @@ export interface OriginalVoiceExample {
   content: string;
   provenance: VoiceCorpusAuthorshipProvenance;
   dispositions: VoiceCorpusDisposition[];
-  /** Required for an unmatched timeline post; confidence alone is not authorship. */
+  /** External voice references must identify the owner's attestation. */
   authorshipAttestationId?: string | null;
   copied?: boolean;
   /** Frozen evaluation examples cannot also become prompt examples. */
   reservedForEvaluation?: boolean;
   relevance?: number;
   topic?: string;
-  selectionReason?: 'subject_register' | 'cross_topic_diction' | 'authored_range';
+  selectionReason?: 'subject_register' | 'cross_topic_diction' | 'authored_range' | 'breakout';
 }
 
 /** A single immutable-by-convention payload shared by idea, writer, judge and repair. */
 export interface OriginalEditorialContext extends EditorialContext {
-  contextVersion: typeof ORIGINAL_EDITORIAL_CONTEXT_VERSION;
+  priorWinningPostId?: string;
+  contextVersion: typeof SUPPORTED_ORIGINAL_CONTEXT_VERSIONS[number];
   author: { accountHandle: string | null; summary: string; topics: string[] };
   subject: Pick<SubjectPacket, 'subject' | 'sourceIds' | 'observedAt' | 'expiresAt' | 'permittedModes'>;
   ownerRestrictions: OriginalOwnerGuidance[];
@@ -67,6 +73,11 @@ export interface OriginalEditorialContext extends EditorialContext {
   editorialSteering?: EditorialSteeringGuidance[];
   acceptedEdits?: ApprovedEditExample[];
   spreadEvidence?: EditorialSpreadComparison[];
+  viralityLessons?: ObservedLessons['viralityLessons'];
+  frontierForecastProfile?: ObservedLessons['frontierForecastProfile'];
+  contrastiveRegister?: ObservedLessons['contrastiveRegister'];
+  styleMode?: 'shitpoast';
+  recentShapes?: ReturnType<typeof classifyDraftShapeSignature>[];
   /** Prior public takes are comparison data, never voice anchors or factual evidence. */
   repetitionHistory?: OriginalRepetitionContext;
   /** Audit which generated appendices were kept out of the compact owner contract. */
@@ -140,7 +151,8 @@ export function originalAuthorIdentity(profile: VoiceProfile | null | undefined)
     const { baseStyle, directives } = compactOwnerStyle(profile.communicationStyle || '');
     // Keep every other profile field and complete owner coaching. The list of
     // excluded application sections is diagnostic, not part of author identity.
-    return { ...profile, communicationStyle: { baseStyle, directives } };
+    const { learnedVoiceGuidance: _weekly, ...ownerProfile } = profile;
+    return { ...ownerProfile, communicationStyle: { baseStyle, directives } };
   } catch {
     // Unknown or oversized owner material must not disappear from identity.
     // The editorial builder still enforces its existing contract separately.
@@ -172,7 +184,8 @@ export function eligibleOriginalVoiceExamples(examples: OriginalVoiceExample[]):
   const seenIds = new Set<string>(), seenText = new Set<string>();
   return examples.filter(example => {
     const human = example.provenance === 'operator_composed'
-      || (example.provenance === 'timeline_unmatched' && Boolean(example.authorshipAttestationId?.trim()));
+      || ((example.provenance === 'attested_owner_external' || example.provenance === 'timeline_unmatched')
+        && Boolean(example.authorshipAttestationId?.trim()));
     return human && example.id.trim() && example.content.trim() && example.content.length <= 800
       && example.dispositions.includes('diction_anchor')
       && !example.dispositions.some(disposition => ['mechanics_only', 'negative', 'excluded'].includes(disposition))
@@ -209,6 +222,8 @@ export function contextForOriginalMode(context: OriginalEditorialContext, conten
 }
 
 export function buildOriginalEditorialContext(input: {
+  editorialTopic?: string;
+  priorWinningPostId?: string | null;
   voiceProfile: VoiceProfile;
   subject: SubjectPacket;
   contentMode: EditorialContext['contentMode'];
@@ -217,7 +232,12 @@ export function buildOriginalEditorialContext(input: {
   editorialSteering?: EditorialSteeringGuidance[];
   acceptedEdits?: ApprovedEditExample[];
   spreadEvidence?: EditorialSpreadComparison[];
+  viralityLessons?: ObservedLessons['viralityLessons'];
+  frontierForecastProfile?: ObservedLessons['frontierForecastProfile'];
+  contrastiveRegister?: ObservedLessons['contrastiveRegister'];
+  styleMode?: 'shitpoast';
   previousPremises?: string[];
+  recentOriginals?: string[];
   repetitionHistory?: OriginalRepetitionContext;
   portfolioCompanyContext?: PortfolioCompanyGenerationContext | null;
   verifiedEntityMentions?: VerifiedEntityMention[];
@@ -229,24 +249,29 @@ export function buildOriginalEditorialContext(input: {
     ...accountRestrictions(profile, input.portfolioCompanyContext),
     ...profile.antiGoals.map((text, index): OriginalOwnerGuidance => ({ id: `soul:anti-goal:${index}`, text, kind: 'restriction', source: 'owner_directive' })),
     ...compactStyle.directives,
+    ...(profile.learnedVoiceGuidance ? [{ id: 'learned:weekly', text: profile.learnedVoiceGuidance, kind: 'preference' as const, source: 'account_policy' as const }] : []),
     ...(input.ownerGuidance || []),
   ].filter(rule => rule.text.trim()).map(rule => ({ ...rule, text: rule.text.trim() }));
   if (input.verifiedEntityMentions?.length) {
     guidance.push({ id: 'account:verified-mentions', kind: 'restriction', source: 'account_policy',
       text: `When naming these entities, use their verified handle at the first natural mention: ${input.verifiedEntityMentions.map(mention => `${mention.entity} = @${mention.handle.replace(/^@/, '')}`).join('; ')}. Do not invent handles or start a post with a handle.` });
   }
-  for (const rule of guidance) {
+  const optionalStyle = guidance.filter(rule => rule.kind === 'preference' && rule.source === 'account_policy');
+  const requiredGuidance = guidance.filter(rule => !optionalStyle.includes(rule));
+  for (const rule of requiredGuidance) {
     rule.id = boundedText(rule.id, 'guidance.id', 160);
     rule.text = boundedText(rule.text, `guidance.${rule.id}`, 1600);
   }
   const ownerRestrictions = guidance.filter(rule => rule.kind === 'restriction');
   const stylePreferences: OriginalOwnerGuidance[] = [
     ...[boundedText(profile.tone, 'tone', 160), compactStyle.baseStyle].filter(Boolean).map((text, index): OriginalOwnerGuidance => ({ id: `soul:style:${index}`, text, kind: 'preference', source: 'owner_directive' })),
-    ...guidance.filter(rule => rule.kind === 'preference'),
+    ...requiredGuidance.filter(rule => rule.kind === 'preference'),
   ];
   const examples = eligibleOriginalVoiceExamples(input.voiceExamples).slice(0, ORIGINAL_VOICE_EXAMPLE_LIMIT);
   const context: OriginalEditorialContext = {
     contextVersion: ORIGINAL_EDITORIAL_CONTEXT_VERSION,
+    ...(input.styleMode === 'shitpoast' ? { styleMode: input.styleMode } : {}),
+    ...(input.priorWinningPostId ? { priorWinningPostId: input.priorWinningPostId } : {}),
     authoredVoicePolicy: AUTHORED_VOICE_POLICY_VERSION,
     ...(isGeoffreyVoiceProfile(profile) ? { groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION } : {}),
     author: { accountHandle: profile.accountHandle ? boundedText(profile.accountHandle, 'accountHandle', 160) : null,
@@ -254,6 +279,7 @@ export function buildOriginalEditorialContext(input: {
     subject: { subject: boundedText(input.subject.subject, 'subject', 1600), sourceIds: input.subject.sourceIds.map(id => boundedText(id, 'sourceId', 160)), observedAt: input.subject.observedAt,
       expiresAt: input.subject.expiresAt, permittedModes: [...input.subject.permittedModes] },
     ...modeGuidance(input.contentMode),
+    ...(input.recentOriginals?.length ? { recentShapes: input.recentOriginals.slice(0, 5).map(classifyDraftShapeSignature) } : {}),
     ownerRestrictions,
     stylePreferences,
     ownerGuidance: [...ownerRestrictions.map(rule => `Restriction: ${rule.text}`), ...stylePreferences.map(rule => `Style preference, assessed editorially: ${rule.text}`)],
@@ -291,24 +317,57 @@ export function buildOriginalEditorialContext(input: {
     if (modelCharacters({ ...context, acceptedEdits: next }) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
       context.acceptedEdits = next;
   }
+  const topic = (input.editorialTopic || input.subject.subject).trim().toLowerCase();
+  const insights = {
+    ...(input.viralityLessons?.length ? { viralityLessons: input.viralityLessons.slice(0, 3) } : {}),
+    ...(input.frontierForecastProfile?.length ? { frontierForecastProfile: input.frontierForecastProfile.slice(0, 3) } : {}),
+    ...(input.contrastiveRegister && (context.acceptedEdits || []).filter(edit => edit.topic?.toLowerCase() === topic).length < 2
+      ? { contrastiveRegister: input.contrastiveRegister } : {}),
+  };
   if (input.repetitionHistory) {
     // Owner guidance and facts keep their existing budget priority. Trim whole
     // history rows rather than lose explicit coaching or stop generation. The
     // final judgment gets its own independently frozen current comparison set.
     const history = structuredClone(input.repetitionHistory);
-    while (history.comparators.length && modelCharacters({ ...context, repetitionHistory: history }) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) {
+    const protectedCount = Math.min(4, history.comparators.filter(post => post.reuseEligible).length);
+    while (history.comparators.length > protectedCount && modelCharacters({ ...context, repetitionHistory: history }) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) {
       history.comparators.pop();
       history.history.omittedComparatorCount += 1;
     }
+    while (protectedCount && context.voiceExamples.length > MIN_ORIGINAL_VOICE_EXAMPLES
+      && modelCharacters({ ...context, repetitionHistory: history }) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) {
+      context.voiceExamples.pop(); context.exampleRefs.pop();
+    }
+    if (protectedCount && modelCharacters({ ...context, repetitionHistory: history }) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
+      throw new EditorialContextError('original_editorial_context_limit:protected_winners');
     if (modelCharacters({ ...context, repetitionHistory: history }) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
       context.repetitionHistory = history;
     else context.excludedApplicationSections.push('REPETITION HISTORY (context budget)');
+  }
+  // Exchange low-priority comparisons for verified measurements without dropping protected winners or edits.
+  for (const [key, value] of Object.entries(insights)) {
+    const next = { ...context, [key]: value };
+    if (next.repetitionHistory) {
+      next.repetitionHistory = structuredClone(next.repetitionHistory);
+      while (next.repetitionHistory.comparators.length > 4 && modelCharacters(next) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) {
+        next.repetitionHistory.comparators.pop(); next.repetitionHistory.history.omittedComparatorCount++;
+      }
+    }
+    if (modelCharacters(next) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) Object.assign(context, next);
   }
   // Measured shape comparisons are optional and have lower priority than the owner's examples and novelty history.
   for (const comparison of (input.spreadEvidence || []).slice(0, 2)) {
     const spreadEvidence = [...context.spreadEvidence || [], structuredClone(comparison)];
     if (modelCharacters({ ...context, spreadEvidence }) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
       context.spreadEvidence = spreadEvidence;
+  }
+  for (const rule of optionalStyle) {
+    if (rule.id.length > 160 || rule.text.length > 1600) continue;
+    const next = [...context.stylePreferences, rule];
+    if (modelCharacters({ ...context, stylePreferences: next }) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) {
+      context.stylePreferences = next;
+      context.ownerGuidance.push(`Style preference, assessed editorially: ${rule.text}`);
+    }
   }
   return context;
 }

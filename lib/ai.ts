@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { getAiOperationalState } from './kv-storage';
 import type { AiSpendLedger } from './ai-budget';
 import Anthropic from '@anthropic-ai/sdk';
@@ -77,7 +78,7 @@ export interface GenerateTextResult {
 export interface AiFallbackAttempt {
   provider: AiProvider;
   model: string;
-  reason: 'empty_text' | 'provider_error' | 'provider_unconfigured' | 'timeout' | 'incomplete';
+  reason: 'empty_text' | 'provider_error' | 'provider_unconfigured' | 'budget_exhausted' | 'timeout' | 'incomplete';
   stopReason: string | null;
   statusCode: number | null;
   errorType: string | null;
@@ -138,7 +139,14 @@ const ANTHROPIC_FABLE_MIN_MAX_TOKENS = 4000;
 const OPENAI_REASONING_EFFORTS = new Set<OpenAiReasoningEffort>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const OAI_ASTRA: AiModelTarget = { provider: 'openai', model: OPENAI_ASTRA_MODEL };
 const ASTRA_UTILITY_TASKS = new Set<AiTask>(['classification', 'source_enrichment', 'default_quality']);
-export function usesAstraForAllTasks(): boolean { return process.env.AI_MODEL_POLICY === 'astra_all'; }
+const originalRouting = new AsyncLocalStorage<string>();
+export function activeAiModelPolicy(): string {
+  return originalRouting.getStore() ?? process.env.AI_MODEL_POLICY ?? '';
+}
+export function withOriginalModelPolicy<T>(policy: string, run: () => Promise<T>): Promise<T> {
+  return originalRouting.run(policy, run);
+}
+export function usesAstraForAllTasks(): boolean { return activeAiModelPolicy() === 'astra_all'; }
 const ASTRA_JUDGE_TASKS = new Set<AiTask>(['idea_judgment', 'copy_judgment', 'bulk_judgment', 'final_judgment', 'reply_scoring']);
 // Byte-level tokenization uses no more tokens than UTF-8 bytes for literal
 // request text. Reserve extra room for provider framing/schema representation;
@@ -149,6 +157,28 @@ const OAI_COPY: AiModelTarget = { provider: 'openai', model: OPENAI_COPY_MODEL }
 const OAI_QUALITY: AiModelTarget = { provider: 'openai', model: OPENAI_QUALITY_MODEL };
 const CLAUDE_FABLE: AiModelTarget = { provider: 'anthropic', model: ANTHROPIC_FABLE_MODEL };
 const CLAUDE_QUALITY: AiModelTarget = { provider: 'anthropic', model: ANTHROPIC_QUALITY_MODEL };
+export const TOURNAMENT_ROUTING_POLICY = 'tournament_v1';
+export function usesTournamentRouting(): boolean {
+  return activeAiModelPolicy() === TOURNAMENT_ROUTING_POLICY;
+}
+const OAI_SOL: AiModelTarget = { provider: 'openai', model: 'gpt-6.1-sol' };
+const OAI_LUNA: AiModelTarget = { provider: 'openai', model: 'gpt-6-luna' };
+const TOURNAMENT_CHAINS: Partial<Record<AiTask, AiModelTarget[]>> = {
+  idea_generation: [OAI_ASTRA, CLAUDE_FABLE],
+  idea_judgment: [OAI_SOL, OAI_ASTRA, CLAUDE_FABLE],
+  tweet_writing: [OAI_ASTRA, CLAUDE_FABLE],
+  copy_judgment: [CLAUDE_FABLE, OAI_ASTRA],
+  final_judgment: [CLAUDE_FABLE, OAI_ASTRA],
+  classification: [OAI_LUNA, OAI_QUALITY, CLAUDE_QUALITY],
+  source_enrichment: [OAI_LUNA, OAI_QUALITY, CLAUDE_QUALITY],
+  default_quality: [OAI_LUNA, OAI_QUALITY, CLAUDE_QUALITY],
+};
+
+/** Capacity for distinct writer slots. A missing key never creates a phantom entrant. */
+export function resolveTournamentWriterTargets(): AiModelTarget[] {
+  return usesTournamentRouting() ? [OAI_ASTRA, CLAUDE_FABLE].filter(target =>
+    Boolean(target.provider === 'openai' ? process.env.OPENAI_API_KEY : process.env.ANTHROPIC_API_KEY)) : [];
+}
 
 const DEFAULT_TASK_TIMEOUT_MS: Record<AiTask, number> = {
   source_enrichment: 90_000,
@@ -358,9 +388,13 @@ function getOpenAiReasoning(options: GenerateTextOptions, model: string): { effo
 
   const configured = getConfiguredOpenAiReasoningEffort(options);
   if (OPENAI_GPT6_CAPABILITIES.has(normalizeOpenAiModelName(model))) {
+    const tournamentEffort = usesTournamentRouting() && options.task
+      ? model === OAI_LUNA.model && ASTRA_UTILITY_TASKS.has(options.task) ? 'none'
+        : model === OAI_SOL.model && options.task === 'idea_judgment' ? 'low' : undefined
+      : undefined;
     const effort = configured === 'minimal' || (configured === 'none' && !allowed.has('none'))
       ? 'low'
-      : configured || (options.task && ASTRA_UTILITY_TASKS.has(options.task) ? 'low' : options.task && ASTRA_JUDGE_TASKS.has(options.task) ? 'medium' : 'high');
+      : configured || tournamentEffort || (options.task && ASTRA_UTILITY_TASKS.has(options.task) ? 'low' : options.task && ASTRA_JUDGE_TASKS.has(options.task) ? 'medium' : 'high');
     return { effort };
   }
   const effort = configured || getDefaultOpenAiReasoningEffort(model);
@@ -379,7 +413,7 @@ function getOpenAiOutputTokenLimit(options: GenerateTextOptions, model: string):
 
 function isProviderConfigured(provider: AiProvider): boolean {
   if (provider === 'openai') return Boolean(process.env.OPENAI_API_KEY);
-  return Boolean(process.env.ANTHROPIC_API_KEY || IS_TEST_ENV);
+  return Boolean(process.env.ANTHROPIC_API_KEY || (IS_TEST_ENV && !usesTournamentRouting()));
 }
 
 function dedupeTargets(targets: AiModelTarget[]): AiModelTarget[] {
@@ -399,6 +433,7 @@ export function getModelChainForTask(
   modelStack: GenerationModelStackId = 'standard',
 ): AiModelTarget[] {
   if (usesAstraForAllTasks()) return [OAI_ASTRA];
+  if (usesTournamentRouting() && TOURNAMENT_CHAINS[task]) return [...TOURNAMENT_CHAINS[task]!];
   if (modelStack === PUBLISHING_V2_ASTRA_MODEL_STACK) {
     const utilityTask = task === 'classification' || task === 'source_enrichment' || task === 'default_quality';
     if (!utilityTask) {
@@ -409,8 +444,9 @@ export function getModelChainForTask(
 }
 
 function resolveModelChain(options: GenerateTextOptions): AiModelTarget[] {
-  // Operator-directed live policy also covers explicit legacy utility/feature chains.
-  if (usesAstraForAllTasks()) return [OAI_ASTRA];
+  // Preserve paid jobs' request identities. The live override applies to every new dispatch,
+  // including explicit writer targets and fallbacks from an already-frozen tournament.
+  if (process.env.AI_MODEL_POLICY === 'astra_all' || usesAstraForAllTasks()) return [OAI_ASTRA];
   if (options.modelChain?.length) {
     const taskFallbacks = options.task
       ? getModelChainForTask(options.task, options.modelStack)
@@ -656,7 +692,7 @@ function annotateGenerationFailure(
   requestedChain: AiModelTarget[],
   fallbackAttempts: AiFallbackAttempt[],
 ): Error {
-  const attempted = [...fallbackAttempts].reverse().find((attempt) => attempt.reason !== 'provider_unconfigured');
+  const attempted = [...fallbackAttempts].reverse().find((attempt) => !['provider_unconfigured', 'budget_exhausted'].includes(attempt.reason));
   return Object.assign(failure, {
     requestedProvider: requestedChain[0]?.provider,
     requestedModel: requestedChain[0]?.model,
@@ -709,10 +745,24 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
     const responseProgress: GenerationResponseProgress | undefined = target.provider === 'openai' && OPENAI_GPT6_CAPABILITIES.has(normalizeOpenAiModelName(target.model))
       ? { responseId: null, providerModel: null, status: null, firstEventMs: null, firstOutputMs: null, lastEventMs: null, eventCount: 0 }
       : undefined;
-    const reservation = options.spendContext && (!IS_TEST_ENV || process.env.AI_BUDGET_TEST_ENFORCE === 'true') ? await reserveAiAttempt({ ...options.spendContext, task: options.task }, target,
-      Buffer.byteLength(JSON.stringify({ system: options.system, messages: getInputMessages(options), schema: options.jsonSchema }), 'utf8'),
-      target.provider === 'openai' ? getOpenAiOutputTokenLimit(options, target.model)
-        : target.model === ANTHROPIC_FABLE_MODEL ? Math.max(options.maxTokens, ANTHROPIC_FABLE_MIN_MAX_TOKENS) : options.maxTokens) : null;
+    let reservation: Awaited<ReturnType<typeof reserveAiAttempt>> = null;
+    if (options.spendContext && (!IS_TEST_ENV || process.env.AI_BUDGET_TEST_ENFORCE === 'true')) {
+      try {
+        reservation = await reserveAiAttempt({ ...options.spendContext, task: options.task }, target,
+          Buffer.byteLength(JSON.stringify({ system: options.system, messages: getInputMessages(options), schema: options.jsonSchema }), 'utf8'),
+          target.provider === 'openai' ? getOpenAiOutputTokenLimit(options, target.model)
+            : target.model === ANTHROPIC_FABLE_MODEL ? Math.max(options.maxTokens, ANTHROPIC_FABLE_MIN_MAX_TOKENS) : options.maxTokens);
+      } catch (error) {
+        // Admission failed before dispatch. A cheaper configured fallback may still fit.
+        if (!usesTournamentRouting() || !(error instanceof AiBudgetError) || error.code !== 'budget_exhausted'
+          || !modelChain.slice(index + 1).some(next => isProviderConfigured(next.provider))) throw error;
+        fallbackAttempts.push({ provider: target.provider, model: target.model, reason: 'budget_exhausted',
+          stopReason: null, statusCode: null, errorType: error.scope ?? null, inputTokens: null, outputTokens: null,
+          estimatedCostUsd: 0, durationMs: Date.now() - attemptStartedAt });
+        lastError = error;
+        continue;
+      }
+    }
     boundedAccount ||= reservation !== null;
     await updateAiAttempt(reservation, { state: 'dispatched' });
     // No SDK call has been made yet. Storage latency consumes the same deadline.
@@ -739,7 +789,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
       await updateAiAttempt(reservation, { state: observedUsd === null ? 'dispatched' : 'settled', observedUsd,
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, reasoningEffort: result.reasoningEffort, cachedInputTokens: result.cachedInputTokens, reasoningTokens: result.reasoningTokens, actualModel: result.providerModel || result.model,
         latencyMs: Date.now() - attemptStartedAt, reason: incomplete ? 'incomplete' : index ? 'fallback' : null,
-        ...(options.spendContext?.requestKey && !incomplete && result.text.trim() ? {recoveredResult:{...result,spendAttemptId:reservation?.id}} : {}) });
+        ...(options.spendContext?.requestKey && !incomplete && result.text.trim() ? {recoveredResult:{...result,spendAttemptId:reservation?.id, requestedProvider: requestedChain[0]?.provider, requestedModel: requestedChain[0]?.model, fallbackAttempts}} : {}) });
       if (!result.text.trim() || incomplete) {
         lastError = new Error(`${target.provider}:${target.model} returned ${incomplete ? 'incomplete' : 'empty'} text`);
         fallbackAttempts.push({

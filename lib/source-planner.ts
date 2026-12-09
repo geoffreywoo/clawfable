@@ -84,7 +84,7 @@ export interface SourcePlannerBriefEvidence {
 
 export interface SourcePlannerPlan {
   slots: SourcePlannerSlot[];
-  laneCounts: Record<ContentSourceLane, number>;
+  laneCounts: Record<Exclude<ContentSourceLane, 'banger_return'>, number>;
   acceptedTrends: EnrichedTrendingTopic[];
   rejectedTrends: EnrichedTrendingTopic[];
   topicSignals?: EnrichedTrendingTopic[];
@@ -219,7 +219,7 @@ export function isGeoffreyManufacturingMaterialsTopic(value: string): boolean {
   return /\b(?:rare earth|critical mineral|lithium|graphite|tungsten|rhenium|beryllium|magnet|metallurgy|grain-boundary|factory|manufactur|machine tool|metrology|industrial automation|qualification)\b/i.test(value);
 }
 
-const BASE_LANE_BUDGETS: Record<'safe' | 'balanced' | 'explore', Record<ContentSourceLane, number>> = {
+const BASE_LANE_BUDGETS: Record<'safe' | 'balanced' | 'explore', Record<Exclude<ContentSourceLane, 'banger_return'>, number>> = {
   safe: {
     manual_core_exploit: 0.55,
     trend_aligned_exploit: 0.25,
@@ -725,7 +725,7 @@ export function enrichTrendingTopics(
   });
 }
 
-function distributeLanes(counts: Record<ContentSourceLane, number>): ContentSourceLane[] {
+function distributeLanes(counts: Record<Exclude<ContentSourceLane, 'banger_return'>, number>): ContentSourceLane[] {
   const entries = (Object.entries(counts) as Array<[ContentSourceLane, number]>)
     .filter(([, count]) => count > 0)
     .sort((a, b) => b[1] - a[1]);
@@ -1087,7 +1087,7 @@ export function buildSourcePlannerPlan({
     ? baseBudgets.manual_core_exploit / nativeBudgetTotal
     : 0.75;
   const manualCoreSlots = Math.min(nativeSlots, Math.round(nativeSlots * manualPreference));
-  const laneCounts: Record<ContentSourceLane, number> = {
+  const laneCounts: Record<Exclude<ContentSourceLane, 'banger_return'>, number> = {
     manual_core_exploit: manualCoreSlots,
     trend_aligned_exploit: alignedQuota,
     trend_adjacent_explore: adjacentQuota,
@@ -1350,7 +1350,7 @@ export function buildSourcePlannerPlan({
     });
   }
 
-  const finalLaneCounts: Record<ContentSourceLane, number> = {
+  const finalLaneCounts: Record<Exclude<ContentSourceLane, 'banger_return'>, number> = {
     manual_core_exploit: 0,
     trend_aligned_exploit: 0,
     trend_adjacent_explore: 0,

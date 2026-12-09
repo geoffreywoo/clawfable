@@ -187,6 +187,7 @@ describe('manual style mirroring & geoffreywoo.com blog writing guide', () => {
     expect(context.writingGuide?.essayCount).toBeGreaterThanOrEqual(10);
     expect(context.voiceProfile.communicationStyle).toContain('## OPERATOR VOICE REFERENCE');
     expect(context.voiceProfile.communicationStyle).toContain('100% of strong manual posts open lowercase');
+    expect(context.voiceProfile.communicationStyle).not.toContain('speak directly in first person');
     expect(context.voiceProfile.communicationStyle).toContain('Avoid em-dashes and hashtags');
     expect(context.voiceProfile.communicationStyle).toContain('## LONG-FORM WRITING GUIDE');
 

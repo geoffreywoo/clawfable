@@ -50,6 +50,7 @@ export function buildEditLearningMetadata(original: string, edited: string, topi
 
 export interface ApprovedEditExample {
   signalId: string;
+  topic?: string;
   tweetId?: string;
   before: string;
   after: string;
@@ -66,31 +67,44 @@ export function recoverEditLearningSignals(signals: LearningSignal[], tweets: Tw
     const child = signal.tweetId ? byId.get(String(signal.tweetId)) : undefined;
     const parentId = signal.metadata?.parentTweetId || child?.parentTweetId;
     const parent = parentId ? byId.get(String(parentId)) : undefined;
-    if (!child || !parent || parent.pipelineVersion !== 'v2' || (child.editCount || 0) > 0) return signal;
-    if (typeof signal.metadata?.originalLength === 'number' && signal.metadata.originalLength !== parent.content.length) return signal;
-    if (typeof signal.metadata?.editedLength === 'number' && signal.metadata.editedLength !== child.content.length) return signal;
-    if (parent.content === child.content || parent.content.length > 4000 || child.content.length > 4000) return signal;
+    if (!child || !parent || child.agentId !== signal.agentId || parent.agentId !== child.agentId
+      || String(child.parentTweetId) !== String(parent.id) || parent.pipelineVersion !== 'v2') return signal;
+    const editedInPlace = (child.editCount || 0) > 0;
+    // At child creation the after-state is the child's original copy. Later
+    // queue/post signals describe its subsequent edits in place.
+    const creationPair = Boolean(signal.metadata?.parentTweetId) || !editedInPlace;
+    const before = creationPair ? parent.content : child.originalContent;
+    const after = creationPair && editedInPlace ? child.originalContent : child.content;
+    if (!creationPair && !(Date.parse(child.lastEditedAt || '') <= Date.parse(signal.createdAt))) return signal;
+    if (!before || !after || before === after || before.length > 4000 || after.length > 4000) return signal;
+    if (typeof signal.metadata?.originalLength === 'number' && signal.metadata.originalLength !== before.length) return signal;
+    if (typeof signal.metadata?.editedLength === 'number' && signal.metadata.editedLength !== after.length) return signal;
     return { ...signal, metadata: { ...signal.metadata,
-      ...buildEditLearningMetadata(parent.content, child.content, child.topic || undefined),
-      acceptedEdit: child.status === 'queued' || child.status === 'posted',
-      parentTweetId: parent.id, editPairRecovered: true, editPairRecoverySource: 'immutable_parent_child',
+      ...buildEditLearningMetadata(before, after, child.topic || undefined),
+      acceptedEdit: signal.metadata?.acceptedEdit !== false && (child.status === 'queued' || child.status === 'posted'),
+      parentTweetId: parent.id, editPairRecovered: true, editPairRecoverySource: creationPair ? 'immutable_parent_child' : 'accepted_in_place_edit',
     } };
   });
   const signaledChildren = new Set(signals.filter((signal) => ['edited_before_queue', 'edited_before_post'].includes(signal.signalType))
     .map((signal) => String(signal.tweetId)));
   for (const child of tweets) {
     if (!child.parentTweetId || child.contentProvenance !== 'operator_written' || signaledChildren.has(String(child.id))) continue;
-    if ((child.editCount || 0) > 0 || (child.status !== 'queued' && child.status !== 'posted')) continue;
+    if (child.status !== 'queued' && child.status !== 'posted') continue;
     const parent = byId.get(String(child.parentTweetId));
-    if (!parent || parent.pipelineVersion !== 'v2' || parent.content === child.content
-      || parent.content.length > 4000 || child.content.length > 4000) continue;
-    const summary = summarizeEditDelta(parent.content, child.content);
-    recovered.push({ id: `derived-edit:${parent.id}:${child.id}`, agentId: child.agentId, tweetId: child.id,
-      signalType: child.status === 'queued' ? 'edited_before_queue' : 'edited_before_post', surface: 'queue',
-      rewardDelta: summary.rewardDelta, createdAt: child.createdAt, reason: summary.summary,
-      metadata: { ...buildEditLearningMetadata(parent.content, child.content, child.topic || undefined),
-        parentTweetId: parent.id, editPairRecovered: true, editPairRecoverySource: 'immutable_parent_child' },
-    });
+    if (!parent || parent.agentId !== child.agentId || parent.pipelineVersion !== 'v2') continue;
+    const firstCopy = (child.editCount || 0) > 0 ? child.originalContent : child.content;
+    const pairs = [{ before: parent.content, after: firstCopy, at: child.createdAt, source: 'immutable_parent_child' }];
+    if (firstCopy && child.lastEditedAt && Date.parse(child.lastEditedAt) >= Date.parse(child.createdAt))
+      pairs.push({ before: firstCopy, after: child.content, at: child.lastEditedAt, source: 'accepted_in_place_edit' });
+    for (const { before, after, at, source } of pairs) {
+      if (!before || !after || before === after || before.length > 4000 || after.length > 4000) continue;
+      const summary = summarizeEditDelta(before, after);
+      recovered.push({ id: `derived-edit:${parent.id}:${child.id}${source === 'accepted_in_place_edit' ? ':latest' : ''}`,
+        agentId: child.agentId, tweetId: child.id, signalType: child.status === 'queued' ? 'edited_before_queue' : 'edited_before_post',
+        surface: 'queue', rewardDelta: summary.rewardDelta, createdAt: at, reason: summary.summary,
+        metadata: { ...buildEditLearningMetadata(before, after, child.topic || undefined),
+          parentTweetId: parent.id, editPairRecovered: true, editPairRecoverySource: source } });
+    }
   }
   return recovered;
 }
@@ -107,7 +121,9 @@ export function selectApprovedEditExamples(signals: LearningSignal[], topic?: st
     after: typeof signal.metadata?.editedDraft === 'string' ? signal.metadata.editedDraft.trim() : '',
   });
   const candidates = currentSignals.flatMap((signal) => {
-    if (!editTypes.has(signal.signalType) || signal.inferred || signal.metadata?.acceptedEdit === false) return [];
+    if (!editTypes.has(signal.signalType) || signal.inferred || signal.metadata?.acceptedEdit === false
+      || signal.metadata?.evaluationOnly === true || signal.metadata?.reservedForEvaluation === true
+      || signal.metadata?.holdout === true || signal.metadata?.experimentHoldout === true) return [];
     const { before, after } = pair(signal);
     // Preserve a whole correction within the existing queue/post input bound.
     // A partially copied after-state teaches the wrong writing decision.
@@ -133,7 +149,7 @@ export function selectApprovedEditExamples(signals: LearningSignal[], topic?: st
     // Transferable lesson matches dominate recency. Prefer cross-topic examples
     // when relevance is close so calibration does not become premise copying.
     const score = relevance + (1 / (1 + ageDays / 14)) + (crossTopic ? 0.15 : 0);
-    return [{ signalId: signal.id, tweetId: signal.tweetId, before, after, lesson, createdAt: signal.createdAt, score }];
+    return [{ signalId: signal.id, ...(sourceTopic ? { topic: sourceTopic } : {}), tweetId: signal.tweetId, before, after, lesson, createdAt: signal.createdAt, score }];
   }).sort((a, b) => b.score - a.score || Date.parse(b.createdAt) - Date.parse(a.createdAt));
   const seen = new Set<string>();
   const selected: ApprovedEditExample[] = [];

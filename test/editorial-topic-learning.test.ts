@@ -150,14 +150,14 @@ describe('mature topic outcome learning', () => {
     const tweets = Array.from({ length: 30 }, (_, index) => original(index, index < 2 ? 'robotics' : 'markets'));
     const result = build({ tweets, performance: tweets.map((tweet, index) => measurement(tweet, index < 2 ? 100_000 : 0)) });
     const winner = editorialTopicOutcomePriorFor(result, ' ROBOTICS ')!;
-    expect(winner.adjustment).toBe(.12);
+    expect(winner.adjustment).toBe(.25);
     expect(editorialTopicOutcomePriorFor(result, 'robotics', true)).toMatchObject({ adjustment: 0, positiveBoostSuppressed: 'recently_committed' });
     const negative = editorialTopicOutcomePriorFor(result, 'markets', true)!;
     expect(negative.adjustment).toBeLessThan(0);
-    expect(negative.adjustment).toBeGreaterThanOrEqual(-.12);
+    expect(negative.adjustment).toBeGreaterThanOrEqual(-.25);
     expect(editorialTopicOutcomePriorFor(result, 'robotics builders')).toBeUndefined();
     expect(editorialTopicOutcomePriorFor(result, 'Independent authored observation')).toBeUndefined();
-    expect(result.topics[0].adjustment).toBe(.12); // applying a suppression never mutates frozen evidence
+    expect(result.topics[0].adjustment).toBe(.25); // applying a suppression never mutates frozen evidence
   });
 });
 

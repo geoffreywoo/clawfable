@@ -44,6 +44,11 @@ function finite(value: unknown): number {
   return Number.isFinite(numeric) ? Math.max(0, numeric) : 0;
 }
 
+export function spreadPercentile(values: number[], percentile: number): number {
+  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+  return sorted[Math.max(0, Math.ceil(percentile * sorted.length) - 1)] ?? 0;
+}
+
 export function median(values: number[], fallback: number): number {
   const sorted = values.filter(Number.isFinite).sort((left, right) => left - right);
   if (sorted.length === 0) return fallback;
@@ -143,10 +148,10 @@ export function endorsementGatedSpreadEngagement(
     : Math.min(quality.replies, Math.max(2, endorsementSupport * 1.5));
   return Number((
     quality.likes
-    + (quality.retweets * 3)
+    + (quality.retweets * 4)
     + (cappedReplies * 2 * quality.endorsementGate)
-    + (quality.quotes * 5 * (1 - quality.ratioRisk))
-    + (quality.bookmarks * 4)
+    + (quality.quotes * 6 * (1 - quality.ratioRisk))
+    + (quality.bookmarks * 5)
   ).toFixed(3));
 }
 

@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { Tweet, TweetPerformance, TweetStatus } from './types';
 import { significantResearchTokens } from './research-utils';
-import { collapsePerformanceSnapshots } from './performance-history';
-import { buildPerformanceSignalBaseline, computeRelativeSpreadSignal, isMaturePerformance } from './performance-signals';
+import { latestMatureMeasurements, verifiedHumanOriginal, buildHumanBaseline, reachesBreakoutPercentile } from './human-spread';
+import { buildPerformanceSignalBaseline, endorsementGatedSpreadEngagement, computeRelativeSpreadSignal, isMaturePerformance } from './performance-signals';
 
 export const ORIGINAL_REPETITION_POLICY_VERSION = 'original-repetition-2026-10-22-v1';
 
@@ -60,7 +60,9 @@ export interface OriginalViralEvidence {
   viralLikesThreshold: number;
   measuredRelativeSpread: number;
   metricCoverage: number;
-  criterion: 'mature_likes_breakout' | 'mature_relative_spread';
+  amplification?: number;
+  humanP90?: number;
+  criterion: 'mature_likes_breakout' | 'mature_relative_spread' | 'human_p90_breakout';
 }
 
 interface RepetitionFamily {
@@ -87,6 +89,7 @@ export interface OriginalRepetitionComparator {
 export type OriginalRepetitionComparedPost = Omit<OriginalRepetitionComparator, 'content'>;
 
 interface OriginalRepetitionHistory {
+  includesExternalOriginals?: true;
   viralLikesThreshold: number;
   originalCount: number;
   queuedCount: number;
@@ -148,6 +151,11 @@ const count = (value: unknown): value is number => nonnegative(value) && Number.
 const unique = (values: string[]) => [...new Set(values)];
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 const normalizedCopy = (value: string) => value.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+
+export function matchesOriginalCopy(context: OriginalRepetitionContext, content: string): boolean {
+  const normalized = normalizedCopy(content);
+  return context.comparators.some(post => normalizedCopy(post.content) === normalized);
+}
 
 function comparedPost(comparator: OriginalRepetitionComparator): OriginalRepetitionComparedPost {
   const { content: _content, ...post } = comparator;
@@ -214,6 +222,8 @@ function isValidComparedPost(post: OriginalRepetitionComparedPost): boolean {
       && (evidence.bookmarks === undefined || nonnegative(evidence.bookmarks))
       && (evidence.criterion === 'mature_likes_breakout'
         ? evidence.likes >= Math.max(evidence.viralLikesThreshold, POLICY.minimumViralLikes, evidence.baselineLikes * POLICY.viralLikesMultiple)
+        : evidence.criterion === 'human_p90_breakout' ? nonnegative(evidence.amplification) && nonnegative(evidence.humanP90)
+          && reachesBreakoutPercentile(evidence.amplification, evidence.humanP90)
         : evidence.criterion === 'mature_relative_spread' && evidence.measuredRelativeSpread >= POLICY.minimumRelativeSpreadScore)))
     && (!post.reuseEligible || (post.status === 'posted' && Boolean(evidence) && post.family.latestPostStatus === 'posted' && post.family.queuedTweetIds.length === 0
       && same(post.eligibilityReasons, ['mature_viral_proof_and_spacing_met'])
@@ -280,15 +290,31 @@ function published(tweet: Tweet, now: number): boolean {
     && Number.isFinite(date(tweet.postedAt)) && date(tweet.postedAt) <= now;
 }
 
+/** Read-only public originals without an internal Tweet. Local lifecycle rows always win a join. */
+export function unionHumanOriginals(tweets: Tweet[], measured: TweetPerformance[], agentId?: string): Tweet[] {
+  const linked = new Set(tweets.map(tweet => tweet.xTweetId));
+  const rows = [...tweets];
+  for (const entry of measured) {
+    if (linked.has(entry.xTweetId) || entry.tweetId || !verifiedHumanOriginal(entry)
+      || entry.agentId && agentId && entry.agentId !== agentId) continue;
+    rows.push({ id: `timeline:${entry.xTweetId}`, agentId: agentId || entry.agentId || '', xTweetId: entry.xTweetId,
+      content: entry.content, type: 'original', status: 'posted', topic: entry.topic, format: entry.format,
+      createdAt: entry.postedAt, postedAt: entry.postedAt } as Tweet);
+    linked.add(entry.xTweetId);
+  }
+  return rows;
+}
+
 function buildFamilies(rows: Tweet[]): Map<string, Set<string>> {
   const edges = new Map(rows.map(tweet => [tweet.id, new Set([tweet.id])]));
   for (const tweet of rows) {
     const proof = storedProof(tweet as Tweet & Record<string, unknown>);
-    if (proof?.assessment.verdict !== 'repeat') continue;
-    for (const post of proof.matchedPosts) {
-      if (!edges.has(post.tweetId)) edges.set(post.tweetId, new Set([post.tweetId]));
-      edges.get(tweet.id)!.add(post.tweetId);
-      edges.get(post.tweetId)!.add(tweet.id);
+    const matches = new Set(proof?.assessment.verdict === 'repeat' ? proof.matchedPosts.map(post => post.tweetId) : []);
+    if (tweet.priorWinningPostId) matches.add(tweet.priorWinningPostId);
+    for (const tweetId of matches) {
+      if (!edges.has(tweetId)) edges.set(tweetId, new Set([tweetId]));
+      edges.get(tweet.id)!.add(tweetId);
+      edges.get(tweetId)!.add(tweet.id);
     }
   }
   const result = new Map<string, Set<string>>();
@@ -306,14 +332,29 @@ function buildFamilies(rows: Tweet[]): Map<string, Set<string>> {
   return result;
 }
 
-function familyState(id: string, rows: Tweet[], families: Map<string, Set<string>>, now: number): RepetitionFamily {
-  const members = families.get(id) || new Set([id]);
-  const familyRows = rows.filter(tweet => members.has(tweet.id));
-  const latest = familyRows.filter(tweet => published(tweet, now)).sort((a, b) => date(b.postedAt) - date(a.postedAt))[0];
-  const latestAt = latest?.postedAt || null;
-  return { tweetIds: [...members].sort(), latestPostedAt: latestAt, latestPostStatus: latest ? latest.status as 'posted' | 'deleted_from_x' : null,
-    interveningOriginals: latestAt ? rows.filter(tweet => published(tweet, now) && date(tweet.postedAt) > date(latestAt) && !members.has(tweet.id)).length : 0,
-    queuedTweetIds: familyRows.filter(tweet => tweet.status === 'queued').map(tweet => tweet.id).sort() };
+/** Every original strictly newer than a family's latest publication is outside that family. */
+function indexFamilyStates(rows: Tweet[], publishedRows: Tweet[]): Map<string, RepetitionFamily> {
+  const newerCount = new Map<number, number>();
+  publishedRows.forEach((row, index) => {
+    const at = date(row.postedAt);
+    if (!newerCount.has(at)) newerCount.set(at, index);
+  });
+  const byId = new Map(rows.map(row => [row.id, row]));
+  const states = new Map<string, RepetitionFamily>();
+  const publishedIds = new Set(publishedRows.map(row => row.id));
+  for (const members of new Set(buildFamilies(rows).values())) {
+    const family = [...members].flatMap(id => byId.get(id) || []);
+    const latest = family.filter(row => publishedIds.has(row.id)).sort((a, b) =>
+      date(b.postedAt) - date(a.postedAt) || Number(b.status === 'deleted_from_x') - Number(a.status === 'deleted_from_x'))[0];
+    const state: RepetitionFamily = {
+      tweetIds: [...members].sort(), latestPostedAt: latest?.postedAt || null,
+      latestPostStatus: latest ? latest.status as 'posted' | 'deleted_from_x' : null,
+      interveningOriginals: latest ? newerCount.get(date(latest.postedAt))! : 0,
+      queuedTweetIds: family.filter(row => row.status === 'queued').map(row => row.id).sort(),
+    };
+    for (const id of members) states.set(id, state);
+  }
+  return states;
 }
 
 function validPerformance(row: TweetPerformance, now: number): boolean {
@@ -325,34 +366,43 @@ function validPerformance(row: TweetPerformance, now: number): boolean {
 }
 
 export function buildOriginalRepetitionContext(input: {
-  tweets: Tweet[]; performance: TweetPerformance[]; query: string; now?: number; viralLikesThreshold?: number;
+  tweets: Tweet[]; performance: TweetPerformance[]; query: string; now?: number; agentId?: string; viralLikesThreshold?: number;
+  priorWinningPostId?: string | null;
+  preferReturn?: (comparator: OriginalRepetitionComparator) => boolean;
 }): OriginalRepetitionContext {
   const now = input.now ?? Date.now();
   if (!Number.isFinite(now) || typeof input.query !== 'string') throw new Error('original_repetition_invalid_input');
   const viralLikesThreshold = nonnegative(input.viralLikesThreshold) && input.viralLikesThreshold > 0
     ? input.viralLikesThreshold : POLICY.fallbackViralLikesThreshold;
-  const rows = originalRows(input.tweets), families = buildFamilies(rows);
-  const ownerIds = new Set(rows.map(row => row.agentId).filter(Boolean));
+  const local = originalRows(input.tweets);
+  const ownerIds = new Set(local.map(row => row.agentId).filter(Boolean));
+  if (input.agentId) ownerIds.add(input.agentId);
+  if (!ownerIds.size) for (const row of input.performance) if (row.agentId) ownerIds.add(row.agentId);
   if (ownerIds.size > 1) throw new Error('original_repetition_account_mismatch');
   const ownerId = [...ownerIds][0];
-  // Filter before collapse: an early projected viral flag cannot mature by merge.
-  const measured = collapsePerformanceSnapshots(input.performance.filter(row => validPerformance(row, now)
-    && (!(row as TweetPerformance & { agentId?: string }).agentId || (row as TweetPerformance & { agentId?: string }).agentId === ownerId)));
-  const baseline = buildPerformanceSignalBaseline(measured);
+  const measured = latestMatureMeasurements(input.performance.filter(row => validPerformance(row, now)
+    && (!row.agentId || row.agentId === ownerId)), now);
+  const measuredById = new Map(measured.map(row => [row.xTweetId, row]));
+  const rows = originalRows(unionHumanOriginals(input.tweets, measured, ownerId));
+  const human = buildHumanBaseline(measured, now);
+  const baseline = human.sampleCount >= POLICY.minimumMatureBaselinePosts ? human : buildPerformanceSignalBaseline(measured);
   const publishedRows = rows.filter(tweet => published(tweet, now)).sort((a, b) => date(b.postedAt) - date(a.postedAt) || a.id.localeCompare(b.id));
-  const queuedReturnIds = rows.filter(tweet => tweet.status === 'queued' && storedProof(tweet as Tweet & Record<string, unknown>)?.assessment.verdict === 'repeat').map(tweet => tweet.id).sort();
+  const familyStates = indexFamilyStates(rows, publishedRows);
+  const queuedReturnIds = rows.filter(tweet => tweet.status === 'queued' && (tweet.priorWinningPostId || storedProof(tweet as Tweet & Record<string, unknown>)?.assessment.verdict === 'repeat')).map(tweet => tweet.id).sort();
   const recentOriginals = publishedRows.slice(0, POLICY.maximumReturnsPerPosts - 1).map(tweet => ({
-    tweetId: tweet.id, postedAt: tweet.postedAt!, returning: storedProof(tweet as Tweet & Record<string, unknown>)?.assessment.verdict === 'repeat',
+    tweetId: tweet.id, postedAt: tweet.postedAt!, returning: Boolean(tweet.priorWinningPostId) || storedProof(tweet as Tweet & Record<string, unknown>)?.assessment.verdict === 'repeat',
   }));
   const comparators = rows.map((tweet): OriginalRepetitionComparator => {
-    const family = familyState(tweet.id, rows, families, now);
-    const metric = measured.find(entry => entry.xTweetId === tweet.xTweetId && entry.content === tweet.content
-      && (!entry.tweetId || entry.tweetId === tweet.id)
-      && Number.isFinite(date(tweet.postedAt)) && Math.abs(date(entry.postedAt) - date(tweet.postedAt)) <= 2000);
+    const family = familyStates.get(tweet.id)!;
+    const entry = measuredById.get(tweet.xTweetId || '');
+    const metric = entry && entry.content === tweet.content && (!entry.tweetId || entry.tweetId === tweet.id)
+      && Math.abs(date(entry.postedAt) - date(tweet.postedAt)) <= 2000 ? entry : undefined;
+    const amplification = metric ? endorsementGatedSpreadEngagement(metric, human) : 0;
+    const humanBreakout = human.sampleCount >= POLICY.minimumMatureBaselinePosts && reachesBreakoutPercentile(amplification, human.p90);
     const spread = metric ? computeRelativeSpreadSignal(metric, baseline) : null;
     const likesBreakout = metric && metric.likes >= Math.max(viralLikesThreshold, POLICY.minimumViralLikes, baseline.likes * POLICY.viralLikesMultiple);
     const proven = metric && baseline.sampleCount >= POLICY.minimumMatureBaselinePosts && !spread.projectedTo24Hours
-      && (likesBreakout || spread.score >= POLICY.minimumRelativeSpreadScore);
+      && (likesBreakout || humanBreakout || spread.score >= POLICY.minimumRelativeSpreadScore);
     const reasons: string[] = [];
     if (tweet.status !== 'posted' || !published(tweet, now)) reasons.push(tweet.status === 'queued' ? 'queued_take_reserved' : tweet.status === 'deleted_from_x' ? 'deleted_post_not_reusable' : 'publication_time_unavailable');
     if (!proven) reasons.push('mature_viral_evidence_unavailable');
@@ -367,7 +417,8 @@ export function buildOriginalRepetitionContext(input: {
       likes: metric.likes, retweets: metric.retweets, replies: metric.replies, impressions: metric.impressions,
       ...(metric.quotes === undefined ? {} : { quotes: metric.quotes }), ...(metric.bookmarks === undefined ? {} : { bookmarks: metric.bookmarks }),
       baselineLikes: baseline.likes, baselinePosts: baseline.sampleCount, viralLikesThreshold, measuredRelativeSpread: spread.score,
-      metricCoverage: spread.metricCoverage, criterion: likesBreakout ? 'mature_likes_breakout' : 'mature_relative_spread',
+      amplification, ...(humanBreakout ? { humanP90: human.p90 } : {}),
+      metricCoverage: spread.metricCoverage, criterion: humanBreakout && !likesBreakout ? 'human_p90_breakout' : likesBreakout ? 'mature_likes_breakout' : 'mature_relative_spread',
     } : undefined;
     return { tweetId: tweet.id, ...(tweet.xTweetId ? { xTweetId: tweet.xTweetId } : {}), content: tweet.content,
       contentHash: hash(tweet.content), status: tweet.status, postedAt: Number.isFinite(date(tweet.postedAt)) ? tweet.postedAt! : null,
@@ -411,17 +462,24 @@ export function buildOriginalRepetitionContext(input: {
     + 1 / (RETRIEVAL_RANK_OFFSET + recencyRank.get(row.tweetId)!);
   const positive = relevant.filter(row => scores.get(row.tweetId)! > 0);
   const balanced = [...positive].sort((a, b) => retrievalScore(b) - retrievalScore(a) || lexicalRank.get(a.tweetId)! - lexicalRank.get(b.tweetId)!);
-  const winners = relevant.filter(row => row.reuseEligible).slice(0, 4);
+  const reusable = relevant.filter(row => row.reuseEligible);
+  const preferred = new Set(input.preferReturn ? reusable.filter(input.preferReturn) : []);
+  const winners = reusable.sort((a, b) =>
+    Number(b.tweetId === input.priorWinningPostId) - Number(a.tweetId === input.priorWinningPostId)
+    || Number(preferred.has(b)) - Number(preferred.has(a))
+    || Number(b.viralEvidence?.criterion !== 'mature_relative_spread') - Number(a.viralEvidence?.criterion !== 'mature_relative_spread')
+    || (b.viralEvidence?.amplification || 0) - (a.viralEvidence?.amplification || 0)).slice(0, 4);
   // Protect recent published takes before queue/deletion recency or lexical
   // hits consume the bounded context. Retain the strongest lexical hits, then
   // balance positive matches with recency so paraphrased recent history still
   // competes for the remaining slots. These ranks only retrieve comparisons;
   // they never decide repetition or eligibility. Full-copy/size limits apply.
-  const candidates = [...recentPublished, ...recent.slice(0, 2), ...positive.slice(0, STRONG_LEXICAL_COMPARATOR_LIMIT), ...balanced, ...winners, ...relevant];
+  const candidates = [...winners, ...recentPublished, ...recent.slice(0, 2), ...positive.slice(0, STRONG_LEXICAL_COMPARATOR_LIMIT), ...balanced, ...relevant];
   const context: OriginalRepetitionContext = {
     version: ORIGINAL_REPETITION_POLICY_VERSION, observedAt: new Date(now).toISOString(), queryHash: hash(input.query), policy: { ...POLICY },
     history: { viralLikesThreshold, originalCount: publishedRows.length, queuedCount: rows.filter(row => row.status === 'queued').length,
       deletedCount: rows.filter(row => row.status === 'deleted_from_x').length, recentOriginals, queuedReturnIds,
+      ...(rows.some(row => row.id.startsWith('timeline:')) ? { includesExternalOriginals: true as const } : {}),
       omittedOversizePosts: comparators.length - eligible.length, omittedComparatorCount: eligible.length }, comparators: [],
   };
   for (const row of candidates) {
@@ -461,15 +519,27 @@ export function assessOriginalRepetition(input: {
   return { proof, issue };
 }
 
+/** A proactive brief must carry its chosen winner all the way through admission and dispatch. */
+export function hasRequiredReturnProof(candidate: Pick<Tweet, 'sourceLane' | 'priorWinningPostId'>,
+  proof?: OriginalRepetitionProof | null): boolean {
+  if (candidate.sourceLane !== 'banger_return' && !candidate.priorWinningPostId) return true;
+  return !!candidate.priorWinningPostId && proof?.assessment.verdict === 'repeat'
+    && proof.matchedPosts.some(post => post.tweetId === candidate.priorWinningPostId
+      && isProactiveReturnWinner(post, date(proof.observedAt)));
+}
+
 /** Recheck an approved return against live publication lineage without buying another judgment. */
-export function getOriginalRepetitionPublishIssue(candidate: {
+export function getOriginalRepetitionPublishIssue(candidate: Pick<Tweet, 'sourceLane' | 'priorWinningPostId'> & {
   id?: string; content: string; assessmentReceipt?: Tweet['assessmentReceipt'];
 }, history: Tweet[], now = Date.now()): string | null {
   // Releases do not invalidate already paid legacy queue entries retroactively.
   // New-policy receipt creation is responsible for requiring a new proof.
-  if (storedProofValue(candidate as typeof candidate & Record<string, unknown>) === undefined) return null;
+  if (storedProofValue(candidate as typeof candidate & Record<string, unknown>) === undefined)
+    return hasRequiredReturnProof(candidate) ? null : 'Spaced return requires a proof bound to its prior original.';
   const proof = storedProof(candidate as typeof candidate & Record<string, unknown>);
   if (!proof || proof.contentHash !== hash(candidate.content)) return 'Original take comparison is missing, changed or not approved.';
+  if (!hasRequiredReturnProof(candidate, proof))
+    return 'Spaced return requires a proven mature winner with the required spacing.';
   if (!Number.isFinite(now) || date(proof.observedAt) > now) return 'Original take comparison has an invalid observation time.';
   const matchingQueueIds = history.filter(tweet => tweet.status === 'queued' && tweet.content === candidate.content
     && same(storedProof(tweet as Tweet & Record<string, unknown>), proof)).map(tweet => tweet.id);
@@ -478,10 +548,11 @@ export function getOriginalRepetitionPublishIssue(candidate: {
   const normalizedCandidate = normalizedCopy(candidate.content);
   if (rows.some(tweet => normalizedCopy(tweet.content) === normalizedCandidate)) return 'Exact previous copy cannot be republished through a returning-take exception.';
   if (proof.assessment.verdict !== 'repeat') return null;
-  const families = buildFamilies(rows), recent = rows.filter(tweet => published(tweet, now))
-    .sort((a, b) => date(b.postedAt) - date(a.postedAt)).slice(0, POLICY.maximumReturnsPerPosts - 1);
-  if (recent.some(tweet => storedProof(tweet as Tweet & Record<string, unknown>)?.assessment.verdict === 'repeat')
-    || rows.some(tweet => tweet.status === 'queued' && storedProof(tweet as Tweet & Record<string, unknown>)?.assessment.verdict === 'repeat')) {
+  const publishedRows = rows.filter(tweet => published(tweet, now)).sort((a, b) => date(b.postedAt) - date(a.postedAt) || a.id.localeCompare(b.id));
+  const familyStates = indexFamilyStates(rows, publishedRows);
+  const recent = publishedRows.slice(0, POLICY.maximumReturnsPerPosts - 1);
+  if (recent.some(tweet => Boolean(tweet.priorWinningPostId) || storedProof(tweet as Tweet & Record<string, unknown>)?.assessment.verdict === 'repeat')
+    || rows.some(tweet => tweet.status === 'queued' && (tweet.priorWinningPostId || storedProof(tweet as Tweet & Record<string, unknown>)?.assessment.verdict === 'repeat'))) {
     return 'Another returning take occupies the one-in-ten return allowance.';
   }
   for (const match of proof.matchedPosts) {
@@ -489,11 +560,16 @@ export function getOriginalRepetitionPublishIssue(candidate: {
     if (!previous || hash(previous.content) !== match.contentHash || previous.status !== 'posted' || !published(previous, now)) {
       return 'The matched original is missing, changed, deleted or no longer an eligible published post.';
     }
-    const family = familyState(previous.id, rows, families, now);
+    const family = familyStates.get(previous.id)!;
     if (family.latestPostStatus === 'deleted_from_x') return 'The latest returning take was deleted; it cannot authorize another return.';
     if (family.queuedTweetIds.length || !family.latestPostedAt
-      || now - date(family.latestPostedAt) < POLICY.minimumDaysBetweenReturns * 24 * 60 * 60 * 1000
+      || now - date(family.latestPostedAt) < (candidate.priorWinningPostId ? 21 : POLICY.minimumDaysBetweenReturns) * 24 * 60 * 60 * 1000
       || family.interveningOriginals < POLICY.minimumInterveningOriginals) return 'The returning take no longer clears live spacing or queue reservation.';
   }
   return null;
+}
+
+export function isProactiveReturnWinner(post: OriginalRepetitionComparedPost, now: number): boolean {
+  return post.reuseEligible && !!post.viralEvidence && post.viralEvidence.criterion !== 'mature_relative_spread'
+    && now - date(post.family.latestPostedAt) >= 21 * 86_400_000;
 }

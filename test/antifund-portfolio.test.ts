@@ -3,6 +3,9 @@ import { describe, expect, it } from 'vitest';
 import {
   ANTIFUND_AUTONOMOUS_PROMOTION_COMPANIES,
   ANTIFUND_PORTFOLIO_COMPANIES,
+  ANTIFUND_PORTFOLIO_SNAPSHOT_VERSION,
+  ANTIFUND_AUTONOMOUS_PROMOTION_COMPANY_IDS,
+  ANTIFUND_PROMOTION_EXCLUDED_COMPANY_IDS,
   ANTIFUND_PORTFOLIO_POLICY_VERSION,
   ANTIFUND_PORTFOLIO_CONVICTION_DETECTOR_VERSION,
   ANTIFUND_PORTFOLIO_PROMOTION_POLICY_VERSION,
@@ -25,7 +28,7 @@ import {
 
 describe('Anti Fund portfolio generation policy', () => {
   it('keeps the official portfolio broad and marks sports-adjacent companies for a narrower business rule', () => {
-    expect(ANTIFUND_PORTFOLIO_COMPANIES).toHaveLength(51);
+    expect(ANTIFUND_PORTFOLIO_COMPANIES).toHaveLength(57);
     expect(ANTIFUND_PROMOTION_COMPANIES).toHaveLength(17);
     expect(ANTIFUND_PROMOTION_COMPANIES.map((company) => company.name)).toEqual([
       'OpenAI',
@@ -242,7 +245,7 @@ describe('Anti Fund portfolio generation policy', () => {
       'portfolio_context_policy_stale',
       'portfolio_context_canonical_mismatch',
     ]));
-    expect(getAntiFundPortfolioContextIssues(canonical, new Date('2026-11-20T00:00:00.000Z'))).toContain(
+    expect(getAntiFundPortfolioContextIssues(canonical, new Date(ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT))).toContain(
       'portfolio_context_snapshot_expired',
     );
     expect(resolveAntiFundPortfolioContext(
@@ -344,8 +347,39 @@ describe('Anti Fund portfolio generation policy', () => {
   });
 
   it('tracks portfolio snapshot expiration before and at the expiry boundary', () => {
-    expect(isAntiFundPortfolioSnapshotExpired(Date.parse('2026-11-18T23:59:59.000Z'))).toBe(false);
+    expect(isAntiFundPortfolioSnapshotExpired(Date.parse('2027-03-07T23:59:59.999Z'))).toBe(false);
     expect(isAntiFundPortfolioSnapshotExpired(Date.parse(ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT))).toBe(true);
-    expect(isAntiFundPortfolioSnapshotExpired(Date.parse('2026-12-01T00:00:00.000Z'))).toBe(true);
+    expect(isAntiFundPortfolioSnapshotExpired(Date.parse('2026-12-08T00:00:00.000Z'))).toBe(false);
+    expect(Date.parse(ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT) - Date.parse('2026-12-08T00:00:00Z')).toBe(90 * 86_400_000);
   });
+});
+
+it('binds the refreshed registry dates without widening standing promotion', () => {
+  expect(ANTIFUND_PORTFOLIO_SNAPSHOT_VERSION).toBe('antifund-portfolio-2026-12-08');
+  expect(ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT).toBe('2027-03-08T00:00:00.000Z');
+  expect(ANTIFUND_AUTONOMOUS_PROMOTION_COMPANY_IDS).toEqual(['openai', 'cognition']);
+  expect(ANTIFUND_PROMOTION_EXCLUDED_COMPANY_IDS).toEqual(['natural']);
+});
+
+it('matches the additions, removals and identifiers on the December public portfolio', () => {
+  const additions = [
+    ['Cathedral', 'https://cathedral.com/'], ['The Boring Company', 'https://www.boringcompany.com/'],
+    ['Tachyon', 'https://www.tachyonindustrial.com/'], ['Manifest OS', 'https://manifestos.com/'],
+    ['Whop', 'https://whop.com/'], ['Liquid', 'https://www.liquid.trade/'], ['Entropy', 'https://x.com/entropyio'],
+    ['Catalyst', 'https://catalyst.app/'], ['Healthier Intelligence', 'https://www.healthier.inc/'],
+  ];
+  for (const [i, [name, url]] of additions.entries()) {
+    const company = ANTIFUND_PORTFOLIO_COMPANIES.find(row => row.name === name);
+    expect(company).toMatchObject({ url, promotionTier: 'standard',
+      category: i < 3 ? 'ai_infrastructure_national_resilience' : 'software_finance_applied_ai' });
+    expect(findSingleAntiFundPortfolioCompany(url)?.name).toBe(name);
+  }
+  for (const removed of ['Cluely', 'Creed', 'Passes']) {
+    expect(ANTIFUND_PORTFOLIO_COMPANIES.some(row => row.name === removed)).toBe(false);
+  }
+  for (const [alias, name] of [['Boring Company', 'The Boring Company'], ['Tachyon Industrial', 'Tachyon'], ['Liquid Trade', 'Liquid']]) {
+    expect(findSingleAntiFundPortfolioCompany(alias)?.name).toBe(name);
+  }
+  expect(findOfficialAntiFundPortfolioPublisher('@entropyio')?.name).toBe('Entropy');
+  expect(findAntiFundPortfolioCompanies('Liquid cooling is a catalyst for entropy. https://x.com/someone')).toEqual([]);
 });

@@ -76,6 +76,11 @@ const baseSettings = {
 } as any;
 
 const healthyQueue = {
+  coveredSlots: 4,
+  uncoveredSlots: 0,
+  refillableSlots: 0,
+  beyondFreshHorizonUncoveredSlots: 0,
+  expiringBeforeSlotIds: [],
   queueDepth: 8,
   activeQueueDepth: 8,
   postableQueueDepth: 4,
@@ -129,11 +134,33 @@ afterEach(() => {
 });
 
 describe('autopilot health watchdog', () => {
+  it('reports slot coverage and refills a partial reserve while the next slot is still covered', async () => {
+    mocks.getPostLog.mockResolvedValue([]);
+    const settings = { ...baseSettings, lastPostedAt: new Date().toISOString(), minQueueSize: 3 };
+    mocks.inspectAutopilotQueue.mockResolvedValue({ ...healthyQueue, coveredSlots: 1, uncoveredSlots: 2, refillableSlots: 2,
+      expiringBeforeSlotIds: ['deadline'] });
+    const health = await runAutopilotWatchdog(baseAgent, settings);
+    expect(health).toMatchObject({ status: 'watch', coveredSlots: 1, uncoveredSlots: 2, expiringBeforeSlotIds: ['deadline'] });
+    expect(mocks.selfHealAutopilotQueue).toHaveBeenCalledWith(baseAgent, settings);
+    expect(mocks.getMe).not.toHaveBeenCalled();
+  });
+
+  it.each([3, 0])('reports later uncovered slots without triggering a refill with %i ready drafts', async depth => {
+    mocks.getPostLog.mockResolvedValue([]);
+    const settings = { ...baseSettings, lastPostedAt: new Date().toISOString(), minQueueSize: 5, postsPerDay: 3 };
+    mocks.inspectAutopilotQueue.mockResolvedValue({ ...healthyQueue, coveredSlots: depth, queueDepth: depth,
+      postableQueueDepth: depth, uncoveredSlots: 5 - depth, beyondFreshHorizonUncoveredSlots: 5 - depth });
+    const health = await runAutopilotWatchdog(baseAgent, settings);
+    expect(health).toMatchObject({ status: 'healthy', refillableSlots: 0, beyondFreshHorizonUncoveredSlots: 5 - depth });
+    expect(mocks.selfHealAutopilotQueue).not.toHaveBeenCalled();
+  });
+
   it('marks a full but unpostable queue as degraded', async () => {
     mocks.inspectAutopilotQueue.mockResolvedValue({
       ...healthyQueue,
       queueDepth: 12,
       postableQueueDepth: 0,
+      coveredSlots: 0, refillableSlots: 3,
       lowConfidenceDepth: 12,
       staleLowConfidenceDepth: 12,
       maxConfidence: 0.52,
@@ -254,6 +281,7 @@ describe('autopilot health watchdog', () => {
       ...healthyQueue,
       queueDepth: 10,
       postableQueueDepth: 0,
+      coveredSlots: 0, refillableSlots: 3,
       lowConfidenceDepth: 10,
     });
     mocks.getMe.mockRejectedValue(err);

@@ -1,3 +1,5 @@
+import type { AiModelTarget } from './ai';
+import { AiBudgetError } from './ai-budget';
 import { GenerationJobSession } from './generation-job';
 import { normalizeCandidateDisposition } from './candidate-disposition';
 import { EXPIRED_ORIGINAL_RECEIPT_MESSAGE } from './source-validity';
@@ -9,11 +11,14 @@ export interface OriginalProductionDependencies<Subject, Draft extends OriginalD
   loadSubjects(): Promise<Subject[]>;
   /** Check all ideation inputs, or only the selected idea's dependencies after selection. */
   validateSubjects(subjects: Subject[], selectedIdea?: IdeaCandidate): Promise<void>;
-  /** Return deterministically eligible ideas in the generator's preference order. */
+  /** Return candidates in the recorded premise ranking order. */
   ideate(subjects: Subject[]): Promise<IdeaCandidate[]>;
-  write(idea: IdeaCandidate, subjects: Subject[]): Promise<Draft[]>;
+  write(idea: IdeaCandidate, subjects: Subject[], slot?: number): Promise<Draft[]>;
   /** May mutate draft assessments. Unavailable judgment must throw or retain a pending disposition. */
-  assess(drafts: Draft[], idea: IdeaCandidate, subjects: Subject[]): Promise<RankedPublishingCandidate[]>;
+  assess(drafts: Draft[], idea: IdeaCandidate, subjects: Subject[], includeReserves?: boolean, writerSlot?: number): Promise<RankedPublishingCandidate[]>;
+  /** An opted-in tournament returns every approved contender from each subject for one global band. */
+  tournamentWriters?: AiModelTarget[];
+  selectTournamentWinner?(approved: RankedPublishingCandidate[]): RankedPublishingCandidate | undefined;
   persistIdeas?(ideas: IdeaCandidate[]): Promise<void>;
   persistDrafts?(drafts: DraftCandidate[]): Promise<void>;
 }
@@ -31,8 +36,8 @@ function pendingDraft<Draft extends OriginalDraftArtifact>(artifact: Draft): Dra
 }
 
 /**
- * One attempt follows one path. The caller owns job completion, canary accounting
- * and queue acknowledgement; reserve ideas are used on its next attempt.
+ * Legacy jobs fund one premise. An opted-in tournament can fund two entrants sequentially.
+ * The caller owns completion, canary accounting and queue acknowledgement.
  * Paid-call durability belongs to original-model-stage, before these derived checkpoints.
  */
 export async function runOriginalProduction<Subject, Draft extends OriginalDraftArtifact>({
@@ -91,39 +96,85 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
     session.selectedOriginalIdeaId = selectedIdea.id;
     throw new Error(EXPIRED_ORIGINAL_RECEIPT_MESSAGE);
   }
-  await session.write(job => ({ ...job, stage: 'idea_selected', checkpoints: {
-    ...job.checkpoints, ideas_ready: ideas, selectedIdeas: [selectedIdea.id],
-    reserveIdeas: available.filter(idea => idea.id !== selectedIdea.id).map(idea => idea.id),
+  // Each premise keeps the original independently replayable writer and assessment keys.
+  // Older selections and paid-recovery jobs retain their exact single-premise contract.
+  const tournamentKey = `tournament:${selectedIdea.id}`;
+  const tournament = deps.selectTournamentWinner && !paid.length
+    && (previousSelection !== selectedIdea.id || Object.prototype.hasOwnProperty.call(session.job.checkpoints, tournamentKey));
+  const challengerId = tournament ? await session.checkpoint(tournamentKey, async () =>
+    (available.find(row => row.briefId !== selectedIdea.briefId) || available.find(row => row.id !== selectedIdea.id))?.id
+      ?? ((deps.tournamentWriters?.length || 0) > 1 ? selectedIdea.id : null)) : null;
+  const challenger = available.find(row => row.id === challengerId);
+  const samePremise = challenger?.id === selectedIdea.id;
+  const entrants = challenger && !samePremise ? [selectedIdea, challenger] : [selectedIdea];
+  const writeSelection = async (ids: string[]) => session.write(job => ({ ...job, stage: 'idea_selected', checkpoints: {
+    ...job.checkpoints, ideas_ready: ideas, selectedIdeas: ids,
+    ...(job.checkpoints.tournamentWinnerIdea ? { tournamentWinnerIdea: null } : {}),
+    reserveIdeas: available.filter(idea => !ids.includes(idea.id)).map(idea => idea.id),
   } }));
+  await writeSelection(entrants.map(row => row.id));
   session.selectedOriginalIdeaId = selectedIdea.id;
-  // Only the selected subject is required after ideation, including on replay.
-  await deps.validateSubjects(subjects, selectedIdea);
   await deps.persistIdeas?.(ideas);
 
-  const assessed = await session.checkpoint(`assessed:${selectedIdea.id}`, async () => {
-    // Replaying a completed assessment must never re-persist its earlier
-    // pending writer snapshot or downgrade its externally stored disposition.
-    const drafts = await session.checkpoint(`drafts_ready:${selectedIdea.id}`, async () => (
-      (await deps.write(selectedIdea, subjects)).map(pendingDraft)
-    ));
-    await deps.persistDrafts?.(drafts.map(artifact => artifact.draft));
-    await deps.validateSubjects(subjects, selectedIdea);
-    // Existing assessment adapters accept generated drafts. The durable writer
-    // checkpoint remains pending until this complete assessment commits.
-    const evaluating: Draft[] = drafts.map(artifact => ({ ...artifact, draft: {
-      ...artifact.draft,
-      status: artifact.draft.status === 'pending_assessment' ? 'generated' as const : artifact.draft.status,
-    } }));
-    const selected = await deps.assess(evaluating, selectedIdea, subjects);
-    const completedDrafts = evaluating.map(pendingDraft);
-    if (!selected.length && completedDrafts.some(artifact => artifact.draft.status === 'pending_assessment')) {
-      throw new Error('copy_judgment_failed');
+  const assessIdea = async (idea: IdeaCandidate, slot: number) => {
+    await deps.validateSubjects(subjects, idea);
+    const secondWriter = slot === 1 && samePremise;
+    const assessmentKey = secondWriter ? `tournament_writer_assessed:${idea.id}` : `assessed:${idea.id}`;
+    const draftsKey = secondWriter ? `tournament_writer_drafts:${idea.id}` : `drafts_ready:${idea.id}`;
+    return session.checkpoint(assessmentKey, async () => {
+      const drafts = await session.checkpoint(draftsKey, async () => {
+        const written = tournament ? await deps.write(idea, subjects, slot) : await deps.write(idea, subjects);
+        return written.map(pendingDraft);
+      });
+      await deps.persistDrafts?.(drafts.map(artifact => artifact.draft));
+      await deps.validateSubjects(subjects, idea);
+      const evaluating: Draft[] = drafts.map(artifact => ({ ...artifact, draft: {
+        ...artifact.draft, status: artifact.draft.status === 'pending_assessment' ? 'generated' as const : artifact.draft.status,
+      } }));
+      const selected = tournament ? await deps.assess(evaluating, idea, subjects, true, slot) : await deps.assess(evaluating, idea, subjects);
+      const completed = evaluating.map(pendingDraft);
+      if (!selected.length && completed.some(row => row.draft.status === 'pending_assessment')) throw new Error('copy_judgment_failed');
+      return { drafts: completed, selected, canaryAttemptId: session.job.checkpoints.canaryAttemptPrefix
+        ? `${session.job.checkpoints.canaryAttemptPrefix}:${idea.id}` : undefined };
+    });
+  };
+
+  const first = await assessIdea(selectedIdea, 0);
+  const drafts = [...first.drafts], approved = [...first.selected];
+  const duplicateWriter = samePremise && deps.tournamentWriters?.[1]
+    && first.drafts.some(row => row.draft.generationProvider === deps.tournamentWriters![1].provider);
+  if (challenger && !duplicateWriter) {
+    const skipKey = `tournament_skip:${selectedIdea.id}`;
+    if (!session.job.checkpoints[skipKey]) {
+      try {
+        const second = await assessIdea(challenger, 1);
+        drafts.push(...second.drafts); approved.push(...second.selected);
+      } catch (error) {
+        // Only definite admission refusals and expired challenger evidence can retire an optional slot.
+        // Unknown dispatches, lease loss, malformed judgments and deadlines must replay normally.
+        if (!(error instanceof AiBudgetError && error.code === 'budget_exhausted')
+          && !(error instanceof Error && ['subject_expired', 'stale_evidence', EXPIRED_ORIGINAL_RECEIPT_MESSAGE].includes(error.message))) throw error;
+        await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, [skipKey]: error.message } }));
+      }
     }
-    return { drafts: completedDrafts, selected,
-      canaryAttemptId: session.job.checkpoints.canaryAttemptPrefix
-        ? `${session.job.checkpoints.canaryAttemptPrefix}:${selectedIdea.id}` : undefined,
-    };
-  });
-  await deps.persistDrafts?.(assessed.drafts.map(artifact => artifact.draft));
-  return result(assessed.selected.length ? 'completed' : 'quality_empty', ideas, assessed.drafts, assessed.selected);
+    if (session.job.checkpoints[skipKey]) await writeSelection([selectedIdea.id]);
+  }
+  const winner = tournament ? deps.selectTournamentWinner!(approved) : approved[0];
+  const selected = tournament ? (winner ? [winner] : []) : approved;
+  if (tournament) {
+    for (const { draft } of drafts) {
+      if (draft.status !== 'selected' && draft.status !== 'reserve') continue;
+      draft.status = draft.id === winner?.draftCandidateId ? 'selected' : 'reserve';
+      draft.failureCategory = draft.status === 'reserve' ? 'selection' : undefined;
+    }
+    ideas = ideas.map(idea => entrants.some(row => row.id === idea.id) ? {
+      ...idea, status: idea.id === winner?.ideaId ? 'selected' : 'reserve',
+      failureCategory: idea.id === winner?.ideaId ? undefined : 'selection',
+    } : idea);
+    await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, ideas_ready: ideas,
+      tournamentWinnerIdea: winner?.ideaId || null } }));
+    await deps.persistIdeas?.(ideas);
+  }
+  await deps.persistDrafts?.(drafts.map(row => row.draft));
+  return result(selected.length ? 'completed' : 'quality_empty', ideas, drafts, selected);
 }

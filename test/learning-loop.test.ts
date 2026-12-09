@@ -8,7 +8,7 @@ import {
   selectApprovedEditExamples,
   recoverEditLearningSignals,
 } from '@/lib/learning-loop';
-import type { FeedbackEntry, LearningSignal } from '@/lib/types';
+import type { FeedbackEntry, LearningSignal, Tweet } from '@/lib/types';
 
 function learningSignal(overrides: Partial<LearningSignal>): LearningSignal {
   return {
@@ -327,4 +327,24 @@ describe('buildPersonalizationMemory', () => {
       portfolioCompanySnapshotVersion: null,
     });
   });
+});
+
+it('recovers the initial immutable edit and the later accepted edit without inventing intermediate copy', () => {
+  const parent = { id: 'parent', agentId: 'agent-1', pipelineVersion: 'v2', content: 'The generated first draft.' } as Tweet;
+  const child = { id: 'tweet-1', agentId: 'agent-1', parentTweetId: 'parent', status: 'posted', editCount: 2, contentProvenance: 'operator_written',
+    originalContent: 'The first accepted operator rewrite.', content: 'The final accepted operator rewrite.', createdAt: '2026-09-01T00:00:00Z',
+    lastEditedAt: '2026-09-02T01:00:00Z' } as Tweet;
+  const raw = [
+    learningSignal({ signalType: 'edited_before_queue', createdAt: child.createdAt, metadata: { parentTweetId: parent.id } }),
+    learningSignal({ signalType: 'edited_before_post', createdAt: '2026-09-02T02:00:00Z', metadata: {} }),
+    learningSignal({ signalType: 'edited_before_post', createdAt: '2026-09-02T00:00:00Z', metadata: {} }),
+  ];
+  const [first, latest, unknown] = recoverEditLearningSignals(raw, [parent, child]);
+  expect([first.metadata?.originalDraft, first.metadata?.editedDraft]).toEqual([parent.content, child.originalContent]);
+  expect([latest.metadata?.originalDraft, latest.metadata?.editedDraft]).toEqual([child.originalContent, child.content]);
+  expect(unknown.metadata?.editedDraft).toBeUndefined();
+  const expired = recoverEditLearningSignals([], [parent, child]);
+  expect(expired.map(row => [row.createdAt, row.metadata?.originalDraft, row.metadata?.editedDraft])).toEqual([
+    [child.createdAt, parent.content, child.originalContent], [child.lastEditedAt, child.originalContent, child.content],
+  ]);
 });

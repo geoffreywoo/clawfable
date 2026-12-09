@@ -187,3 +187,14 @@ it('fences expired undispatched reservations and never releases a dispatched rac
  await updateAiAttempt({context:{agentId,operation:'generation',runId:'r'},id:'sent',day:nowDay},{state:'released',reason:'expired_undispatched',observedUsd:0});
  expect((await getAiOperationalState<AiSpendLedger>(agentId,'spend'))?.attempts.sent.state).toBe('dispatched');
 });
+
+it('keeps the tournament within its account and job caps even on a day with an approved top-up', () => {
+  const ctx = { ...context, dailyLimitUsd: 20 };
+  const ledger: AiSpendLedger = { version: 'account-budget-1', day, attempts: { other: attempt('other', 19, 'other') },
+    topUps: { extra: { day, amountUsd: 5, purpose: 'generation', reason: 'outside experiment', createdAt: day } } };
+  expect(reserveAiSpendInLedger(ledger, context, attempt('ordinary', 1.01), day).attempts.ordinary.reservedUsd).toBe(1.01);
+  expect(() => reserveAiSpendInLedger(ledger, ctx, attempt('next', 1.01), day)).toThrowError(expect.objectContaining({ scope: 'daily' }));
+  expect(reserveAiSpendInLedger(ledger, ctx, attempt('fits', 1), day).attempts.fits.reservedUsd).toBe(1);
+  expect(() => reserveAiSpendInLedger(null, { ...ctx, downstreamReserveUsd: 1 }, attempt('over', 2.01), day))
+    .toThrowError(expect.objectContaining({ scope: 'job' }));
+});

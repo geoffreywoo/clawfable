@@ -145,8 +145,9 @@ export function extractToneType(content: string): TweetToneType {
 
 export function extractSpecificityType(content: string): TweetSpecificityType {
   const lower = content.toLowerCase();
-  const hasNumbers = /\b\d+[%x]?\b/.test(content);
-  const hasProperNouns = /\b[A-Z][a-z]{2,}\b/.test(content);
+  const hasNumbers = /\b\d+[%x]?\b|\b(?:trillions?|billions?|millions?)\b/i.test(content);
+  const hasProperNouns = /\b(?:[A-Z][a-z]{2,}|[A-Z]{2,5})\b/.test(content)
+    || /\b(?:openai|anthropic|twitter|crypto|china|sf|silicon valley|real estate|military|hegemony|bitcoin|nvidia|saas|agi|asi|robotics|pentagon|washington)\b/i.test(content);
   const tacticalMarkers = /\b(ship|hire|raise|price|distribution|gtm|roadmap|metrics|runway|ltv|cac)\b/.test(lower);
   const storyMarkers = /\b(i |we |last |once |when )\b/.test(lower);
 

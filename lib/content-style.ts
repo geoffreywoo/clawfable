@@ -49,3 +49,8 @@ export const ALL_FORMATS = [
   'analysis',
   'observation',
 ];
+
+export function effectiveExplorationRate(mode: ContentStyleConfig['autonomyMode'], configured = 35): number {
+  const bounded = Math.max(0, Math.min(100, Number.isFinite(configured) ? configured : 35));
+  return mode === 'safe' ? Math.min(bounded, 20) : mode === 'explore' ? Math.max(bounded, 45) : bounded;
+}

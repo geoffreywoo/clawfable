@@ -1,5 +1,6 @@
 import type {
   CandidateFeatureTags,
+  DraftCandidate,
   LearningSignal,
   ManualExampleCuration,
   PostLogEntry,
@@ -13,7 +14,8 @@ import type {
 import { extractCandidateFeatureTags } from './tweet-features';
 import { canonicalizeLearningTopic } from './learning-topic';
 import { scoreSlopRisk } from './virality-signals';
-import { endorsementGatedSpreadEngagement } from './performance-signals';
+import { authorshipOverlapMatcher, normalizedAuthorshipText, validExternalAttestation, type OwnerAuthorshipAttestation } from './owner-authorship';
+import { endorsementGatedSpreadEngagement, isMaturePerformance, spreadPercentile } from './performance-signals';
 import { assessGeneratedWritingPatterns } from './writing-patterns';
 import { getAccountTopicPolicyIssue } from './account-topic-policy';
 import { buildAntiFundPortfolioContext, findSingleAntiFundPortfolioCompany } from './antifund-portfolio';
@@ -41,7 +43,7 @@ const CONTEXT_DEPENDENT_LINK_OPENING = /^(?:sounds about right|beasts\b|the name
 export function getVoiceCorpusTextSurfaceExclusions(content: string): string[] {
   const trimmed = content.trim();
   const prose = trimmed.replace(/https?:\/\/\S+/gi, ' ').replace(/@\w+/g, ' ').replace(/\s+/g, ' ').trim();
-  const wordCount = normalizeWords(prose).length;
+  const wordCount = prose.split(/\s+/).filter(Boolean).length;
   const timestampLines = trimmed.split('\n').filter((line) => /^\s*\d{1,2}:\d{2}(?:\s*[-\u2013\u2014]|\s+)/.test(line)).length;
   const hasLink = /https?:\/\/\S+/i.test(trimmed);
   const strippedEnding = trimmed.replace(/https?:\/\/\S+/gi, ' ').trim();
@@ -66,7 +68,7 @@ export function getVoiceCorpusTextSurfaceExclusions(content: string): string[] {
   if (hasLink && CONTEXT_DEPENDENT_LINK_OPENING.test(firstProseLine)) {
     reasons.push('media-dependent caption');
   }
-  if (hasLink && wordCount < 16) reasons.push('media or link dependent caption');
+  if (hasLink && wordCount < 12) reasons.push('media or link dependent caption');
   if (
     (strippedEnding.length >= 120 && TRAILING_FRAGMENT_PATTERN.test(strippedEnding))
     || (strippedEnding.length >= 240 && /(?:\.\.\.|\u2026)$/.test(strippedEnding))
@@ -115,8 +117,15 @@ function hasGenerationMarkers(tweet: Tweet | undefined): boolean {
     || tweet.sourceLane
     || tweet.candidateScore !== null && tweet.candidateScore !== undefined
     || tweet.judgeScore !== null && tweet.judgeScore !== undefined
-    || tweet.generationMode,
+    || tweet.generationMode || tweet.generationRunId || tweet.draftCandidateId || tweet.ideaId
+    || tweet.generationTriggerId || tweet.generationIdempotencyKey || tweet.parentDraftCandidateId
+    || tweet.pipelineVersion || tweet.generationSurface || tweet.parentTweetId || tweet.parentIdeaId || tweet.draftExperimentId || tweet.experimentBatchId
+    || tweet.contentProvenance === 'generated_v2',
   );
+}
+
+export function isVerifiedHuman(provenance?: VoiceCorpusAuthorshipProvenance): boolean {
+  return provenance === 'operator_composed' || provenance === 'attested_owner_external';
 }
 
 function classifyProvenance(
@@ -124,23 +133,30 @@ function classifyProvenance(
   internalTweet: Tweet | undefined,
   generatedXIds: Set<string>,
   generatedContentHashes: Set<string>,
+  matchesDraft: (text: string) => boolean,
+  attestedExternal: boolean,
 ): { provenance: VoiceCorpusAuthorshipProvenance; confidence: number } {
   const xTweetId = String(performance.xTweetId);
   if (
     performance.source === 'autopilot'
     || generatedXIds.has(xTweetId)
-    || generatedContentHashes.has(stableHash(performance.content.trim()))
+    || performance.authorshipProvenance === 'known_clawfable_generated'
+    || generatedContentHashes.has(stableHash(normalizedAuthorshipText(performance.content)))
+    || matchesDraft(performance.content)
     || hasGenerationMarkers(internalTweet)
   ) {
     return { provenance: 'known_clawfable_generated', confidence: 1 };
   }
-  if (internalTweet?.authorshipOrigin === 'codex_assisted') {
+  if (internalTweet?.authorshipOrigin === 'codex_assisted' || performance.authorshipProvenance === 'codex_assisted') {
     return { provenance: 'codex_assisted', confidence: 0.95 };
   }
   if (internalTweet && internalTweet.type === 'original') {
     return { provenance: 'operator_composed', confidence: 0.98 };
   }
   if (performance.source === 'timeline') {
+    if (attestedExternal && !internalTweet && !performance.tweetId) {
+      return { provenance: 'attested_owner_external', confidence: 0.96 };
+    }
     return { provenance: 'timeline_unmatched', confidence: 0.82 };
   }
   return { provenance: 'unknown', confidence: 0.35 };
@@ -165,15 +181,21 @@ function exclusionReasons(
   if (provenance === 'unknown') reasons.push('authorship provenance is uncertain');
   if (negative) reasons.push('explicit negative operator signal');
   if (blocked) reasons.push('explicitly blocked example');
-  if (!content || content.length < 25 || totalWordCount < 4) reasons.push('insufficient standalone prose');
+  if (prose.length < 25 || totalWordCount < 4) reasons.push('insufficient standalone prose');
   if (/^@\w+/.test(content)) reasons.push('reply-shaped post');
-  if (performance.referenceType) reasons.push(`${performance.referenceType} post`);
-  if (performance.hasMedia && totalWordCount < 18) reasons.push('media-dependent caption');
+  if (/^RT\s+@/i.test(content)) reasons.push('retweeted post');
+  if (/^QT\s+@/i.test(content)) reasons.push('quoted post');
+  const firstProseLine = content.replace(/https?:\/\/\S+/gi, '').trim().split('\n')[0];
+  const contextDependent = CONTEXT_DEPENDENT_LINK_OPENING.test(firstProseLine);
+  if (performance.referenceType === 'quoted') {
+    if (totalWordCount < 16 || contextDependent || /^(?:this|that|these|those|he|she|they|agree|true|100%|exact|wild|lol)(?:\b|\s|$)/i.test(firstProseLine)) reasons.push('quoted post');
+  } else if (performance.referenceType) reasons.push(`${performance.referenceType} post`);
+  if (performance.hasMedia && (totalWordCount < 14 || contextDependent || MEDIA_CAPTION_PATTERN.test(content))) reasons.push('media-dependent caption');
   if (performance.isTextComplete === false) reasons.push('incomplete X text payload');
   if (performance.format === 'unknown' || ['general', 'unknown'].includes((performance.topic || '').toLowerCase())) {
     reasons.push(CLASSIFICATION_PENDING);
   }
-  if (provenance !== 'operator_composed') {
+  if (!isVerifiedHuman(provenance)) {
     if (slopScore >= 0.32) reasons.push(`slop risk ${slopScore.toFixed(2)}`);
     if (patternRisk >= 0.28) reasons.push(`generated-pattern risk ${patternRisk.toFixed(2)}`);
   }
@@ -205,8 +227,8 @@ function selectDictionAnchors(entries: VoiceCorpusEntry[], pinnedIds: Set<string
       && (entry.exclusionReasons.length === 0 || hasPinnedHeuristicOverride(entry, pinnedIds))
     ))
     .sort((left, right) => (
-      Number(Boolean(left.dictionAuthorshipAttestationId)) - Number(Boolean(right.dictionAuthorshipAttestationId))
-      || Number(pinnedIds.has(right.xTweetId)) - Number(pinnedIds.has(left.xTweetId))
+      Number(pinnedIds.has(right.xTweetId)) - Number(pinnedIds.has(left.xTweetId))
+      || Number(isVerifiedHuman(right.provenance)) - Number(isVerifiedHuman(left.provenance))
       || right.selectionScore - left.selectionScore
       || right.postedAt.localeCompare(left.postedAt)
     ));
@@ -216,15 +238,16 @@ function selectDictionAnchors(entries: VoiceCorpusEntry[], pinnedIds: Set<string
 
   for (const entry of eligible) {
     const pinned = pinnedIds.has(entry.xTweetId);
-    if (entry.dictionAuthorshipAttestationId && selected.length >= VOICE_CORPUS_MIN_ANCHORS) break;
+    const verified = isVerifiedHuman(entry.provenance);
+    if (!verified && !pinned && selected.length >= VOICE_CORPUS_TARGET_ANCHORS) continue;
     // Use the content-derived bucket only for diversity. Keep the source label intact.
     const topic = entry.dictionAuthorshipAttestationId ? canonicalizeLearningTopic(entry) : entry.topic.toLowerCase();
     const signature = entrySignature(entry);
-    if (!pinned && (topicCounts.get(topic) || 0) >= 8) {
+    if (!verified && !pinned && (topicCounts.get(topic) || 0) >= 8) {
       entry.selectionReasons.push('not selected: topic diversity cap reached');
       continue;
     }
-    if (!pinned && (signatureCounts.get(signature) || 0) >= 4) {
+    if (!verified && !pinned && (signatureCounts.get(signature) || 0) >= 4) {
       entry.selectionReasons.push('not selected: cadence and structure diversity cap reached');
       continue;
     }
@@ -238,7 +261,6 @@ function selectDictionAnchors(entries: VoiceCorpusEntry[], pinnedIds: Set<string
     topicCounts.set(topic, (topicCounts.get(topic) || 0) + 1);
     signatureCounts.set(signature, (signatureCounts.get(signature) || 0) + 1);
     if (selected.length >= VOICE_CORPUS_MAX_ANCHORS) break;
-    if (selected.length >= VOICE_CORPUS_TARGET_ANCHORS && !pinned) break;
   }
   return selected;
 }
@@ -250,7 +272,7 @@ export function buildVoiceCorpusSnapshot({
   postLog,
   signals,
   curation,
-  attestedDiction,
+  attestedDiction, attestation, drafts = [], rawHistory = history,
   accountHandle,
   generatedAt = new Date().toISOString(),
 }: {
@@ -261,6 +283,9 @@ export function buildVoiceCorpusSnapshot({
   signals: LearningSignal[];
   curation: ManualExampleCuration;
   accountHandle?: string | null;
+  attestation?: OwnerAuthorshipAttestation | null;
+  drafts?: DraftCandidate[];
+  rawHistory?: TweetPerformance[];
   attestedDiction?: { ids: Set<string>; attestationId: string };
   generatedAt?: string;
 }): VoiceCorpusSnapshot {
@@ -271,17 +296,17 @@ export function buildVoiceCorpusSnapshot({
   const generatedXIds = new Set<string>([
     ...tweets.filter(hasGenerationMarkers).map((tweet) => String(tweet.xTweetId || '')).filter(Boolean),
     ...postLog
-      .filter((entry) => entry.action === 'posted' && ['autopilot', 'cron'].includes(entry.source))
+      .filter((entry) => (!entry.action || entry.action === 'posted') && ['autopilot', 'cron'].includes(entry.source))
       .map((entry) => String(entry.xTweetId || ''))
       .filter(Boolean),
   ]);
   const generatedContentHashes = new Set<string>([
     ...tweets
       .filter(hasGenerationMarkers)
-      .map((tweet) => stableHash(tweet.content.trim())),
+      .map((tweet) => stableHash(normalizedAuthorshipText(tweet.content))),
     ...postLog
-      .filter((entry) => entry.action === 'posted' && ['autopilot', 'cron'].includes(entry.source))
-      .map((entry) => stableHash(entry.content.trim())),
+      .filter((entry) => (!entry.action || entry.action === 'posted') && ['autopilot', 'cron'].includes(entry.source))
+      .map((entry) => stableHash(normalizedAuthorshipText(entry.content))),
   ]);
   const negativeTweetIds = new Set(
     signals.filter((signal) => NEGATIVE_SIGNAL_TYPES.has(signal.signalType)).map((signal) => String(signal.tweetId || '')).filter(Boolean),
@@ -296,21 +321,42 @@ export function buildVoiceCorpusSnapshot({
   const blockedIds = new Set(curation.blockedXTweetIds.map(String));
   const pinnedIds = new Set(curation.pinnedXTweetIds.map(String));
 
-  const entries = history.map((performance): VoiceCorpusEntry => {
+  const attestationId = validExternalAttestation(agentId, attestation) ? attestation.id : undefined;
+  const matchesDraft = authorshipOverlapMatcher(drafts.map(row => row.content));
+  const matchesInternal = authorshipOverlapMatcher(tweets.map(row => row.content));
+  const conflictingRows = rawHistory.filter((row: TweetPerformance & {
+    agentId?: string; holdout?: boolean; copied?: boolean; reservedForEvaluation?: boolean;
+  }) => row.draftExperimentId || row.experimentBatchId || row.experimentHoldout
+    || row.copied || row.holdout || row.reservedForEvaluation || (row.agentId && row.agentId !== agentId)
+    || ['known_clawfable_generated', 'codex_assisted'].includes(row.authorshipProvenance || '')
+    || row.voiceCorpusDispositions?.some(value => value === 'negative' || value === 'mechanics_only'));
+  const conflictingIds = new Set(conflictingRows.map(row => row.xTweetId));
+  const conflictingTexts = new Set(conflictingRows.map(row => normalizedAuthorshipText(row.content)));
+  const linkedHistory = rawHistory.filter(row => row.tweetId || row.source === 'autopilot');
+  const linkedIds = new Set(linkedHistory.map(row => row.xTweetId));
+  const linkedTexts = new Set(linkedHistory.map(row => normalizedAuthorshipText(row.content)));
+  const classified = history.map(performance => {
     const xTweetId = String(performance.xTweetId);
-    const internalTweet = tweetsByXId.get(xTweetId);
-    const { provenance, confidence } = classifyProvenance(
-      performance,
-      internalTweet,
-      generatedXIds,
-      generatedContentHashes,
-    );
+    const key = normalizedAuthorshipText(performance.content);
+    const internalTweet = tweetsByXId.get(xTweetId) || tweetsById.get(String(performance.tweetId || ''));
+    const conflicting = conflictingIds.has(xTweetId) || conflictingTexts.has(key);
+    const outsideAppConflict = !internalTweet && (matchesInternal(key)
+      || !performance.tweetId && (linkedIds.has(xTweetId) || linkedTexts.has(key)));
+    const external = Boolean(xTweetId.trim() && !conflicting && !outsideAppConflict
+      && (attestationId || attestedDiction?.ids.has(xTweetId)));
+    const authorship = classifyProvenance(performance, internalTweet, generatedXIds, generatedContentHashes, matchesDraft, external);
+    return { performance, xTweetId, internalTweet, ...authorship, conflicting: conflicting || outsideAppConflict,
+      engagement: endorsementGatedSpreadEngagement(performance) };
+  });
+  const humanE95 = Math.max(500, spreadPercentile(classified.filter(row => row.provenance !== 'known_clawfable_generated'
+    && isMaturePerformance(row.performance)).map(row => row.engagement), .95));
+  const entries = classified.map(({ performance, xTweetId, internalTweet, provenance, confidence, engagement, conflicting }): VoiceCorpusEntry => {
     const featureTags: CandidateFeatureTags = extractCandidateFeatureTags(performance.content, {
       topic: performance.topic,
       thesisHint: performance.thesis,
     });
     const slopScore = scoreSlopRisk(performance.content, featureTags);
-    const generatedPatternRisk = assessGeneratedWritingPatterns(performance.content).score;
+    const generatedPatternRisk = assessGeneratedWritingPatterns(performance.content, { mode: 'corpus' }).score;
     const negative = negativeXIds.has(xTweetId);
     const blocked = blockedIds.has(xTweetId);
     const topicContext = `${performance.topic || ''} ${performance.content}`;
@@ -330,18 +376,24 @@ export function buildVoiceCorpusSnapshot({
       generatedPatternRisk,
       accountTopicIssue,
     );
-    const attestedDictionOnly = provenance === 'timeline_unmatched' && attestedDiction?.attestationId
-      && attestedDiction.ids.has(xTweetId) && exclusions.length === 1 && exclusions[0] === CLASSIFICATION_PENDING;
-    if (attestedDictionOnly) exclusions.pop();
-    const engagement = endorsementGatedSpreadEngagement(performance);
-    const engagementScore = clamp(Math.log1p(engagement) / Math.log(500));
+    if (conflicting && (provenance === 'timeline_unmatched' || isVerifiedHuman(provenance))) {
+      exclusions.push('conflicting authorship or evaluation history');
+    }
+    const attestedDictionOnly = provenance === 'attested_owner_external' && exclusions.includes(CLASSIFICATION_PENDING);
+    if (attestedDictionOnly) exclusions.splice(exclusions.indexOf(CLASSIFICATION_PENDING), 1);
+    const engagementScore = clamp(Math.log1p(engagement) / Math.log1p(humanE95), 0, 1.15);
+    const amplification = clamp((performance.retweets * 3 + (performance.quotes || 0) * 5
+      + (performance.bookmarks || 0) * 4) / Math.max(1, engagement));
+    const ageDays = (Date.parse(generatedAt) - Date.parse(performance.postedAt)) / 86_400_000;
+    const recency = Number.isFinite(ageDays) ? clamp(1 - ageDays / 60) : 0;
     const nativeScore = clamp(
       confidence * 0.42
       + (1 - slopScore) * 0.28
       + (1 - generatedPatternRisk) * 0.3,
     );
-    const selectionScore = clamp(
-      nativeScore * 0.56
+    const selectionScore = isVerifiedHuman(provenance)
+      ? .55 * Math.min(1, engagementScore) + .20 * amplification + .15 * recency + .10 * Number(pinnedIds.has(xTweetId))
+      : clamp(nativeScore * 0.56
       + engagementScore * 0.34
       + (pinnedIds.has(xTweetId) ? 0.1 : 0),
     );
@@ -360,8 +412,8 @@ export function buildVoiceCorpusSnapshot({
     if (exclusions.length > 0 && !pinnedHeuristicOverride && !dispositions.includes('mechanics_only')) dispositions.push('excluded');
 
     return {
-      xTweetId,
-      ...(attestedDictionOnly ? { dictionAuthorshipAttestationId: attestedDiction!.attestationId } : {}),
+      xTweetId, source: performance.source,
+      ...(provenance === 'attested_owner_external' ? { dictionAuthorshipAttestationId: attestationId || attestedDiction?.attestationId } : {}),
       tweetId: internalTweet?.id || performance.tweetId || null,
       content: performance.content,
       contentHash: stableHash(performance.content),
@@ -385,6 +437,8 @@ export function buildVoiceCorpusSnapshot({
       likes: performance.likes,
       retweets: performance.retweets,
       replies: performance.replies,
+      quotes: performance.quotes, bookmarks: performance.bookmarks, checkedAt: performance.checkedAt,
+      referenceType: performance.referenceType, spreadEngagement: engagement,
       postedAt: performance.postedAt,
     };
   });

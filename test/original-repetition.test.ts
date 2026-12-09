@@ -483,6 +483,18 @@ describe('live spacing, lineage and queue reservations', () => {
     expect(getOriginalRepetitionPublishIssue(withProof({ ...candidate, content: winner.content }, copyProof), tweets, NOW)).toContain('Exact previous copy');
   });
 
+  it('requires a marked return to bind its chosen winner and to change its normalized copy', () => {
+    const { winner, tweets, context } = fixture();
+    const content = 'I want the assistant to send back a bad assignment before it spends my budget.';
+    const candidate = withProof(tweet('pending', 0, { sourceLane: 'banger_return', priorWinningPostId: winner.id, content }), repeatProof(context, content));
+    expect(getOriginalRepetitionPublishIssue(candidate, tweets, NOW)).toBeNull();
+    expect(getOriginalRepetitionPublishIssue({ ...candidate, priorWinningPostId: null }, tweets, NOW)).toContain('proven mature winner');
+    expect(getOriginalRepetitionPublishIssue({ ...candidate, priorWinningPostId: 'different-original' }, tweets, NOW)).toContain('proven mature winner');
+    expect(getOriginalRepetitionPublishIssue({ ...candidate, priorWinningPostId: null, assessmentReceipt: undefined }, tweets, NOW)).toContain('proof bound');
+    const copied = winner.content.toUpperCase().replaceAll(' ', '\n  ');
+    expect(getOriginalRepetitionPublishIssue(withProof({ ...candidate, content: copied }, repeatProof(context, copied)), tweets, NOW)).toContain('Exact previous copy');
+  });
+
   it.each(['uppercase', 'whitespace', 'unicode compatibility'] as const)('rejects a %s verbatim replay despite a valid bound repeat proof', change => {
     const { context, tweets, winner } = fixture();
     const content = change === 'uppercase' ? winner.content.toUpperCase()

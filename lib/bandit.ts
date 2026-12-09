@@ -1,3 +1,6 @@
+import { buildHumanBaseline, latestMatureMeasurements, logLift, measuredSpreadLift, reachesBreakoutPercentile, spreadPredictionTarget, verifiedHumanOriginal, type HumanSpreadBaseline } from './human-spread';
+import { endorsementGatedSpreadEngagement } from './performance-signals';
+import { seededBanditRandom, sampleBeta } from './bandit-sampling';
 import type {
   ContentSourceLane,
   FeedbackEntry,
@@ -11,7 +14,7 @@ import type {
   TweetStructureType,
   TweetToneType,
 } from './types';
-import { buildOutcomeEpisodes, computePerformanceLiftReward } from './outcome-rewards';
+import { buildOutcomeEpisodes } from './outcome-rewards';
 import { extractCandidateFeatureTags, extractStructureType } from './tweet-features';
 import { collapsePerformanceSnapshotsWithStats } from './performance-history';
 import { assessHistoricalWinner, historicalPerformanceEvidenceWeight } from './winner-learning';
@@ -21,7 +24,7 @@ import { canonicalizeLearningTopic } from './learning-topic';
 
 export type BanditLengthBucket = 'short' | 'medium' | 'long';
 export type BanditTrainingSource = 'autopilot' | 'mixed';
-export type BanditArmFamily = 'format' | 'topic' | 'length' | 'hook' | 'tone' | 'specificity' | 'structure';
+export type BanditArmFamily = 'format' | 'topic' | 'length' | 'hook' | 'tone' | 'specificity' | 'structure' | 'posture';
 
 export interface BanditPriorArm {
   arm: string;
@@ -35,7 +38,7 @@ export interface BanditGlobalPrior {
   updatedAt: string;
   sourceAccounts: number;
   totalSamples: number;
-  families: Record<BanditArmFamily, BanditPriorArm[]>;
+  families: Partial<Record<BanditArmFamily, BanditPriorArm[]>>;
 }
 
 export interface BanditArmScore {
@@ -57,6 +60,10 @@ export interface BanditArmScore {
   beta: number;
   ucbScore: number;
   thompsonScore: number;
+  breakoutPosterior?: { alpha: number; beta: number };
+  hitPosterior?: { alpha: number; beta: number };
+  meanLogTail?: number;
+  trustFailures?: number;
   coldStart: boolean;
   source: 'local_evidence' | 'global_prior' | 'mixed';
   localShare: number;
@@ -64,6 +71,8 @@ export interface BanditArmScore {
 
 export interface BanditPolicy {
   trainingSource: BanditTrainingSource;
+  /** Prior across this account's originals, before conditioning on any arm. */
+  accountOutcomePrior?: { samples: number; mean: number };
   totalPulls: number;
   successThreshold: number;
   globalPriorWeight: number;
@@ -75,6 +84,7 @@ export interface BanditPolicy {
   toneArms: BanditArmScore[];
   specificityArms: BanditArmScore[];
   structureArms: BanditArmScore[];
+  postureArms?: BanditArmScore[];
   summary: string[];
   evidence?: {
     performanceRows: number;
@@ -95,6 +105,8 @@ interface BanditObservation {
   eventId: string;
   /** True when the reward is derived from measured X performance rather than operator approval/thumbs alone. */
   outcomeBacked: boolean;
+  spread?: number;
+  trustFailure?: boolean;
 }
 
 interface BuildBanditPolicyOptions {
@@ -106,6 +118,9 @@ interface BuildBanditPolicyOptions {
   candidateTopics: string[];
   baseline?: { avgLikes: number; avgRetweets: number } | null;
   globalPrior?: BanditGlobalPrior | null;
+  seed?: number | string;
+  random?: () => number;
+  complaintXTweetIds?: string[];
 }
 
 const DEFAULT_MEAN_REWARD = 0.52;
@@ -113,13 +128,10 @@ const DEFAULT_PRIOR_PULLS = 2;
 const GLOBAL_PRIOR_CAP = 16;
 const BANDIT_HALF_LIFE_DAYS = 21;
 // Final-stage (performance-backed) episode rewards blend the immediate and
-// delayed components instead of consuming the clamped additive total. With
-// the total, approval (0.85) + posting (0.32) saturates the immediate term at
-// 1.0 and a -0.6 lift flop still mapped to ~0.6, so approved posts could never
-// register as bandit failures. delayedTotal is scaled by the lift ceiling.
+// delayed components so operator approval cannot erase a measured audience miss.
 const FINAL_STAGE_IMMEDIATE_WEIGHT = 0.2;
 const FINAL_STAGE_DELAYED_WEIGHT = 0.8;
-const DELAYED_REWARD_SCALE = 0.8;
+const LEGACY_DELAYED_REWARD_SCALE = 0.8;
 const BANDIT_FAILURE_REWARD = 0.35;
 const EXPLOIT_LESSON_MIN_OUTCOME_PULLS = 3;
 const EXPLOIT_LESSON_MIN_MEAN_REWARD = 0.55;
@@ -136,12 +148,25 @@ const ALL_TONES: TweetToneType[] = ['sarcastic', 'earnest', 'analytical', 'provo
 const ALL_SPECIFICITY: TweetSpecificityType[] = ['abstract', 'concrete', 'data_driven', 'tactical', 'story_led'];
 const ALL_STRUCTURES: TweetStructureType[] = ['single_punch', 'stacked_lines', 'argument', 'story_arc', 'list', 'question_led', 'comparison', 'manifesto'];
 
+const POSTURES = ['civilizational_bet', 'status_takedown', 'one_liner', 'dinner_provocation', 'named_conviction', 'question', 'high_voltage_shitpoast', 'personal_wishlist', 'short_punch'];
+
+function observedPosture(row: { posture?: string; styleMode?: string; content?: string; format?: string } | undefined) {
+  if (!row) return undefined;
+  if (row.styleMode === 'shitpoast') return 'high_voltage_shitpoast';
+  if (row.posture && POSTURES.includes(row.posture)) return row.posture;
+  const text = row.content?.trim() || '';
+  if (/^(?:i want|i wish|someone should build)\b/i.test(text)) return 'personal_wishlist';
+  if (row.format === 'question' || text.endsWith('?')) return 'question';
+  if (text && text.length < 120 && !text.includes('\n')) return 'one_liner';
+  return undefined;
+}
+
 function clamp(value: number, min = 0, max = 1): number {
   return Math.max(min, Math.min(max, value));
 }
 
-function recencyWeight(ts: string): number {
-  const ageMs = Math.max(0, Date.now() - new Date(ts).getTime());
+function recencyWeight(ts: string, asOf: number): number {
+  const ageMs = Math.max(0, asOf - Date.parse(ts));
   const ageDays = ageMs / (24 * 60 * 60 * 1000);
   return Math.pow(0.5, ageDays / BANDIT_HALF_LIFE_DAYS);
 }
@@ -198,15 +223,6 @@ function median(values: number[]): number {
     : sorted[mid];
 }
 
-function performanceReward(
-  entry: TweetPerformance,
-  baseline?: { avgLikes: number; avgRetweets: number } | null,
-  history: TweetPerformance[] = [],
-): number {
-  const lift = computePerformanceLiftReward(entry, baseline, history);
-  return clamp((lift + 1) / 2, 0.05, 0.98);
-}
-
 function canonicalizeTopicArmKey(topic: string | null | undefined, content?: string | null): string {
   const trimmed = topic?.trim() || '';
   const rawLower = trimmed.toLowerCase();
@@ -221,12 +237,12 @@ function buildFamilyObservation(
   arm: string | null | undefined,
   reward: number,
   weight: number,
-  event: { eventId: string; outcomeBacked: boolean },
+  event: Pick<BanditObservation, 'eventId' | 'outcomeBacked' | 'spread' | 'trustFailure'>,
   content?: string | null,
 ): BanditObservation | null {
   const normalized = family === 'topic' ? canonicalizeTopicArmKey(arm, content) : arm?.trim();
   if (!normalized || normalized === 'unknown') return null;
-  return { family, arm: normalized, reward, weight, eventId: event.eventId, outcomeBacked: event.outcomeBacked };
+  return { family, arm: normalized, reward, weight, ...event };
 }
 
 /**
@@ -241,9 +257,12 @@ function buildFamilyObservation(
  */
 export function episodeBanditReward(episode: Pick<OutcomeEpisode, 'stage' | 'reward'>): number {
   const { reward, stage } = episode;
+  const delayed = reward.observedSpreadLift === undefined
+    ? clamp(reward.delayedTotal / LEGACY_DELAYED_REWARD_SCALE, -1, 1)
+    : reward.delayedTotal;
   const base = stage === 'final'
     ? (FINAL_STAGE_IMMEDIATE_WEIGHT * reward.immediateTotal)
-      + (FINAL_STAGE_DELAYED_WEIGHT * clamp(reward.delayedTotal / DELAYED_REWARD_SCALE, -1, 1))
+      + (FINAL_STAGE_DELAYED_WEIGHT * delayed)
     : reward.total;
   const capped = reward.deletionPenalty < 0 ? Math.min(base, reward.deletionPenalty) : base;
   return clamp((clamp(capped, -1, 1) + 1) / 2, 0.02, 0.98);
@@ -252,7 +271,7 @@ export function episodeBanditReward(episode: Pick<OutcomeEpisode, 'stage' | 'rew
 function collectEpisodeObservations(
   episodes: OutcomeEpisode[],
   allTweets: Tweet[],
-  performanceHistory: TweetPerformance[] = [],
+  performanceHistory: TweetPerformance[], reference: HumanSpreadBaseline, complaints: Set<string>, asOf: number,
 ): BanditObservation[] {
   const tweetById = new Map(allTweets.map((tweet) => [String(tweet.id), tweet]));
   const performanceByTweetId = new Map(performanceHistory.filter((entry) => entry.tweetId).map((entry) => [String(entry.tweetId), entry]));
@@ -269,14 +288,18 @@ function collectEpisodeObservations(
     const qualityEvidenceWeight = historicalEntry
       ? historicalPerformanceEvidenceWeight(historicalEntry)
       : 1;
-    const weight = recencyWeight(episode.observedAt)
+    const weight = recencyWeight(episode.observedAt, asOf)
       * (episode.stage === 'final' ? 1.1 : 0.9)
       * qualityEvidenceWeight;
     const length = getLengthBucketFromText(tweet?.content || '');
     const tags = episode.featureTags;
-    const event = { eventId: `episode:${episode.tweetId}`, outcomeBacked: episode.stage === 'final' };
+    const event = { eventId: `episode:${episode.tweetId}`, outcomeBacked: episode.stage === 'final',
+      trustFailure: episode.signals.some(signal => signal === 'deleted_from_x' || signal === 'deleted_from_queue')
+        || complaints.has(episode.xTweetId || ''),
+      spread: historicalEntry && episode.stage === 'final' ? endorsementGatedSpreadEngagement(historicalEntry, reference) : undefined };
 
     observations.push(
+      buildFamilyObservation('posture', observedPosture(tweet) || observedPosture(historicalEntry), reward, weight, event),
       buildFamilyObservation('format', episode.format, reward, weight, event),
       buildFamilyObservation('topic', episode.topic, reward, weight, event, tweet?.content),
       buildFamilyObservation('length', length, reward, weight, event),
@@ -293,16 +316,16 @@ function collectEpisodeObservations(
 function collectFallbackPerformanceObservations(
   performanceHistory: TweetPerformance[],
   coveredTweetIds: Set<string>,
-  baseline?: { avgLikes: number; avgRetweets: number } | null,
+  reference: HumanSpreadBaseline, complaints: Set<string>, asOf: number,
 ): BanditObservation[] {
   const observations: BanditObservation[] = [];
 
   for (const entry of performanceHistory) {
     if (!isMaturePerformance(entry)) continue;
     if (entry.tweetId && coveredTweetIds.has(String(entry.tweetId))) continue;
-    const reward = performanceReward(entry, baseline, performanceHistory);
+    const reward = clamp(.5 + .48 * Math.tanh(measuredSpreadLift(entry, reference)));
     const qualityEvidenceWeight = historicalPerformanceEvidenceWeight(entry);
-    const weight = recencyWeight(entry.checkedAt)
+    const weight = recencyWeight(entry.checkedAt, asOf)
       * sourceSignalWeight(entry.source)
       * qualityEvidenceWeight;
     const featureTags = extractCandidateFeatureTags(entry.content, {
@@ -310,9 +333,11 @@ function collectFallbackPerformanceObservations(
       thesisHint: entry.thesis,
     });
     const structure = entry.structure || extractStructureType(entry.content);
-    const event = { eventId: `performance:${entry.xTweetId || entry.tweetId}`, outcomeBacked: true };
+    const event = { eventId: `performance:${entry.xTweetId || entry.tweetId}`, outcomeBacked: true,
+      spread: endorsementGatedSpreadEngagement(entry, reference), trustFailure: complaints.has(entry.xTweetId) };
 
     observations.push(
+      buildFamilyObservation('posture', observedPosture(entry), reward, weight, event),
       buildFamilyObservation('format', entry.format, reward, weight, event),
       buildFamilyObservation('topic', entry.topic, reward, weight, event, entry.content),
       buildFamilyObservation('length', getLengthBucketFromText(entry.content), reward, weight, event),
@@ -329,7 +354,7 @@ function collectFallbackPerformanceObservations(
 function collectFeedbackObservations(
   feedback: FeedbackEntry[],
   allTweets: Tweet[],
-  episodeSignalsByTweetId: Map<string, Set<LearningSignalType>> = new Map(),
+  episodeSignalsByTweetId: Map<string, Set<LearningSignalType>>, asOf: number,
 ): BanditObservation[] {
   const tweetById = new Map(allTweets.map((tweet) => [String(tweet.id), tweet]));
   const observations: BanditObservation[] = [];
@@ -354,7 +379,7 @@ function collectFeedbackObservations(
     // the operator disliked and had no direct signal about what they endorsed.
     // Positive votes carry slightly less weight than negative ones because an
     // approval is cheaper to give than a rejection.
-    const weight = recencyWeight(entry.generatedAt)
+    const weight = recencyWeight(entry.generatedAt, asOf)
       * (entry.userProvidedReason ? 1.2 : 1)
       * (entry.rating === 'up' ? 0.85 : 1);
     const reward = entry.rating === 'up' ? 0.9 : 0.02;
@@ -362,7 +387,7 @@ function collectFeedbackObservations(
       topic: tweet?.topic,
       thesisHint: tweet?.thesis,
     });
-    const event = { eventId: `feedback:${index}`, outcomeBacked: false };
+    const event = { eventId: `feedback:${index}`, outcomeBacked: false, trustFailure: entry.rating === 'down' && entry.source === 'queue_delete' };
     const feedbackTopic = tweet?.topic || entry.topic;
     observations.push(
       buildFamilyObservation('format', tweet?.format || entry.format, reward, weight, event),
@@ -452,7 +477,7 @@ export function scoreTopicBanditSignal(
   }
 
   const outcomePulls = match.outcomePulls || 0;
-  const failures = match.failures || 0;
+  const failures = match.trustFailures ?? 0;
   const underTested = outcomePulls < EXPLOIT_LESSON_MIN_OUTCOME_PULLS;
   const prior = !underTested
     ? Number((clamp((match.meanReward - 0.5) * 2, -1, 1) * Math.min(1, outcomePulls / 6)).toFixed(4))
@@ -487,13 +512,14 @@ export function scoreTopicBanditSignal(
  * arm that has not yet been measured on X.
  */
 export function summarizeBanditExploitLessons(
-  policy: (Pick<BanditPolicy, 'formatArms' | 'hookArms' | 'toneArms' | 'structureArms'> & Partial<Pick<BanditPolicy, 'topicArms'>>) | null | undefined,
+  policy: (Pick<BanditPolicy, 'formatArms' | 'hookArms' | 'toneArms' | 'structureArms'> & Partial<Pick<BanditPolicy, 'topicArms' | 'postureArms'>>) | null | undefined,
   limit = 4,
 ): string[] {
   if (!policy) return [];
   const families: Array<{ label: string; arms: BanditArmScore[] }> = [
     { label: 'Format', arms: policy.formatArms || [] },
     { label: 'Topic', arms: policy.topicArms || [] },
+    { label: 'Posture', arms: policy.postureArms || [] },
     { label: 'Hook', arms: policy.hookArms || [] },
     { label: 'Tone', arms: policy.toneArms || [] },
     { label: 'Structure', arms: policy.structureArms || [] },
@@ -539,9 +565,10 @@ export interface LearnedArmPrior {
  * ordering less than a dozen do.
  */
 export function scoreLearnedArmPrior(
-  policy: (Pick<BanditPolicy, 'formatArms' | 'hookArms' | 'toneArms' | 'structureArms'> & Partial<Pick<BanditPolicy, 'topicArms'>>) | null | undefined,
+  policy: (Pick<BanditPolicy, 'formatArms' | 'hookArms' | 'toneArms' | 'structureArms'> & Partial<Pick<BanditPolicy, 'topicArms' | 'postureArms'>>) | null | undefined,
   tags: {
     format?: string | null;
+    posture?: string | null;
     topic?: string | null;
     hook?: string | null;
     tone?: string | null;
@@ -551,6 +578,7 @@ export function scoreLearnedArmPrior(
   if (!policy) return { prior: 0, evidenceArms: 0, families: [] };
   const lookups: Array<{ family: BanditArmFamily; arms: BanditArmScore[]; tag: string | null | undefined }> = [
     { family: 'format', arms: policy.formatArms || [], tag: tags.format },
+    { family: 'posture', arms: policy.postureArms || [], tag: tags.posture },
     { family: 'topic', arms: policy.topicArms || [], tag: tags.topic },
     { family: 'hook', arms: policy.hookArms || [], tag: tags.hook },
     { family: 'tone', arms: policy.toneArms || [], tag: tags.tone },
@@ -604,24 +632,27 @@ function buildPriorLookup(prior: BanditGlobalPrior | null | undefined, family: B
 }
 
 function buildArmScores(
-  family: BanditArmFamily,
-  candidates: string[],
-  observations: BanditObservation[],
-  globalPrior: BanditGlobalPrior | null | undefined,
+  family: BanditArmFamily, candidates: string[], observations: BanditObservation[],
+  globalPrior: BanditGlobalPrior | null | undefined, reference: HumanSpreadBaseline, random: () => number,
 ): BanditArmScore[] {
   const priorLookup = buildPriorLookup(globalPrior, family);
-  const grouped = new Map<string, { pulls: number; outcomePulls: number; rewardSum: number; failures: number }>();
-  for (const candidate of candidates) {
-    grouped.set(candidate, { pulls: 0, outcomePulls: 0, rewardSum: 0, failures: 0 });
-  }
-
+  const empty = () => ({ pulls: 0, outcomePulls: 0, rewardSum: 0, failures: 0, measured: 0, breakouts: 0, hits: 0, tail: 0, trust: 0 });
+  const grouped = new Map(candidates.map(candidate => [candidate, empty()]));
   for (const observation of observations) {
     if (observation.family !== family) continue;
-    const current = grouped.get(observation.arm) || { pulls: 0, outcomePulls: 0, rewardSum: 0, failures: 0 };
-    current.pulls += observation.weight;
-    if (observation.outcomeBacked) current.outcomePulls += observation.weight;
-    current.rewardSum += observation.reward * observation.weight;
-    if (observation.reward <= BANDIT_FAILURE_REWARD) current.failures += observation.weight;
+    const current = grouped.get(observation.arm) || empty();
+    const w = observation.weight;
+    current.pulls += w;
+    if (observation.outcomeBacked) current.outcomePulls += w;
+    current.rewardSum += observation.reward * w;
+    if (observation.reward <= BANDIT_FAILURE_REWARD) current.failures += w; // diagnostic only
+    if (observation.trustFailure) current.trust += w;
+    if (observation.spread !== undefined) {
+      current.measured += w;
+      if (reachesBreakoutPercentile(observation.spread, reference.p90)) current.breakouts += w;
+      if (observation.spread >= reference.p50) current.hits += w;
+      current.tail += Math.max(0, logLift(observation.spread, reference.p50)) * w;
+    }
     grouped.set(observation.arm, current);
   }
 
@@ -632,12 +663,19 @@ function buildArmScores(
       const priorPulls = DEFAULT_PRIOR_PULLS + (globalPulls * 0.45);
       const globalMeanReward = priorArm?.meanReward ?? DEFAULT_MEAN_REWARD;
       const alpha = 1 + local.rewardSum + (globalMeanReward * priorPulls);
-      const beta = 1 + Math.max(0, local.pulls - local.rewardSum) + ((1 - globalMeanReward) * priorPulls) + (local.failures * 0.2);
-      const meanReward = alpha / Math.max(alpha + beta, 1);
-      const uncertainty = Math.sqrt((alpha * beta) / (Math.pow(alpha + beta, 2) * (alpha + beta + 1)));
-      const loserPenalty = Math.min(0.12, local.failures * 0.04);
+      const beta = 1 + Math.max(0, local.pulls - local.rewardSum) + ((1 - globalMeanReward) * priorPulls);
+      const breakoutPosterior = { alpha: .5 + local.breakouts, beta: 4.5 + local.measured - local.breakouts };
+      const hitPosterior = { alpha: 1 + local.hits, beta: 1 + local.measured - local.hits };
+      const meanLogTail = local.tail / (local.measured + 2);
+      const posteriorMean = (p: { alpha: number; beta: number }) => p.alpha / (p.alpha + p.beta);
+      const legacyMean = alpha / (alpha + beta);
+      const extrapolate = (breakout: number, hit: number) => clamp(legacyMean * .32 + .34 + .62 * (breakout - .10)
+        + .10 * (hit - .5) + .14 * Math.log1p(meanLogTail) - .4 * local.trust / (local.pulls + priorPulls));
+      const meanReward = extrapolate(posteriorMean(breakoutPosterior), posteriorMean(hitPosterior));
+      const uncertainty = Math.sqrt(alpha * beta / ((alpha + beta) ** 2 * (alpha + beta + 1)));
       const explorationBonus = uncertainty * (local.pulls === 0 ? 1.25 : 1);
-      const thompsonScore = meanReward + explorationBonus - loserPenalty;
+      const thompsonScore = extrapolate(sampleBeta(breakoutPosterior.alpha, breakoutPosterior.beta, random),
+        sampleBeta(hitPosterior.alpha, hitPosterior.beta, random));
       const localShare = local.pulls / Math.max(local.pulls + priorPulls, 1);
       const source: BanditArmScore['source'] =
         local.pulls <= 0.2
@@ -662,7 +700,7 @@ function buildArmScores(
         uncertainty: Number(uncertainty.toFixed(4)),
         alpha: Number(alpha.toFixed(4)),
         beta: Number(beta.toFixed(4)),
-        ucbScore: Number(thompsonScore.toFixed(4)),
+        ucbScore: Number((meanReward + explorationBonus).toFixed(4)), breakoutPosterior, hitPosterior, meanLogTail, trustFailures: local.trust,
         thompsonScore: Number(thompsonScore.toFixed(4)),
         coldStart: local.pulls === 0,
         source,
@@ -688,14 +726,23 @@ export function buildBanditPolicy({
   allowedFormats,
   candidateTopics,
   baseline,
-  globalPrior,
+  globalPrior, seed, random = seed === undefined ? Math.random : seededBanditRandom(seed), complaintXTweetIds = [],
 }: BuildBanditPolicyOptions): BanditPolicy {
   ({ signals, feedback } = filterLearningEvidence(signals, feedback, allTweets));
-  const collapsed = collapsePerformanceSnapshotsWithStats(performanceHistory);
-  const uniqueHistory = collapsed.entries;
-  const matureHistory = uniqueHistory.filter(isMaturePerformance);
+  const now = Date.now();
+  const observed = performanceHistory.filter(row => Date.parse(row.checkedAt) <= now);
+  // Decay as of the UTC day and the newest real observation. Re-reading unchanged evidence cannot move a seeded arm.
+  const utcDayStart = Math.floor(now / 86_400_000) * 86_400_000;
+  const asOf = seed === undefined ? now : observed.reduce((latest, row) => Math.max(latest, Date.parse(row.checkedAt)), utcDayStart);
+  const collapsed = collapsePerformanceSnapshotsWithStats(observed);
+  const matureHistory = latestMatureMeasurements(observed, asOf);
+  const reference = buildHumanBaseline(matureHistory, asOf, baseline);
+  const complaints = new Set(complaintXTweetIds);
   const autopilotHistory = matureHistory.filter((entry) => entry.source === 'autopilot');
   const operatorHistory = matureHistory.filter((entry) => entry.source !== 'autopilot');
+  const generatedOriginals = autopilotHistory.filter(row => !row.referenceType && !row.followupForTweetId);
+  const priorOriginals = generatedOriginals.length ? generatedOriginals : operatorHistory.filter(verifiedHumanOriginal);
+  const priorTotal = priorOriginals.reduce((sum, row) => sum + spreadPredictionTarget(measuredSpreadLift(row, reference)), 0);
   const trainingHistory = operatorHistory.length > 0
     ? matureHistory
     : autopilotHistory.length >= 10
@@ -714,8 +761,8 @@ export function buildBanditPolicy({
     agentId: allTweets[0]?.agentId || 'agent',
     tweets: allTweets,
     signals,
-    performanceHistory: uniqueHistory,
-    baseline,
+    performanceHistory: observed,
+    baseline, now: asOf,
   });
   // Every tweet with an episode is covered: its performance lift is already
   // inside the episode reward. Excluding manual tweets here double-counted
@@ -727,9 +774,9 @@ export function buildBanditPolicy({
   const coveredTweetIds = new Set(episodes.map((episode) => String(episode.tweetId)));
   const episodeSignalsByTweetId = new Map(episodes.map((episode) => [String(episode.tweetId), new Set(episode.signals)]));
   const observations = [
-    ...collectEpisodeObservations(episodes, allTweets, uniqueHistory),
-    ...collectFallbackPerformanceObservations(uniqueHistory, coveredTweetIds, baseline),
-    ...collectFeedbackObservations(feedback, allTweets, episodeSignalsByTweetId),
+    ...collectEpisodeObservations(episodes, allTweets, matureHistory, reference, complaints, asOf),
+    ...collectFallbackPerformanceObservations(matureHistory, coveredTweetIds, reference, complaints, asOf),
+    ...collectFeedbackObservations(feedback, allTweets, episodeSignalsByTweetId, asOf),
   ];
   // Each event fans out to up to seven family observations; the learning tab
   // reads totalPulls as "how many things has the bandit seen", so count events.
@@ -746,15 +793,16 @@ export function buildBanditPolicy({
   const specificityCandidates = toCandidateList([...ALL_SPECIFICITY, ...trainingHistory.map((entry) => entry.specificity)]);
   const structureCandidates = toCandidateList([...ALL_STRUCTURES, ...trainingHistory.map((entry) => entry.structure || extractStructureType(entry.content))]);
 
-  const formatArms = buildArmScores('format', formatCandidates, observations, globalPrior);
-  const topicArms = buildArmScores('topic', topicCandidates, observations, globalPrior);
-  const lengthArms = buildArmScores('length', lengthCandidates, observations, globalPrior);
-  const hookArms = buildArmScores('hook', hookCandidates, observations, globalPrior);
-  const toneArms = buildArmScores('tone', toneCandidates, observations, globalPrior);
-  const specificityArms = buildArmScores('specificity', specificityCandidates, observations, globalPrior);
-  const structureArms = buildArmScores('structure', structureCandidates, observations, globalPrior);
+  const formatArms = buildArmScores('format', formatCandidates, observations, globalPrior, reference, random);
+  const topicArms = buildArmScores('topic', topicCandidates, observations, globalPrior, reference, random);
+  const lengthArms = buildArmScores('length', lengthCandidates, observations, globalPrior, reference, random);
+  const hookArms = buildArmScores('hook', hookCandidates, observations, globalPrior, reference, random);
+  const toneArms = buildArmScores('tone', toneCandidates, observations, globalPrior, reference, random);
+  const specificityArms = buildArmScores('specificity', specificityCandidates, observations, globalPrior, reference, random);
+  const structureArms = buildArmScores('structure', structureCandidates, observations, globalPrior, reference, random);
 
-  const allArmGroups = [formatArms, topicArms, lengthArms, hookArms, toneArms, specificityArms, structureArms];
+  const postureArms = buildArmScores('posture', POSTURES, observations, globalPrior, reference, random);
+  const allArmGroups = [formatArms, topicArms, lengthArms, hookArms, toneArms, specificityArms, structureArms, postureArms];
   const localEvidenceWeight = Number((
     allArmGroups.flat().reduce((sum, arm) => sum + arm.localShare, 0) /
     Math.max(allArmGroups.flat().length, 1)
@@ -785,6 +833,7 @@ export function buildBanditPolicy({
 
   return {
     trainingSource,
+    accountOutcomePrior: { samples: priorOriginals.length, mean: (2 + priorTotal) / (4 + priorOriginals.length) },
     totalPulls,
     successThreshold,
     globalPriorWeight,
@@ -795,7 +844,7 @@ export function buildBanditPolicy({
     hookArms,
     toneArms,
     specificityArms,
-    structureArms,
+    structureArms, postureArms,
     summary,
     evidence: {
       performanceRows: collapsed.inputRows,

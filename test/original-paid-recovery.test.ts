@@ -51,6 +51,19 @@ describe('bounded paid-original recovery capture', () => {
     expect(recovery.entries[0].drafts[0].draft.status).toBe('pending_assessment');
   });
 
+  it('retains both same-premise writers and treats a decision on either as final across a policy change', () => {
+    const job = fixture();
+    const second = structuredClone(job.checkpoints['drafts_ready:idea-0'] as DraftEvaluation[]).map(row => ({
+      ...row, draft: { ...row.draft, id: row.draft.id + '-second', generationProvider: 'anthropic' as const },
+    }));
+    job.checkpoints['tournament_writer_drafts:idea-0'] = second;
+    expect(captureOriginalPaidRecovery(job)!.entries[0].drafts.map(row => row.draft.id)).toEqual([
+      'draft-0-0', 'draft-0-1', 'draft-0-2', ...second.map(row => row.draft.id),
+    ]);
+    job.checkpoints['tournament_writer_assessed:idea-0'] = { selected: [{ draftCandidateId: second[0].draft.id }], drafts: second };
+    expect(captureOriginalPaidRecovery(job)).toMatchObject({ entries: [], excludedIdeaIds: ['idea-0'] });
+  });
+
   it('requires attempt provenance for a completed empty assessment', () => {
     const job = fixture(); job.checkpoints.attemptedIdeas = [];
     expect(captureOriginalPaidRecovery(job)?.entries).toEqual([]);
@@ -185,7 +198,9 @@ describe('bounded paid-original recovery capture', () => {
     const raw = { result: { text: 'raw paid output' }, call: { estimatedCostUsd: 0.5 } };
     await session.write(job => ({ ...job, status: 'deferred', owner: null, leaseUntil: 0,
       checkpoints: { ...old.checkpoints, originalProductionVersion: 'simple-original-2',
-        'call:tweet_writing:original': raw, callHistory: [raw.call] } }));
+        'call:tweet_writing:original': raw, callHistory: [raw.call],
+        'tournament:idea-0': 'idea-0', 'tournament_writer_assessed:idea-0': { drafts: [], selected: [] },
+        'tournament_writer_drafts:idea-0': [], tournamentWinnerIdea: 'idea-0' } }));
     const next = (await claimGenerationJob(agentId, { different: 'input' }, 'new-policy', Date.now(), () => true))!;
     expect(next.id).toBe(session.job.id);
     expect(next.createdAt).toBe(session.job.createdAt);
@@ -197,6 +212,10 @@ describe('bounded paid-original recovery capture', () => {
     expect(next.checkpoints.callHistory).toEqual([raw.call]);
     expect(next.checkpoints['drafts_ready:idea-0']).toBeUndefined();
     expect(next.checkpoints['assessed:idea-0']).toBeUndefined();
+    expect(next.checkpoints['tournament_writer_assessed:idea-0']).toBeUndefined();
+    expect(next.checkpoints['tournament_writer_drafts:idea-0']).toBeUndefined();
+    expect(next.checkpoints['tournament:idea-0']).toBeUndefined();
+    expect(next.checkpoints.tournamentWinnerIdea).toBeUndefined();
     expect(next.checkpoints.ideas_ready).toBeUndefined();
   });
 

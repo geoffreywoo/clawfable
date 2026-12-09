@@ -5,6 +5,11 @@ import { freezeEditorialManifest, compareEditorialPolicies, saveEditorialManifes
 import { getGeneratedPublishIssue } from '@/lib/generation-origin';
 
 const context: EditorialContext = { contentMode: 'opinion', ownerGuidance: ['No invented experience'], supportedFacts: ['Acme says it crossed $100m ARR'], unresolvedClaims: [], voiceExamples: ['a voice example'], previousPremises: [] };
+it('versions the revised candidate contract and keeps score cutoffs out of judge instructions', () => {
+  const prompt = editorialPrompt('final', context);
+  expect(prompt.context.version).toBe('account-editorial-2');
+  expect(prompt.system).not.toMatch(/0?\.78\b|0?\.72\b/);
+});
 const assessment = (score = .9): EditorialAssessment => ({ editorialScore: score, explanation: 'A specific worthwhile opinion.', hardBlockers: [], diagnostics: ['contrast detected'],
   dimensions: Object.fromEntries(EDITORIAL_DIMENSIONS.map(d => [d, { score: d === 'originality' ? .3 : .9, explanation: d }])) as EditorialAssessment['dimensions'] });
 const baseline = { model: 'active', promptVersion: 'active-prompt', policyVersion: 'active-policy' };

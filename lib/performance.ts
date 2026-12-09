@@ -1,3 +1,7 @@
+import { buildCalibratorSamples, humanBreakoutAnchorCounts } from './growth-calibration';
+import { fitOutcomeCalibrator } from './outcome-calibrator';
+import { withEditorialProvenance } from './editorial-performance';
+import { buildHumanBaseline } from './human-spread';
 import { cachedAiValue } from './ai-value-cache';
 import { aiSpendContext } from './ai-budget';
 /**
@@ -15,7 +19,7 @@ import {
   getPerformanceHistory,
   addPerformanceEntry,
   getLearnings,
-  saveLearnings,
+  saveLearnings, weeklyOutcomeCalibrator,
   getAnalysis,
   getProtocolSettings,
   updateProtocolSettings,
@@ -25,6 +29,7 @@ import {
   getRecentMentions,
   updateTweet,
   getManualExampleCuration,
+  getEditorialLearningSignals,
   getLearningSignals,
   invalidateAgentConnection,
   saveViralityPostmortems,
@@ -54,12 +59,12 @@ import {
   computeRelativeSpreadSignal,
   endorsementGatedSpreadEngagement,
   weightedSpreadEngagement,
+  spreadPercentile,
 } from './performance-signals';
 import { canonicalizeLearningTopic, isEligibleForAccountPolicyLearning } from './learning-topic';
 import { isGeoffreyAccount } from './account-taste';
-import { applyVoiceCorpusMetadata, buildVoiceCorpusSnapshot, CLASSIFICATION_PENDING } from './voice-corpus';
+import { applyVoiceCorpusMetadata, buildVoiceCorpusSnapshot, isVerifiedHuman } from './voice-corpus';
 import { getOwnerAuthorshipAttestation } from './owner-authorship';
-import { attestedUnclassifiedDictionIds } from './original-voice-selection';
 import { classifyAudienceVoiceComplaint } from './audience-feedback';
 import { formatActionError, getTwitterRateLimitResetAt, isInvalidTwitterCredentialError, isRateLimitTwitterError, isTransientTwitterError } from './twitter-debug';
 import { hasRecentReadEndpointFailure } from './twitter-read-backoff';
@@ -724,7 +729,8 @@ export async function checkPerformance(
 
   const analysis = await getAnalysis(agent.id);
   const viralThreshold = analysis?.engagementPatterns?.viralThreshold || 30;
-  const performanceBaseline = buildPerformanceSignalBaseline(collapsed);
+  const performanceBaseline = buildHumanBaseline(existing);
+  const [followerSnapshot] = await getFollowerSnapshots(agent.id, 1);
 
   // Collect new checkpoints plus bounded classification and metric-migration
   // backlogs. Fresh snapshots let later runs move through old rows without
@@ -839,6 +845,8 @@ export async function checkPerformance(
       followupTrigger: ourTweet?.followupTrigger ?? undefined,
       trendFitScore: ourTweet?.trendFitScore ?? undefined,
       networkCluster: targetAudienceSegment,
+      followersCount: followerSnapshot?.followersCount,
+      posture: ourTweet?.posture,
       performanceCheckpoint,
       draftExperimentId: ourTweet?.draftExperimentId ?? undefined,
       experimentBatchId: ourTweet?.experimentBatchId ?? undefined,
@@ -856,12 +864,7 @@ export async function checkPerformance(
     entry.relativeSpreadScore = spreadSignal.score;
     entry.spreadMetricCoverage = spreadSignal.metricCoverage;
     entry.wasViral ||= spreadSignal.score >= 0.78;
-    entry.actionRewards = computeActionRewards(entry, {
-      avgLikes: analysis?.engagementPatterns?.avgLikes || performanceBaseline.likes,
-      avgRetweets: analysis?.engagementPatterns?.avgRetweets || performanceBaseline.retweets,
-      avgQuotes: performanceBaseline.quotes || undefined,
-      avgBookmarks: performanceBaseline.bookmarks || undefined,
-    });
+    entry.actionRewards = computeActionRewards(entry, performanceBaseline);
     entry.qualityAdjustedGrowthScore = entry.actionRewards.qualityAdjustedGrowthScore;
     entry.earlyVelocityScore = computeEarlyVelocityScore(entry);
 
@@ -945,15 +948,17 @@ export async function buildLearnings(
   options: { backfillAudienceFeedback?: boolean; refreshBlogGuide?: boolean; blogWritingGuide?: BlogWritingGuide | null } = {},
 ): Promise<AgentLearnings> {
   if (options.backfillAudienceFeedback !== false) await backfillAudienceVoiceComplaints(agent.id, 1000);
-  const rawHistory = await getPerformanceHistory(agent.id, 2000);
-  const [allTweets, manualExampleCuration, rawSignals, mentions, postLog, existingLearnings] = await Promise.all([
+  const rawHistory = await getPerformanceHistory(agent.id, 5000);
+  const [allTweets, manualExampleCuration, rawSignals, mentions, lineagePostLog, existingLearnings, attestation] = await Promise.all([
     getTweets(agent.id),
     getManualExampleCuration(agent.id),
-    getLearningSignals(agent.id, 500),
+    getEditorialLearningSignals(agent.id, 500),
     getRecentMentions(agent.id, 500).catch(() => []),
-    getPostLog(agent.id, 300).catch(() => []),
+    getPostLog(agent.id, 2000).catch(() => null),
     Promise.resolve(getLearnings(agent.id)).catch(() => null),
+    getOwnerAuthorshipAttestation(agent.id).catch(() => null),
   ]);
+  const postLog = lineagePostLog || [];
   let blogWritingGuide: BlogWritingGuide | undefined = options.blogWritingGuide ?? existingLearnings?.blogWritingGuide;
   if (!options.blogWritingGuide && options.refreshBlogGuide === true && isGeoffreyAccount(agent.handle)) {
     blogWritingGuide = await refreshGeoffreyBlogWritingGuide({
@@ -977,6 +982,13 @@ export async function buildLearnings(
     inhibitedRemovalSignalCount: rawSignals.length - verifiedSignals.length,
   };
 
+  const fitWeekly = async (snapshot: ReturnType<typeof buildVoiceCorpusSnapshot>) => {
+    if (agent.id !== '13' || !(await getProtocolSettings(agent.id)).durableGenerationEnabled) return existingLearnings?.outcomeCalibrator;
+    const now = Date.now();
+    return weeklyOutcomeCalibrator(agent.id, now, () => fitOutcomeCalibrator(
+      buildCalibratorSamples(withEditorialProvenance(agent.id, rawHistory, snapshot), allTweets, now),
+      { fittedAt: new Date(now).toISOString() }));
+  };
   if (history.length === 0) {
     const voiceCorpusSnapshot = buildVoiceCorpusSnapshot({
       agentId: agent.id,
@@ -988,6 +1000,7 @@ export async function buildLearnings(
       curation: manualExampleCuration,
     });
     const emptyLearnings: AgentLearnings = {
+      outcomeCalibrator: await fitWeekly(voiceCorpusSnapshot),
       learningDerivation,
       agentId: agent.id,
       updatedAt: new Date().toISOString(),
@@ -1012,6 +1025,7 @@ export async function buildLearnings(
         negativeCount: voiceCorpusSnapshot.negativeCount,
         excludedCount: voiceCorpusSnapshot.excludedCount,
         knownGeneratedAnchorCount: voiceCorpusSnapshot.knownGeneratedAnchorCount,
+        p90HumanAnchorRecall: humanBreakoutAnchorCounts(voiceCorpusSnapshot.entries).p90HumanAnchorRecall,
         generatedAt: voiceCorpusSnapshot.generatedAt,
       },
       styleModePerformance: buildStyleModePerformance([], allTweets, signals),
@@ -1032,26 +1046,11 @@ export async function buildLearnings(
     return emptyLearnings;
   }
 
-  const corpusInput = { agentId: agent.id, accountHandle: agent.handle, history, tweets: allTweets,
-    postLog, signals, curation: manualExampleCuration };
-  let voiceCorpusSnapshot = buildVoiceCorpusSnapshot(corpusInput);
-  if (!voiceCorpusSnapshot.active) {
-    const candidates = voiceCorpusSnapshot.entries.filter(entry => entry.provenance === 'timeline_unmatched'
-      && entry.exclusionReasons.length === 1 && entry.exclusionReasons[0] === CLASSIFICATION_PENDING);
-    if (candidates.length) {
-      const attestation = await getOwnerAuthorshipAttestation(agent.id).catch(() => null);
-      if (attestation) {
-        // A failed lineage read cannot establish authorship. Ordinary learning still has its primary corpus.
-        const drafts = await getDraftCandidates(agent.id, 1000).catch(() => null);
-        if (drafts) {
-          const ids = attestedUnclassifiedDictionIds({ agentId: agent.id, references: history,
-            tweets: allTweets, drafts, attestation }, new Set(candidates.map(entry => entry.xTweetId)), rawHistory);
-          if (ids.size) voiceCorpusSnapshot = buildVoiceCorpusSnapshot({ ...corpusInput,
-            attestedDiction: { ids, attestationId: attestation.id } });
-        }
-      }
-    }
-  }
+  const drafts = attestation && lineagePostLog ? await getDraftCandidates(agent.id, Infinity).catch(() => null) : null;
+  const voiceCorpusSnapshot = buildVoiceCorpusSnapshot({ agentId: agent.id, accountHandle: agent.handle,
+    history, rawHistory, tweets: allTweets, postLog, signals, curation: manualExampleCuration,
+    // Missing lineage cannot establish that a post was written outside the app.
+    ...(drafts ? { attestation, drafts } : {}) });
   await saveVoiceCorpusSnapshot(agent.id, voiceCorpusSnapshot);
   history = applyVoiceCorpusMetadata(history, voiceCorpusSnapshot);
 
@@ -1209,6 +1208,7 @@ export async function buildLearnings(
     .catch(async () => (await getLearnings(agent.id))?.insights || []);
 
   const learnings: AgentLearnings = {
+    outcomeCalibrator: await fitWeekly(voiceCorpusSnapshot),
     learningDerivation,
     agentId: agent.id,
     updatedAt: new Date().toISOString(),
@@ -1236,6 +1236,7 @@ export async function buildLearnings(
       negativeCount: voiceCorpusSnapshot.negativeCount,
       excludedCount: voiceCorpusSnapshot.excludedCount,
       knownGeneratedAnchorCount: voiceCorpusSnapshot.knownGeneratedAnchorCount,
+      p90HumanAnchorRecall: humanBreakoutAnchorCounts(voiceCorpusSnapshot.entries).p90HumanAnchorRecall,
       generatedAt: voiceCorpusSnapshot.generatedAt,
     },
     sourceLanePerformance,
@@ -1315,12 +1316,18 @@ function buildStartupRegisterExamples(
   pinnedXTweetIds: Set<string>,
 ): TweetPerformance[] {
   const now = Date.now();
+  const spreads = history.filter(isMaturePerformance).map(tweet => endorsementGatedSpreadEngagement(tweet));
+  const e95 = Math.max(500, spreadPercentile(spreads, .95));
+  const p90 = spreadPercentile(spreads, .90);
   const scored = history
     .map((tweet) => {
       const haystack = `${tweet.topic || ''} ${tweet.content}`.toLowerCase();
       const topicHits = registerTermHits(haystack, STARTUP_REGISTER_TERMS);
       const startupJudgmentHits = registerTermHits(haystack, STARTUP_JUDGMENT_TERMS);
-      if (topicHits === 0 || startupJudgmentHits === 0) return null;
+      const spread = endorsementGatedSpreadEngagement(tweet);
+      const human = isVerifiedHuman(tweet.authorshipProvenance);
+      const breakout = human && isMaturePerformance(tweet) && spread > 0 && spread >= p90;
+      if (!breakout && (topicHits === 0 || startupJudgmentHits === 0)) return null;
 
       const content = tweet.content.trim();
       const prose = content
@@ -1332,7 +1339,7 @@ function buildStartupRegisterExamples(
         .trim();
       const proseWordCount = prose.split(/\s+/).filter(Boolean).length;
       const timestampLines = content.split('\n').filter((line) => /^\s*\d{1,2}:\d{2}\s*[-–]/.test(line)).length;
-      const mediaDependent = /https?:\/\/\S+/i.test(content) && proseWordCount < 16;
+      const mediaDependent = /https?:\/\/\S+/i.test(content) && proseWordCount < 12;
       const promotionalCaption = /\b(?:follow me|new interview|day \d+ with|powered by)\b/i.test(content);
       if (mediaDependent || timestampLines >= 2 || promotionalCaption) return null;
       const lowerOpening = /^[a-z0-9]/.test(content);
@@ -1341,12 +1348,12 @@ function buildStartupRegisterExamples(
       const directQuestion = content.includes('?');
       const firstPerson = /\b(?:i|we|my|our)\b/i.test(content);
       const stiffHits = registerTermHits(content, STIFF_REGISTER_TERMS);
-      const generatedRisk = assessGeneratedWritingPatterns(content).score;
+      const generatedRisk = assessGeneratedWritingPatterns(content, { mode: 'corpus' }).score;
       const incompleteLongPost = content.length > 180 && /(?:,|&|\b(?:and|or|the|a))\s*$/i.test(content);
-      if (stiffHits >= 2 || generatedRisk >= 0.32 || incompleteLongPost) return null;
+      if ((!human && (stiffHits >= 2 || generatedRisk >= 0.32)) || incompleteLongPost) return null;
       const ageDays = Math.max(0, (now - Date.parse(tweet.postedAt || tweet.checkedAt)) / (24 * 60 * 60 * 1000));
       const recency = Math.max(0, 1 - (ageDays / 60));
-      const engagement = Math.min(1, Math.log1p(weightedEngagementScore(tweet)) / Math.log(180));
+      const engagement = Math.min(1, Math.log1p(spread) / Math.log1p(e95));
       const pinned = pinnedXTweetIds.has(String(tweet.xTweetId));
       const score =
         Math.min(0.32, topicHits * 0.08)
@@ -1362,10 +1369,10 @@ function buildStartupRegisterExamples(
         - (stiffHits * 0.18)
         - (generatedRisk * 0.2);
 
-      return { tweet, score };
+      return { tweet, score: human ? .70 * engagement + .12 * recency + .10 * Number(pinned) + .08 * Math.min(1, topicHits + casualHits) : score, breakout };
     })
-    .filter((entry): entry is { tweet: TweetPerformance; score: number } => Boolean(entry))
-    .sort((a, b) => b.score - a.score || weightedEngagementScore(b.tweet) - weightedEngagementScore(a.tweet));
+    .filter((entry): entry is { tweet: TweetPerformance; score: number; breakout: boolean } => Boolean(entry))
+    .sort((a, b) => Number(b.breakout) - Number(a.breakout) || b.score - a.score || weightedEngagementScore(b.tweet) - weightedEngagementScore(a.tweet));
 
   const selected: TweetPerformance[] = [];
   for (const { tweet } of scored) {
@@ -1395,6 +1402,7 @@ function buildOperatorVoiceReference(
     Date.parse(b.postedAt || b.checkedAt) - Date.parse(a.postedAt || a.checkedAt)
   );
   const hasStandaloneSubstance = (tweet: TweetPerformance) => {
+    if (isVerifiedHuman(tweet.authorshipProvenance) && tweet.voiceCorpusDispositions?.includes('diction_anchor')) return true;
     const prose = tweet.content
       .replace(/https?:\/\/\S+/gi, ' ')
       .replace(/@\w+/g, ' ')
@@ -1719,7 +1727,7 @@ Generate prescriptive rules for improving content quality. Focus on style patter
  * Called after buildLearnings when we have enough data.
  */
 export async function autoAdjustSettings(agentId: string, learnings: AgentLearnings): Promise<void> {
-  if (learnings.sourceBreakdown?.trainingSource !== 'autopilot') return;
+  if (!['mixed', 'autopilot'].includes(learnings.sourceBreakdown?.trainingSource || '')) return;
   if (learnings.totalTracked < 10) return; // Need enough data
 
   const settings = await getProtocolSettings(agentId);
@@ -1781,7 +1789,7 @@ export async function autoAdjustSettings(agentId: string, learnings: AgentLearni
 /**
  * Auto re-analyze account if analysis is stale (older than 7 days).
  */
-export async function maybeReanalyze(agent: Agent): Promise<boolean> {
+export async function maybeReanalyze(agent: Agent, options: { propagateFailure?: boolean } = {}): Promise<boolean> {
   if (!agent.apiKey || !agent.apiSecret || !agent.accessToken || !agent.accessSecret || !agent.xUserId) {
     return false;
   }
@@ -1864,6 +1872,7 @@ export async function maybeReanalyze(agent: Agent): Promise<boolean> {
             ? 'x_transient'
             : 'reanalyze_account',
     }).catch(() => null);
+    if (options.propagateFailure) throw err;
     return false;
   }
 }

@@ -261,7 +261,7 @@ describe('buildOutcomeEpisode', () => {
     // baseline derived from history on the same spread scale, lift must be
     // near zero - the old like/RT-only baseline read this as a big win.
     const rows = Array.from({ length: 8 }, (_, index) => performance({
-      tweetId: `median-${index}`,
+      source: 'manual', tweetId: `median-${index}`,
       xTweetId: `x-median-${index}`,
       likes: 12,
       retweets: 2,

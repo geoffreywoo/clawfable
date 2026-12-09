@@ -1,15 +1,16 @@
 import { createHash } from 'node:crypto';
 import type { Tweet, TweetPerformance } from './types';
-import { median } from './performance-signals';
+import { verifiedHumanOriginal, buildHumanBaseline, reachesBreakoutPercentile } from './human-spread';
+import { endorsementGatedSpreadEngagement, median } from './performance-signals';
 
-export const EDITORIAL_TOPIC_LEARNING_VERSION = 'editorial-topic-outcomes-1';
+export const EDITORIAL_TOPIC_LEARNING_VERSION = 'editorial-topic-outcomes-2';
 const DAY = 86_400_000;
 const WINDOW_DAYS = 90;
 const MINIMUM_MATURE_HOURS = 18;
 const MINIMUM_BASELINE_POSTS = 5;
 const MINIMUM_TOPIC_POSTS = 2;
 const PRIOR_POSTS = 4;
-const MAXIMUM_ADJUSTMENT = .12;
+const MAXIMUM_ADJUSTMENT = .25;
 
 /** Descriptive within-topic comparison of published writing, independent of author identity. */
 export interface EditorialSpreadComparison {
@@ -36,6 +37,8 @@ export interface EditorialTopicOutcomePrior {
   baselineEngagement: number;
   observedEngagement: number;
   smoothedEngagement: number;
+  breakoutRate?: number;
+  humanPosts?: number;
   confidence: number;
   adjustment: number;
   evidenceIds: string[];
@@ -132,11 +135,20 @@ export function buildEditorialTopicOutcomeLearning({ tweets, performance, now = 
     ownedOriginals.set(xTweetId, entries[0]);
   }
   type Sample = { xTweetId: string; topic: string; topicKey: string; checkedAt: string; checked: number;
-    postedAt: string; score: number; evidenceId: string; measuredShape?: MeasuredShape };
+    postedAt: string; score: number; weight: number; evidenceId: string; measuredShape?: MeasuredShape };
   const latest = new Map<string, Sample>();
+  const ownerId = [...owners][0];
+  const humanBaseline = buildHumanBaseline(performance.filter(row => !row.agentId || !ownerId || row.agentId === ownerId), now);
   for (const row of performance) {
     if (typeof row.xTweetId !== 'string') continue;
-    const original = ownedOriginals.get(row.xTweetId);
+    if (!/^[1-9]\d{0,29}$/.test(row.xTweetId)) continue;
+    if (row.agentId && ownerId && row.agentId !== ownerId) continue;
+    const human = verifiedHumanOriginal(row);
+    const external = human && !allByXId.has(row.xTweetId) && !row.tweetId;
+    const original = ownedOriginals.get(row.xTweetId) || (external ? {
+      id: `timeline:${row.xTweetId}`, agentId: ownerId || row.agentId, content: row.content, topic: row.topic,
+      postedAt: row.postedAt, followupForTweetId: undefined, quoteTweetId: undefined,
+    } : undefined);
     if (!original || row.tweetId && String(row.tweetId) !== String(original.id)) continue;
     if (!['autopilot', 'manual', 'timeline'].includes(row.source) || row.experimentHoldout === true
       || row.referenceType === 'replied_to' || row.referenceType === 'retweeted') continue;
@@ -156,13 +168,13 @@ export function buildEditorialTopicOutcomeLearning({ tweets, performance, now = 
     const key = editorialTopicKey(topic);
     const usableTopic = topic.length <= 160 && !['', 'unknown', 'general'].includes(key);
     // This is observed spread, not a forecast or a sticky viral classification.
-    const score = row.likes + row.retweets * 3 + row.replies * 2 + (row.quotes || 0) * 5 + (row.bookmarks || 0) * 4;
-    if (!Number.isSafeInteger(score)) continue;
+    const score = endorsementGatedSpreadEngagement(row, humanBaseline);
+    if (!Number.isFinite(score)) continue;
     const evidenceId = `topic-outcome:${digest([original.agentId, original.id, row.xTweetId, original.postedAt,
       usableTopic ? key : '', row.postedAt, row.checkedAt,
       row.likes, row.retweets, row.replies, row.quotes ?? null, row.bookmarks ?? null, row.impressions])}`;
     const sample: Sample = { xTweetId: row.xTweetId, topic: usableTopic ? topic : '', topicKey: usableTopic ? key : '',
-      postedAt: row.postedAt, checkedAt: row.checkedAt, checked, score, evidenceId };
+      postedAt: row.postedAt, checkedAt: row.checkedAt, checked, score, weight: human ? 1.5 : 1, evidenceId };
     // Do not attribute a quoted post, media attachment, or edited/missing text's reach
     // to the phrasing of a text original. Likes, approval and model scores never enter this rate.
     if (row.impressions >= 100 && row.retweets <= row.impressions && !row.referenceType && !row.hasMedia
@@ -193,8 +205,8 @@ export function buildEditorialTopicOutcomeLearning({ tweets, performance, now = 
   const samples = [...latest.values()].sort((a, b) => a.xTweetId.localeCompare(b.xTweetId));
   const baselineEvidenceIds = samples.map(row => row.evidenceId);
   const learningId = `topic-learning:${digest([EDITORIAL_TOPIC_LEARNING_VERSION,
-    samples.map(row => [row.evidenceId, row.topicKey, row.measuredShape?.hook, row.measuredShape?.structure])])}`;
-  const baseline = samples.length ? samples.reduce((sum, row) => sum + row.score, 0) / samples.length : 0;
+    samples.map(row => [row.evidenceId, row.topicKey, row.weight, row.measuredShape?.hook, row.measuredShape?.structure])])}`;
+  const baseline = samples.length ? samples.reduce((sum, row) => sum + row.score * row.weight, 0) / samples.reduce((sum, row) => sum + row.weight, 0) : 0;
   const grouped = new Map<string, Sample[]>();
   for (const sample of samples) {
     if (!sample.topicKey) continue;
@@ -203,19 +215,21 @@ export function buildEditorialTopicOutcomeLearning({ tweets, performance, now = 
   }
   const topics: EditorialTopicOutcomePrior[] = samples.length < MINIMUM_BASELINE_POSTS ? []
     : [...grouped.entries()].filter(([, rows]) => rows.length >= MINIMUM_TOPIC_POSTS).map(([topicKey, rows]) => {
-      const total = rows.reduce((sum, row) => sum + row.score, 0);
-      const smoothed = (total + baseline * PRIOR_POSTS) / (rows.length + PRIOR_POSTS);
-      const confidence = rows.length / (rows.length + PRIOR_POSTS);
+      const weight = rows.reduce((sum, row) => sum + row.weight, 0);
+      const total = rows.reduce((sum, row) => sum + row.score * row.weight, 0);
+      const breakoutRate = rows.reduce((sum, row) => sum + (reachesBreakoutPercentile(row.score, humanBaseline.p90) ? row.weight : 0), 0) / weight;
+      const smoothed = (total + baseline * PRIOR_POSTS) / (weight + PRIOR_POSTS);
+      const confidence = weight / (weight + PRIOR_POSTS);
       // Smoothing already shrinks sparse data toward the account baseline.
-      // One doubling/halving cannot contribute more than the bounded .12.
+      // Keep topic outcomes subordinate to author fit and current evidence.
       const adjustment = Math.max(-MAXIMUM_ADJUSTMENT, Math.min(MAXIMUM_ADJUSTMENT,
-        Math.log2((smoothed + 1) / (baseline + 1)) * .12));
+        Math.log2((smoothed + 1) / (baseline + 1)) * .18 + confidence * (breakoutRate - .1) * .15));
       const evidenceIds = rows.map(row => row.evidenceId);
       const spreadEvidence = compareWritingShapes(rows);
       return { id: `topic-prior:${digest([EDITORIAL_TOPIC_LEARNING_VERSION, topicKey, learningId, evidenceIds])}`,
         topic: [...rows].sort((a, b) => b.checked - a.checked || a.evidenceId.localeCompare(b.evidenceId))[0].topic,
         topicKey, sampleCount: rows.length, baselinePostCount: samples.length, baselineEngagement: round(baseline),
-        observedEngagement: round(total / rows.length), smoothedEngagement: round(smoothed), confidence: round(confidence),
+        observedEngagement: round(total / weight), breakoutRate: round(breakoutRate), humanPosts: rows.filter(row => row.weight > 1).length, smoothedEngagement: round(smoothed), confidence: round(confidence),
         adjustment: round(adjustment), evidenceIds, xTweetIds: rows.map(row => row.xTweetId),
         ...(spreadEvidence.length ? { spreadEvidence } : {}),
         latestMeasuredAt: [...rows].sort((a, b) => b.checked - a.checked)[0].checkedAt };

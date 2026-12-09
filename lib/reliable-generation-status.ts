@@ -1,6 +1,7 @@
+import { forecastUpcomingPostingSlots } from './original-post-cadence';
 import {aiBudgetDay, committedAiSpend, getAiBudgetSummary, type AiSpendLedger} from './ai-budget';
 import {getGenerationJob, getGenerationCanary, getRetiredGenerationCanary, type GenerationJob} from './generation-job';
-import {getAiOperationalState, getGenerationRuns, getTweets, getAgent, getIdeaCandidates, getDraftCandidates, getProtocolSettings} from './kv-storage';
+import {getAiOperationalState, getGenerationRuns, getTweets, getAgent, getIdeaCandidates, getDraftCandidates, getProtocolSettings, getPostLog} from './kv-storage';
 import type {GenerationRunTrace, Tweet, IdeaCandidate, DraftCandidate} from './types';
 import {editorialRejectionCodes} from './candidate-disposition';
 import {getOriginalPostDispatch} from './original-post-dispatch';
@@ -72,20 +73,23 @@ export function originalGenerationNextAction(job: GenerationJob | null, publisha
 }
 
 export async function getReliableGenerationStatus(agentId:string) {
-  const [job,canary,budget,tweets,runs,ledger,agent,dispatch,ideas,drafts,retired,settings]=await Promise.all([
+  const [job,canary,budget,tweets,runs,ledger,agent,dispatch,ideas,drafts,retired,settings,postLog]=await Promise.all([
     getGenerationJob(agentId),getGenerationCanary(agentId),getAiBudgetSummary(agentId),getTweets(agentId),getGenerationRuns(agentId,120),getAiOperationalState<AiSpendLedger>(agentId,'spend'),getAgent(agentId),getOriginalPostDispatch(agentId),getIdeaCandidates(agentId,600),getDraftCandidates(agentId,600),
-    getRetiredGenerationCanary(agentId),getProtocolSettings(agentId),
+    getRetiredGenerationCanary(agentId),getProtocolSettings(agentId),getPostLog(agentId,400),
   ]);
   const {inspectPublishableOriginalQueue}=await import('./autopilot');
   const publishable=agent ? await inspectPublishableOriginalQueue(agent) : [];
   const campaignCommittedUsd=canary ? Object.values(ledger?.attempts || {}).filter(a=>a.campaignId===canary.id).reduce((n,a)=>n+committedAiSpend(a),0) : 0;
   const targetDepth = Math.max(1, settings.minQueueSize || 5);
   const blocker=dispatch?.state==='dispatched' ? 'x_publication_unresolved' : job?.blocker || null;
+  const {coveredSlots, uncoveredSlots, refillableSlots, beyondFreshHorizonUncoveredSlots, expiringBeforeSlotIds} = forecastUpcomingPostingSlots(agentId, postLog, publishable, targetDepth, settings.postsPerDay);
   const nextAction=blocker==='x_publication_unresolved' ? 'Reconcile the official X receipt before another original write.'
-    : originalGenerationNextAction(job,publishable.length,targetDepth);
+    : refillableSlots === 0 && coveredSlots < targetDepth
+      ? 'No refill is due. Recheck when a queued draft is consumed or another slot enters the next 24 hours.'
+      : originalGenerationNextAction(job,coveredSlots,targetDepth);
   const trace=runs.find(r=>r.id===job?.id);
   const failureDiagnostics=generationFailureDiagnostics(job?.id,drafts,job?.checkpoints?.selectedIdeas as string[] | undefined);
-  return {publishableDepth:publishable.length,targetDepth,blocker,nextAction,
+  return {publishableDepth:publishable.length,coveredSlots,uncoveredSlots,refillableSlots,beyondFreshHorizonUncoveredSlots,expiringBeforeSlotIds,targetDepth,blocker,nextAction,
     portfolioSnapshot: {
       version: ANTIFUND_PORTFOLIO_SNAPSHOT_VERSION,
       expiresAt: ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT,

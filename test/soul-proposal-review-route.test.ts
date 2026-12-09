@@ -1,3 +1,4 @@
+import { writeLearnedSoul } from '@/lib/learned-soul-section';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createAgent,
@@ -77,13 +78,14 @@ describe('soul evolution proposal review route', () => {
     expect(body.state.pendingProposal).toBeNull();
 
     const updated = await getAgent(agent.id);
-    expect(updated?.soulMd).toBe(PROPOSED_SOUL);
+    const expected = writeLearnedSoul(CURRENT_SOUL, `Never open with "most people don't realize".`);
+    expect(updated?.soulMd).toBe(expected);
 
     const settings = await getProtocolSettings(agent.id);
     expect(settings.lastEvolvedAt).toBeTruthy();
 
     const versions = await getSoulVersions(agent.id);
-    const applied = versions.find((version) => version.soulMd === PROPOSED_SOUL && !version.reason.startsWith('PENDING:'));
+    const applied = versions.find((version) => version.soulMd === expected && !version.reason.startsWith('PENDING:'));
     expect(applied?.reason).toBe('Approved by operator: added an anti-goal for stock AI openers');
     expect(versions.some((version) => version.soulMd === CURRENT_SOUL && version.reason.startsWith('Replaced by approved proposal'))).toBe(true);
 
@@ -98,7 +100,7 @@ describe('soul evolution proposal review route', () => {
     const state = resolveSoulEvolutionState({
       settings,
       versions,
-      currentSoulMd: PROPOSED_SOUL,
+      currentSoulMd: expected,
     });
     expect(state.pendingProposal).toBeNull();
   });

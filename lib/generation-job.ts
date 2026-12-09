@@ -9,6 +9,7 @@ import { isPrimaryAgentId } from './primary-account';
 export const GENERATION_JOB_VERSION = 'durable-original-2';
 export const GENERATION_JOB_NAMESPACE = 'generation-job';
 export interface GenerationJob {
+  experimentHoldout?: boolean;
   version: string;
   id: string;
   policy: string;
@@ -69,7 +70,11 @@ export async function claimGenerationJob(agentId: string, input: unknown, policy
       // contracts replay, changed prompts buy only that affected stage.
       const paidRecovery = captureOriginalPaidRecovery(current);
       value.status='running';value.result=undefined;value.blocker=null;value.nextAttemptAt=0;
-      value.checkpoints=Object.fromEntries(Object.entries(current.checkpoints).filter(([key])=>!['ideaNormalizationVersion','ideas_ready','subjects_ready','briefs'].includes(key) && !key.startsWith('assessed:') && !key.startsWith('drafts_ready') && !key.startsWith('repair:')));
+      value.checkpoints = Object.fromEntries(Object.entries(current.checkpoints).filter(([key]) =>
+        !['ideaNormalizationVersion', 'ideas_ready', 'subjects_ready', 'briefs', 'tournamentWinnerIdea'].includes(key)
+        && !key.startsWith('assessed:') && !key.startsWith('drafts_ready') && !key.startsWith('repair:')
+        && !key.startsWith('tournament:') && !key.startsWith('tournament_skip:')
+        && !key.startsWith('tournament_writer_assessed:') && !key.startsWith('tournament_writer_drafts:')));
       if (paidRecovery) value.checkpoints[ORIGINAL_PAID_RECOVERY_KEY] = paidRecovery;
     }
     // Project only after the lease and reuse checks. A caller may omit data
@@ -116,13 +121,21 @@ export class GenerationJobSession {
       const expiredIdeaIds = [...new Set([...(prior.expiredIdeaIds as string[] || []), ...consumed])];
       const recoverable = (prior.paidRecoveryIdeaIds as string[] || []).filter(id => !expiredIdeaIds.includes(id));
       const queued = new Set(prior.queuedIdeas as string[] || []);
-      const reserveIdeas = (prior.reserveIdeas as string[] || []).filter(id => !expiredIdeaIds.includes(id)
+      // A funded tournament sibling can still use its own immutable writer and assessment.
+      const selection = prior.selectedIdeas as string[] || [];
+      const siblingIds = selection.some(id => Object.prototype.hasOwnProperty.call(prior, `tournament:${id}`)) ? selection : [];
+      const reserveIdeas = [...new Set([...(prior.reserveIdeas as string[] || []), ...siblingIds])].filter(id => !expiredIdeaIds.includes(id)
         && !survivingIds.includes(id) && !queued.has(id) && (!attemptedIdeas.includes(id) || recoverable.includes(id)));
       const checkpoints = { ...prior, attemptedIdeas, expiredIdeaIds, reserveIdeas,
+        ...(siblingIds.length ? { tournamentWinnerIdea: retained[0]?.ideaId ?? null } : {}),
         ...(prior.paidRecoveryIdeaIds ? { paidRecoveryIdeaIds: recoverable } : {}) };
       if (retained.length) return { ...current, status: 'assessed', result: retained, blocker: null, nextAttemptAt: 0,
         checkpoints: { ...checkpoints, selectedIdeas: survivingIds } };
-      return { ...current, owner: null, leaseUntil: 0, result: undefined, checkpoints,
+      const fundedSibling = siblingIds.find(id => reserveIdeas.includes(id) && Array.isArray(prior[`drafts_ready:${id}`]));
+      // Finish the surviving paid entry before opening another two-writer round.
+      const resume = fundedSibling ? { ...checkpoints, selectedIdeas: [fundedSibling],
+        [`tournament:${fundedSibling}`]: prior[`tournament:${fundedSibling}`] ?? null } : checkpoints;
+      return { ...current, owner: null, leaseUntil: 0, result: undefined, checkpoints: resume,
         status: reserveIdeas.length ? 'deferred' : 'failed', stage: reserveIdeas.length ? 'ideas_ready' : current.stage,
         blocker: reserveIdeas.length ? 'reserve_ready' : outcome,
         nextAttemptAt: now + (reserveIdeas.length ? 1000 : 30 * 60_000) };
@@ -133,7 +146,7 @@ export class GenerationJobSession {
     if (outcome === EXPIRED_ORIGINAL_RECEIPT_MESSAGE) outcome = 'subject_expired';
     const expiredIdea = this.selectedOriginalIdeaId;
     if (!result.length && expiredIdea && ['subject_expired', 'stale_evidence'].includes(outcome)
-      && (this.job.checkpoints.selectedIdeas as string[] | undefined)?.[0] === expiredIdea) {
+      && (this.job.checkpoints.selectedIdeas as string[] | undefined)?.includes(expiredIdea)) {
       await this.finishExpiredOriginalIdeas([expiredIdea], outcome);
       return;
     }
@@ -172,7 +185,8 @@ export async function acknowledgeGenerationQueue(agentId: string, runId: string,
         // Consume its eligibility, retaining every raw response and assessment.
         ...(current.checkpoints.paidRecoveryIdeaIds ? {paidRecoveryIdeaIds:(current.checkpoints.paidRecoveryIdeaIds as string[]).filter(id=>!used.has(id))} : {}),
       } : {}),...(queued ? {
-        queuedIdeas:[...new Set([...current.checkpoints.queuedIdeas as string[] || [],...current.checkpoints.selectedIdeas as string[] || []])],
+        queuedIdeas:[...new Set([...current.checkpoints.queuedIdeas as string[] || [],
+          ...(typeof current.checkpoints.tournamentWinnerIdea === 'string' ? [current.checkpoints.tournamentWinnerIdea] : current.checkpoints.selectedIdeas as string[] || [])])],
       } : {})}},result:undefined};
   });
 }

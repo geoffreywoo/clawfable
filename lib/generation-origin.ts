@@ -18,6 +18,8 @@ type GenerationOriginTweet = Pick<
   | 'draftCandidateId'
   | 'generationProvider'
   | 'generationModel'
+  | 'judgeProvider'
+  | 'judgeModel'
   | 'generationModelStack'
   | 'draftExperimentId'
   | 'rationale'

@@ -1,5 +1,10 @@
+import { buildLearnings } from '@/lib/performance';
+import { recordOwnerAuthorshipAttestation } from '@/lib/owner-authorship';
+import { humanAnchorAudit } from '@/lib/generation-quality-audit';
+import { assessGeneratedWritingPatterns } from '@/lib/writing-patterns';
+import { extractSpecificityType } from '@/lib/tweet-features';
 import { describe, expect, it } from 'vitest';
-import { getVoiceCorpusSnapshot, saveVoiceCorpusSnapshot } from '@/lib/kv-storage';
+import { createAgent, addPerformanceEntry, getVoiceCorpusSnapshot, saveVoiceCorpusSnapshot, upsertDraftCandidates } from '@/lib/kv-storage';
 import {
   buildVoiceCorpusSnapshot,
   VOICE_CORPUS_MIN_ANCHORS,
@@ -140,7 +145,7 @@ describe('versioned voice corpus', () => {
     expect(entry?.dispositions).not.toContain('diction_anchor');
   });
 
-  it('fills only missing diction slots with attested prose and keeps its unknown labels out of topic learning', () => {
+  it('keeps attested prose beyond the activation threshold and keeps unknown labels out of topic learning', () => {
     const history = NATIVE_TEXTS.map((_, i) => performance(i, {
       topic: 'general', format: 'unknown', tweetId: '', isTextComplete: true,
     }));
@@ -151,7 +156,7 @@ describe('versioned voice corpus', () => {
     const snapshot = buildVoiceCorpusSnapshot({ ...inputs, history, attestedDiction });
     const selected = snapshot.entries.filter(row => row.dispositions.includes('diction_anchor'));
     expect(snapshot.active).toBe(true);
-    expect(selected).toHaveLength(VOICE_CORPUS_MIN_ANCHORS);
+    expect(selected.length).toBeGreaterThan(VOICE_CORPUS_MIN_ANCHORS);
     expect(selected.every(row => row.dictionAuthorshipAttestationId === 'owner-statement'
       && row.topic === 'general' && !row.dispositions.includes('topic_signal'))).toBe(true);
     expect(selected.some(row => row.xTweetId === history[0].xTweetId)).toBe(false);
@@ -159,7 +164,7 @@ describe('versioned voice corpus', () => {
     const normal = buildVoiceCorpusSnapshot({ ...inputs, history: classified });
     const mixed = buildVoiceCorpusSnapshot({ ...inputs, history: classified, attestedDiction });
     expect(normal.active).toBe(true);
-    expect(mixed.snapshotId).toBe(normal.snapshotId);
+    expect(mixed.anchorCount).toBeGreaterThan(normal.anchorCount);
   });
 
   it('does not fill missing corpus capacity with uncertain authorship', () => {
@@ -417,4 +422,99 @@ describe('versioned voice corpus', () => {
       agentId: 'agent-corpus-atomic',
     });
   });
+});
+
+describe('attested timeline anchors', () => {
+  const attestation = { id: 'outside-prose', agentId: 'account', scope: 'posts_published_outside_clawfable' as const,
+    source: 'explicit_owner_statement' as const, statement: 'I wrote the posts I published outside the app.', recordedAt: '2026-06-01T00:00:00Z' };
+  const input = { agentId: 'account', attestation, tweets: [], signals: [], postLog: [],
+    curation: { pinnedXTweetIds: [], blockedXTweetIds: [], updatedAt: '' }, generatedAt: '2026-07-31T00:00:00Z' };
+  const row = (id: string, content: string, fields: Partial<TweetPerformance> = {}) =>
+    performance(1, { tweetId: '', xTweetId: id, content, topic: 'technology', source: 'timeline', isTextComplete: true, ...fields });
+
+  it('uses attestation, spread and amplification without excluding the author’s own generated-looking phrasing', () => {
+    const winner = row('winner', 'jus one guess. the real moat is the landlord with the only powered lot.', {
+      likes: 5000, retweets: 2200, quotes: 660, bookmarks: 760 });
+    const quote = row('quote', 'a paid seat for a machine sounds silly to me when the whole office fits in one rack.', { referenceType: 'quoted' });
+    const holdout = row('holdout', 'the longest line at the dinner was outside the room with the worst acoustics.');
+    const near = row('near', 'banks can rent the metal boxes but the land under the substation belongs to the county');
+    const machine = row('bot', 'an exchange with a broken matching engine is an expensive group chat.');
+    const manual = row('manual', 'the real moat is the diner that owns the parking lot. jus saying.');
+    const generated = { ...generatedTweet(manual), generationModel: null, generationProvider: null, id: 'manual-app' };
+    const sourceRows = [winner, quote, holdout, near, machine, manual,
+      row('low', 'founder investor venture capital startup funding rounds and valuation should all move together.'),
+      row('short-quote', 'looks like a fun evening.', { referenceType: 'quoted' }),
+      row('deictic', 'wild that the entire market is willing to pay a year of rent just to open the door', { referenceType: 'quoted' }),
+      row('promo', 'sign up to see the quarterly register tomorrow morning.'),
+      row('clipped', 'the actual bottleneck is the road outside the plant.', { isTextComplete: false }),
+      row('model', 'I asked @chatgpt about my tape.\nAssessment: a strong forehand.\nRating: very good.'),
+    ];
+    const snap = buildVoiceCorpusSnapshot({ ...input, history: sourceRows,
+      rawHistory: [...sourceRows, { ...holdout, reservedForEvaluation: true } as TweetPerformance],
+      tweets: [generated], drafts: [{ content: near.content.replace('metal', 'steel') }] as any,
+      postLog: [{ action: 'posted', source: 'cron', xTweetId: 'other', content: machine.content.toUpperCase() }] as any });
+    const entry = (id: string) => snap.entries.find(e => e.xTweetId === id)!;
+    expect(entry('winner')).toMatchObject({ provenance: 'attested_owner_external', authorshipConfidence: .96,
+      dictionAuthorshipAttestationId: attestation.id, dispositions: expect.arrayContaining(['diction_anchor']) });
+    expect(entry('winner').selectionScore).toBeGreaterThan(entry('low').selectionScore);
+    expect(entry('manual')).toMatchObject({ provenance: 'operator_composed', dispositions: expect.arrayContaining(['diction_anchor']) });
+    expect(entry('quote').dispositions).toContain('diction_anchor');
+    for (const id of ['near', 'bot']) expect(entry(id).provenance).toBe('known_clawfable_generated');
+    for (const id of ['near', 'bot', 'holdout', 'short-quote', 'deictic', 'promo', 'clipped', 'model'])
+      expect(entry(id).dispositions).not.toContain('diction_anchor');
+    expect(assessGeneratedWritingPatterns(winner.content).hits).toContain('copied-anchor-typo');
+    expect(assessGeneratedWritingPatterns(winner.content, { mode: 'corpus' }).hits).not.toContain('copied-anchor-typo');
+    const audit = humanAnchorAudit(snap.entries);
+    expect(audit.p90HumanAnchorRecall).toBe(1);
+    expect(audit.topExclusionReasonsByProvenance.human).toContainEqual({ value: 'quoted post', count: 2 });
+    expect(audit.topExclusionReasonsByProvenance.known_clawfable_generated).toContainEqual({ value: 'known Clawfable-generated post', count: 2 });
+    expect(humanAnchorAudit([]).p90HumanAnchorRecall).toBeNull();
+    expect(buildVoiceCorpusSnapshot({ ...input, attestation: { ...attestation, agentId: 'other' },
+      history: [winner] }).entries[0].provenance).toBe('timeline_unmatched');
+  });
+
+  it('counts short words in links and media and keeps genuine captions excluded', () => {
+    const body = 'we all go up to the old red barn on the hill';
+    const history = [row('link', body + ' https://example.org/a'),
+      row('short-link', 'we go up to the old red barn on the hill https://example.org/a'),
+      row('media', body + ' for lunch', { hasMedia: true }), row('caption', body, { hasMedia: true }),
+      row('linked-caption', 'watch the whole interview with us on the way to the old red barn https://example.org/a')];
+    const entries = buildVoiceCorpusSnapshot({ ...input, history }).entries;
+    const anchor = (id: string) => entries.find(e => e.xTweetId === id)!.exclusionReasons;
+    expect(anchor('link')).toEqual([]);
+    expect(anchor('short-link')).toContain('media or link dependent caption');
+    expect(anchor('media')).toEqual([]);
+    expect(anchor('caption')).toContain('media-dependent caption');
+    expect(anchor('linked-caption')).toContain('media-dependent caption');
+  });
+
+  it('recognizes the owner’s lowercase domain vocabulary, uppercase acronyms and written magnitudes', () => {
+    for (const term of ['USD', 'AGI', 'ASI', 'BTC', 'SF', 'US', 'openai', 'anthropic', 'crypto', 'china',
+      'silicon valley', 'real estate', 'hegemony', 'bitcoin', 'nvidia', 'saas', 'agi', 'asi', 'robotics', 'pentagon', 'washington'])
+      expect(extractSpecificityType(term)).toBe('concrete');
+    for (const term of ['trillions', 'billion', 'millions']) expect(extractSpecificityType(term)).toBe('data_driven');
+  });
+});
+
+
+it('refreshes an already active corpus with an owner attestation and filters retained draft lineage', async () => {
+  const agent = await createAgent({ handle: 'active-corpus-refresh', name: 'Author', soulMd: '# Author' } as any);
+  const history = NATIVE_TEXTS.map((_, i) => performance(i, { tweetId: '', isTextComplete: true }));
+  for (const row of history) await addPerformanceEntry(agent.id, row);
+  const before = await buildLearnings(agent, { backfillAudienceFeedback: false });
+  expect(before.voiceCorpus?.active).toBe(true);
+  const breakout = performance(1, { tweetId: '', xTweetId: 'breakout', topic: 'geopolitics',
+    content: 'jus wait till the border towns get their hands on cheap compute.', likes: 7000, retweets: 850, quotes: 400 });
+  const copy = performance(2, { tweetId: '', xTweetId: 'internal-draft', content: 'the landlord across town owns the electrical permit for this empty field' });
+  await addPerformanceEntry(agent.id, breakout);
+  await addPerformanceEntry(agent.id, copy);
+  await upsertDraftCandidates(agent.id, [{ schemaVersion: 2, id: 'retained', createdAt: copy.postedAt, content: copy.content }] as any);
+  await recordOwnerAuthorshipAttestation({ id: 'outside', agentId: agent.id, scope: 'posts_published_outside_clawfable',
+    source: 'explicit_owner_statement', statement: 'I write the posts that I publish outside the app.', recordedAt: breakout.postedAt });
+  const learned = await buildLearnings(agent, { backfillAudienceFeedback: false });
+  const snapshot = await getVoiceCorpusSnapshot(agent.id);
+  expect(snapshot!.entries.find(row => row.xTweetId === copy.xTweetId)?.provenance).toBe('known_clawfable_generated');
+  expect(snapshot!.entries.find(row => row.xTweetId === breakout.xTweetId)?.provenance).toBe('attested_owner_external');
+  expect(learned.operatorVoiceReference?.bestPerformers[0].xTweetId).toBe(breakout.xTweetId);
+  expect(learned.operatorVoiceReference?.startupRegisterExamples?.[0].xTweetId).toBe(breakout.xTweetId);
 });

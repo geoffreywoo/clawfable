@@ -714,3 +714,38 @@ describe('research agenda and story qualification', () => {
     expect(isStoryClusterEligibleForGeneration({ ...qualified, blockedUntil: '2026-07-01T00:00:00.000Z' }, now.getTime())).toBe(true);
   });
 });
+
+it('demotes single-source SDK maintenance below an owner-aligned capital shift with network momentum', async () => {
+  const { DEFAULT_RESEARCH_FEEDS, DEFAULT_RESEARCH_GITHUB_REPOSITORIES } = await import('@/lib/research-adapters');
+  const configured = buildResearchAgenda({ agent: { id: '13', handle: 'geoffwoo', name: 'Geoffrey Woo', soulMd: '' } as any,
+    learnings: null, performance: [], feedback: [], tweets: [], current: { ...agenda, rssFeeds: DEFAULT_RESEARCH_FEEDS,
+      githubRepositories: [...DEFAULT_RESEARCH_GITHUB_REPOSITORIES, 'custom/frontier'] } });
+  expect(configured.githubRepositories).toEqual(['custom/frontier']);
+  expect(configured.rssFeeds.map(feed => feed.id)).not.toContain('nasa-technology');
+  const title = 'GridCo signs a $2 billion contract to double power capacity for inference';
+  const major = source({ id: 'grid-1', title, publisher: 'GridCo', topics: ['inference power'], entities: ['GridCo'],
+    excerpt: title, isPrimary: true, claims: [{ id: 'claim-grid', text: title, kind: 'fact', confidence: .9, entities: ['GridCo'] }],
+    metadata: { networkMomentum: .9 } });
+  const minor = source({ id: 'sdk-1', title: 'OpenAI Python SDK v1.19.2 release notes', publisher: 'OpenAI', topics: ['AI startups'],
+    entities: ['OpenAI'], sourceType: 'github_releases', excerpt: 'Updated typing boilerplate.', isPrimary: true, claims: [
+      { id: 'claim-sdk', text: 'OpenAI updated the SDK type declarations.', kind: 'fact', confidence: .95, entities: ['OpenAI'] }] });
+  const score = (documents: SourceDocument[]) => clusterAndQualifySources({ agentId: 'agent-1', agenda, documents,
+    now, steering: [{ id: 'owner', kind: 'topic', topic: 'inference power', instruction: 'Cover inference power',
+      scope: 'standing', provenance: 'explicit_authenticated_owner', ownerUserId: 'owner' }] });
+  const [shift, release] = score([minor, major]);
+  expect(shift.sourceDocumentIds).toContain(major.id);
+  expect(shift.scores.consequence).toBeGreaterThanOrEqual(.55);
+  expect(shift.scores.ownerAlignment).toBeGreaterThan(0);
+  expect(release.scores.consequence).toBeLessThan(.55);
+  expect(release.scores.evidenceStrength).toBeLessThan(.72);
+  const [withoutNetwork] = score([{ ...major, metadata: {} }]);
+  expect(shift.scores.total - withoutNetwork.scores.total).toBeCloseTo(.18, 4);
+  const { buildGenerationBriefsV2 } = await import('@/lib/generation-v2');
+  const { DEFAULT_CONTENT_STYLE } = await import('@/lib/content-style');
+  const briefs = buildGenerationBriefsV2({ count: 1, stories: [shift], documents: [major], trending: null, allTweets: [], learnings: null,
+    voiceProfile: { accountHandle: 'geoffwoo', summary: 'Investor', topics: ['inference power'], tone: 'direct', antiGoals: [], communicationStyle: '' },
+    analysis: { engagementPatterns: { topTopics: [] } } as any, style: DEFAULT_CONTENT_STYLE, now, durable: true });
+  const research = briefs.find(b => b.storyClusterId === shift.id)!;
+  expect(research).toMatchObject({ trendTopicId: null, storyClusterId: shift.id });
+  expect(research.networkTopicId).toBeFalsy();
+});

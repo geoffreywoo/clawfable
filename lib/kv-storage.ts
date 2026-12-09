@@ -1,3 +1,5 @@
+import { OUTCOME_CALIBRATOR_VERSION, type OutcomeCalibrator } from './outcome-calibrator';
+import { isOperationalLearningSignal, isUnverifiedRemovalSignal } from './learning-evidence';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { normalizeSourceBrief } from './source-brief';
 import { normalizeCandidateDisposition } from './candidate-disposition';
@@ -626,6 +628,7 @@ const KEYS = {
   agentPostLog: (id: string) => `agent:${id}:postlog`,
   agentFollowerSnapshots: (id: string) => `agent:${id}:follower-snapshots`,
   agentDynamicSeeds: (id: string) => `agent:${id}:dynamic-seeds`,
+  agentOutcomeCalibrator: (id: string) => `agent:${id}:outcome-calibrator`,
   agentPerformance: (id: string) => `agent:${id}:performance`,
   agentExperiments: (id: string) => `agent:${id}:experiments`,
   draftExperiment: (id: string) => `experiment:${id}`,
@@ -643,6 +646,7 @@ const KEYS = {
   agentVoiceCorpus: (id: string) => `agent:${id}:voice_corpus`,
   agentAudienceVoiceComplaints: (id: string) => `agent:${id}:audience_voice_complaints`,
   agentAudienceVoiceComplaintByMention: (agentId: string, mentionId: string) => `agent:${agentId}:audience_voice_complaint:mention:${mentionId}`,
+  agentAcceptedEdits: (id: string) => `agent:${id}:accepted-edits`,
   agentSignals: (id: string) => `agent:${id}:signals`,
   agentOutcomeEvents: (id: string) => `agent:${id}:outcome_events`,
   agentMetricAvailability: (id: string) => `agent:${id}:metric_availability`,
@@ -818,6 +822,14 @@ export async function createAgent(data: Omit<CreateAgentInput, 'id'>): Promise<A
   return agent;
 }
 
+/** Compare the exact SOUL bytes so a concurrent owner edit wins over a weekly update. */
+export async function updateSoulIfCurrent(agentId: string, expected: string, soulMd: string, soulSummary: string) {
+  await mutateStoredValue<Agent, void>(KEYS.agent(agentId), agent => {
+    if (!agent || agent.soulMd !== expected) throw new Error('owner_soul_changed_during_evolution');
+    return { value: { ...agent, soulMd, soulSummary }, result: undefined };
+  }, 'hash');
+}
+
 export async function updateAgent(id: string, data: UpdateAgentInput): Promise<Agent> {
   const existing = await getAgent(id);
   if (!existing) throw new Error(`Agent ${id} not found`);
@@ -833,13 +845,17 @@ export async function updateAgent(id: string, data: UpdateAgentInput): Promise<A
     throw new AgentHandleConflictError(nextHandle, conflictingAgent.id);
   }
 
-  const updated = { ...existing, ...data, handle: nextHandle };
-  await kvHset(KEYS.agent(id), updated as unknown as Record<string, unknown>);
+  const { updated, oldHandle } = await mutateStoredValue<Agent, { updated: Agent; oldHandle: string }>(KEYS.agent(id), current => {
+    if (!current) throw new Error(`Agent ${id} not found`);
+    const oldHandle = normalizeAgentHandle(current.handle);
+    const updated = { ...normalizeId(current), ...data, handle: data.handle === undefined ? oldHandle : nextHandle };
+    return { value: updated, result: { updated, oldHandle } };
+  }, 'hash');
 
-  if (previousHandle !== nextHandle) {
-    await syncCanonicalHandleIndex(previousHandle);
+  if (oldHandle !== updated.handle) {
+    await syncCanonicalHandleIndex(oldHandle);
   }
-  await syncCanonicalHandleIndex(nextHandle);
+  await syncCanonicalHandleIndex(updated.handle);
 
   return updated;
 }
@@ -905,6 +921,7 @@ export async function deleteAgent(id: string): Promise<void> {
   await kvDel(KEYS.agentEvents(id));
   await kvDel(KEYS.agentSoulBackup(id));
   await kvDel(KEYS.agentManualExamples(id));
+  await kvDel(KEYS.agentOutcomeCalibrator(id));
   await kvDel(KEYS.agentVoiceCorpus(id));
 
   // Cascade: delete protocol, post log, learnings, performance, baseline, jobs
@@ -931,6 +948,7 @@ export async function deleteAgent(id: string): Promise<void> {
 
   // Cascade: learning ledgers, voice coaching, and autopilot state
   await kvDel(KEYS.agentSignals(id));
+  await kvDel(KEYS.agentAcceptedEdits(id));
   await kvDel(KEYS.agentOutcomeEvents(id));
   await kvDel(KEYS.agentGenerationOutcomes(id));
   await kvDel(KEYS.agentCriticVerdicts(id));
@@ -1321,6 +1339,8 @@ async function createTweetRecord(data: CreateTweetInput): Promise<Tweet> {
     authorshipOrigin: data.authorshipOrigin ?? null,
     generationRunId: data.generationRunId ?? null,
     storyClusterId: data.storyClusterId ?? null,
+    priorWinningPostId: data.priorWinningPostId ?? null, networkTopicId: data.networkTopicId ?? null,
+    ownerSteeringId: data.ownerSteeringId ?? null, posture: data.posture,
     ideaId: data.ideaId ?? null,
     draftCandidateId: data.draftCandidateId ?? null,
     parentTweetId: data.parentTweetId ?? null,
@@ -2015,8 +2035,9 @@ export async function getDynamicIdeaSeeds(agentId: string): Promise<DynamicIdeaS
 export async function saveDynamicIdeaSeeds(
   agentId: string,
   seeds: DynamicIdeaSeed[],
+  merge?: (current: DynamicIdeaSeed[]) => DynamicIdeaSeed[],
 ): Promise<void> {
-  await kvSet(KEYS.agentDynamicSeeds(agentId), seeds);
+  await mutateStoredValue<DynamicIdeaSeed[], void>(KEYS.agentDynamicSeeds(agentId), current => ({ value: merge ? merge(current || []) : seeds, result: undefined }));
 }
 
 // ─── Cron log storage ─────────────────────────────────────────────────────────
@@ -2411,6 +2432,18 @@ export async function addPerformanceEntry(agentId: string, entry: TweetPerforman
 export async function getPerformanceHistory(agentId: string, limit = 50): Promise<TweetPerformance[]> {
   const raw = await kvLrange(KEYS.agentPerformance(agentId), 0, limit - 1);
   return raw.map((s) => parseListEntry<TweetPerformance>(s)).filter((e): e is TweetPerformance => e !== null);
+}
+
+/** The first successful weekly fit wins concurrent refreshes. Requests on other days only read it. */
+export async function weeklyOutcomeCalibrator(agentId: string, now: number, fit: () => OutcomeCalibrator): Promise<OutcomeCalibrator> {
+  const key = KEYS.agentOutcomeCalibrator(agentId);
+  const fresh = (model: OutcomeCalibrator | null) => model?.version === OUTCOME_CALIBRATOR_VERSION
+    && model.fittedAt && Date.parse(model.fittedAt) > now - 7 * 86_400_000;
+  const previous = await kvGet<OutcomeCalibrator>(key);
+  if (fresh(previous)) return previous!;
+  const candidate = fit();
+  return mutateStoredValue<OutcomeCalibrator, OutcomeCalibrator>(key, current => fresh(current)
+    ? { value: current!, result: current!, skip: true } : { value: candidate, result: candidate });
 }
 
 export async function getLearnings(agentId: string): Promise<AgentLearnings | null> {
@@ -3166,6 +3199,48 @@ function buildLearningSignalId(
   return `${agentId}:${signal.signalType}:${subject}:${crypto.randomUUID()}`;
 }
 
+function isAcceptedEdit(signal: LearningSignal): boolean {
+  const metadata = signal.metadata;
+  return ['edited_before_queue', 'edited_before_post', 'taste_calibration_edit'].includes(signal.signalType)
+    && !signal.inferred && metadata?.acceptedEdit === true && metadata.evaluationOnly !== true
+    && metadata.reservedForEvaluation !== true && metadata.holdout !== true && metadata.experimentHoldout !== true;
+}
+
+function revokesEdit(signal: LearningSignal): boolean {
+  return !!signal.tweetId && ['deleted_from_queue', 'deleted_from_x', 'taste_less_like_this'].includes(signal.signalType)
+    && !isUnverifiedRemovalSignal(signal) && !isOperationalLearningSignal(signal);
+}
+
+function boundedEditArchive(edits: LearningSignal[]): LearningSignal[] {
+  const seen = new Set<string>();
+  return [...edits].sort((a, b) => b.createdAt.localeCompare(a.createdAt)
+    || (b.storageRevision || 0) - (a.storageRevision || 0) || a.id.localeCompare(b.id)).filter(edit => {
+    const key = JSON.stringify([edit.tweetId, edit.metadata?.originalDraft, edit.metadata?.editedDraft]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).slice(0, 50);
+}
+
+/** Archive accepted corrections before the event ring can trim them, including pre-upgrade rows. */
+async function retainAcceptedEdits(agentId: string, signal: LearningSignal) {
+  const key = KEYS.agentAcceptedEdits(agentId);
+  const accepted = isAcceptedEdit(signal), revoked = revokesEdit(signal);
+  const client = await getKvClient();
+  const initialized = client ? Number(await withClientRetry(() => client.exists(key))) > 0 : memStore.has(key);
+  if (initialized && !accepted && !revoked) return;
+  const legacy = initialized ? [] : await getLearningSignals(agentId, 250);
+  const rejections = legacy.filter(revokesEdit);
+  const legacyEdits = legacy.filter(edit => isAcceptedEdit(edit)
+    && !rejections.some(row => row.tweetId === edit.tweetId && row.createdAt >= edit.createdAt));
+  await mutateStoredValue<LearningSignal[], void>(key, saved => {
+    const existing = saved ?? boundedEditArchive(legacyEdits);
+    const edits = accepted ? boundedEditArchive([signal, ...existing])
+      : revoked ? existing.filter(edit => edit.tweetId !== signal.tweetId || edit.createdAt > signal.createdAt) : existing;
+    return { value: edits, result: undefined, skip: saved !== null && !accepted && edits.length === existing.length };
+  });
+}
+
 export async function addLearningSignal(
   agentId: string,
   signal: Omit<LearningSignal, 'id' | 'agentId' | 'createdAt' | 'storageRevision'> & { createdAt?: string }
@@ -3178,6 +3253,7 @@ export async function addLearningSignal(
     ...signal,
   };
 
+  await retainAcceptedEdits(agentId, full);
   const ninetyDaysAgo = Date.now() - 90 * 24 * 60 * 60 * 1000;
   const committed = await mutateStoredValue<LearningSignal[], LearningSignal>(KEYS.agentSignals(agentId), (stored) => {
     const existing = stored ?? [];
@@ -3214,6 +3290,13 @@ export async function addLearningSignal(
 export async function getLearningSignals(agentId: string, limit = 200): Promise<LearningSignal[]> {
   const data = await kvGet<LearningSignal[]>(KEYS.agentSignals(agentId));
   return (data ?? []).slice(0, limit);
+}
+
+/** Read learning examples past the operational event window, keeping the raw ledger API intact. */
+export async function getEditorialLearningSignals(agentId: string, limit = 250): Promise<LearningSignal[]> {
+  const [signals, edits] = await Promise.all([getLearningSignals(agentId, limit), kvGet<LearningSignal[]>(KEYS.agentAcceptedEdits(agentId))]);
+  const ids = new Set(signals.map(row => row.id));
+  return [...signals, ...(edits || []).filter(row => !ids.has(row.id))];
 }
 
 // ─── Soul backup storage ────────────────────────────────────────────────────

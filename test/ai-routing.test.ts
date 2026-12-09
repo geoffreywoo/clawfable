@@ -1221,3 +1221,89 @@ describe('operator-directed all-Astra production policy', () => {
     expect(create.mock.calls[0][0]).not.toHaveProperty('temperature');expect(output.model).toBe('gpt-6-astra');
   });
 });
+
+describe('versioned original tournament', () => {
+  it('keeps paid tournament request keys stable while a new astra_all override controls every dispatch', async () => {
+    const openai = vi.fn().mockResolvedValue({ status: 'completed', output_text: 'finished' });
+    const anthropic = vi.fn();
+    const { generateText, withOriginalModelPolicy } = await loadGeneratorWithAiMocks(openai, anthropic);
+    const { originalModelRequestKey } = await import('@/lib/original-model-stage');
+    process.env.AI_MODEL_POLICY = 'tournament_v1';
+    const request = { system: 'Write the selected premise.', prompt: 'The ticket sets the price.',
+      modelChain: [{ provider: 'anthropic' as const, model: 'claude-fable-5' }], maxTokens: 200, timeoutMs: 5_000 };
+    const paidKey = originalModelRequestKey('tweet_writing', request);
+    process.env.AI_MODEL_POLICY = 'astra_all';
+    await withOriginalModelPolicy('tournament_v1', async () => {
+      expect(originalModelRequestKey('tweet_writing', request)).toBe(paidKey);
+      expect(await generateText({ ...request, task: 'tweet_writing' })).toMatchObject({ provider: 'openai', model: 'gpt-6-astra' });
+    });
+    expect(anthropic).not.toHaveBeenCalled();
+  });
+
+  it('assigns complementary writer and critic targets, fast premise comparison and cheap utility routes', async () => {
+    const { getModelChainForTask, resolveTournamentWriterTargets, TOURNAMENT_ROUTING_POLICY } = await loadDefaultRouter();
+    process.env.AI_MODEL_POLICY = TOURNAMENT_ROUTING_POLICY;
+    process.env.OPENAI_API_KEY = 'offline-openai';
+    process.env.ANTHROPIC_API_KEY = 'offline-anthropic';
+    const astra = { provider: 'openai', model: 'gpt-6-astra' };
+    const fable = { provider: 'anthropic', model: 'claude-fable-5' };
+    expect(resolveTournamentWriterTargets()).toEqual([astra, fable]);
+    for (const stack of ['publishing_v2_astra', 'publishing_v2_gpt_control', 'standard'] as const) {
+      expect(getModelChainForTask('tweet_writing', stack)).toEqual([astra, fable]);
+      expect(getModelChainForTask('copy_judgment', stack)).toEqual([fable, astra]);
+      expect(getModelChainForTask('idea_judgment', stack)).toEqual([{ provider: 'openai', model: 'gpt-6.1-sol' }, astra, fable]);
+      for (const task of ['source_enrichment', 'classification', 'default_quality'] as const) {
+        expect(getModelChainForTask(task, stack).map(t => t.model)).toEqual(['gpt-6-luna', 'gpt-5.5', 'claude-sonnet-4-6']);
+      }
+    }
+    delete process.env.OPENAI_API_KEY;
+    expect(resolveTournamentWriterTargets()).toEqual([fable]);
+    delete process.env.ANTHROPIC_API_KEY;
+    expect(resolveTournamentWriterTargets()).toEqual([]);
+    process.env.OPENAI_API_KEY = 'offline-openai';
+    expect(resolveTournamentWriterTargets()).toEqual([astra]);
+    process.env.AI_MODEL_POLICY = 'astra_all';
+    expect(resolveTournamentWriterTargets()).toEqual([]);
+    expect(getModelChainForTask('idea_judgment')).toEqual([astra]);
+    expect(getModelChainForTask('source_enrichment')).toEqual([astra]);
+  });
+
+  it('records the actual writer when the other provider is disabled, including requested provenance', async () => {
+    const openai = vi.fn().mockResolvedValue({ status: 'completed', output_text: 'a second opinion' });
+    const anthropic = vi.fn().mockResolvedValue({ content: [{ type: 'text', text: 'a thought' }], stop_reason: 'end_turn' });
+    const { generateText } = await loadGeneratorWithAiMocks(openai, anthropic);
+    process.env.AI_MODEL_POLICY = 'tournament_v1';
+    delete process.env.OPENAI_API_KEY;
+    const writer = await generateText({ task: 'tweet_writing', system: 'write', prompt: 'draft', maxTokens: 500 });
+    expect(writer).toMatchObject({ provider: 'anthropic', model: 'claude-fable-5', requestedModel: 'gpt-6-astra',
+      fallbackAttempts: [expect.objectContaining({ reason: 'provider_unconfigured' })] });
+    delete process.env.ANTHROPIC_API_KEY; process.env.OPENAI_API_KEY = 'offline-key';
+    const critic = await generateText({ task: 'copy_judgment', system: 'critique', prompt: 'draft', maxTokens: 500 });
+    expect(critic).toMatchObject({ provider: 'openai', model: 'gpt-6-astra', requestedProvider: 'anthropic', requestedModel: 'claude-fable-5' });
+    expect(openai).toHaveBeenCalledOnce(); expect(anthropic).toHaveBeenCalledOnce();
+  });
+});
+
+it('tries a budget-admitted tournament fallback before dispatch and preserves exhausted daily/job limits', async () => {
+  const openai = vi.fn().mockResolvedValue({ status: 'completed', output_text: 'finished' });
+  const anthropic = vi.fn().mockResolvedValue({ content: [{ type: 'text', text: 'within budget' }], stop_reason: 'end_turn' });
+  const { generateText } = await loadGeneratorWithAiMocks(openai, anthropic);
+  const budget = await import('@/lib/ai-budget');
+  vi.stubEnv('AI_BUDGET_TEST_ENFORCE', 'true'); vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  const admission = vi.spyOn(budget, 'reserveAiAttempt');
+  try {
+    const opts = { task: 'tweet_writing' as const, system: 'write', prompt: 'subject', maxTokens: 100,
+      spendContext: budget.aiSpendContext('13', 'generation', 'tournament-admission', 3) };
+    admission.mockRejectedValueOnce(new budget.AiBudgetError('budget_exhausted', 'job')).mockResolvedValueOnce(null);
+    const result = await generateText(opts);
+    expect(result).toMatchObject({ provider: 'anthropic', model: 'claude-fable-5', requestedModel: 'gpt-6-astra',
+      fallbackAttempts: [expect.objectContaining({ reason: 'budget_exhausted', estimatedCostUsd: 0 })] });
+    expect(openai).not.toHaveBeenCalled();
+    for (const scope of ['job', 'daily'] as const) {
+      admission.mockRejectedValue(new budget.AiBudgetError('budget_exhausted', scope));
+      await expect(generateText(opts)).rejects.toMatchObject({ code: 'budget_exhausted', scope });
+    }
+    expect(openai).not.toHaveBeenCalled();
+    expect(anthropic).toHaveBeenCalledOnce();
+  } finally { admission.mockRestore(); vi.unstubAllEnvs(); }
+});

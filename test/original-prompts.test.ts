@@ -1,6 +1,7 @@
+import { classifyDraftShapeSignature } from '@/lib/shape-signature';
 import { describe, expect, it } from 'vitest';
 import { buildOriginalEditorialContext, contextForOriginalMode } from '@/lib/original-editorial-context';
-import { buildOriginalIdeationPrompt, buildOriginalWritingPrompt, originalModelContext, ORIGINAL_IDEATION_SCHEMA, ORIGINAL_WRITING_SCHEMA, type OriginalSelectedThought } from '@/lib/original-prompts';
+import { buildOriginalIdeationPrompt, buildOriginalWritingPrompt, originalTakeMode, originalModelContext, ORIGINAL_IDEATION_SCHEMA, ORIGINAL_WRITING_SCHEMA, type OriginalSelectedThought } from '@/lib/original-prompts';
 import { buildOriginalRepetitionContext, compactOriginalRepetitionContext } from '@/lib/original-repetition';
 import { originalAssessmentContext, originalIdeaCues, type GenerationBriefV2 } from '@/lib/generation-v2';
 import { GROUNDED_TAKE_POLICY_VERSION } from '@/lib/grounded-take-policy';
@@ -157,13 +158,13 @@ describe('compact original prompts', () => {
 
   it('returns normalizer-compatible fields without mandatory tension or implication worksheets', () => {
     const schema = (ORIGINAL_IDEATION_SCHEMA as any).properties.ideas.items;
-    expect(schema.required).toEqual(['briefId', 'publicMove', 'contentMode', 'evidenceIds', 'supportingReasoning', 'rankScore']);
+    expect(schema.required).toEqual(['briefId', 'publicMove', 'contentMode', 'evidenceIds', 'supportingReasoning', 'rankScore', 'takeMode']);
     expect(schema.properties.publicMove.maxLength).toBe(280);
     expect(schema.properties.rankScore).toMatchObject({ minimum: 0, maximum: 1 });
     expect(schema.required).not.toContain('tension');
     expect(schema.required).not.toContain('implication');
     const writing = buildOriginalWritingPrompt({ idea, context });
-    expect((writing.jsonSchema as any).properties.drafts.items.required).toEqual(['ideaId', 'content', 'format', 'posture']);
+    expect((writing.jsonSchema as any).properties.drafts.items.required).toEqual(['ideaId', 'content', 'format', 'posture', 'takeMode']);
     expect(writing.system).toContain('three alternatives to the selected thought');
     expect(writing.system).toContain('At most 1200 characters');
   });
@@ -185,4 +186,19 @@ describe('compact original prompts', () => {
     expect(() => buildOriginalWritingPrompt({ idea: { ...idea, evidenceIds: ['claim-id-not-source-id'] }, context })).toThrow('evidence_outside_subject');
     expect(() => buildOriginalWritingPrompt({ idea, context, maxCharacters: 1201 })).toThrow('character_limit');
   });
+});
+
+it('sends the same recent shape summary to ideation and writing and requires a take mode on both stages', () => {
+  const recentShapes = [classifyDraftShapeSignature("i'd pay for a red switch")];
+  const shaped = { ...context, recentShapes };
+  expect(recompose(buildOriginalIdeationPrompt([{ briefId: idea.briefId, context: shaped }]).prompt)[0].context.recentShapes).toEqual(recentShapes);
+  expect(JSON.parse(buildOriginalWritingPrompt({ idea, context: shaped }).prompt).context.recentShapes).toEqual(recentShapes);
+  const ideaItem = (ORIGINAL_IDEATION_SCHEMA as any).properties.ideas.items;
+  const draftItem = (ORIGINAL_WRITING_SCHEMA as any).properties.drafts.items;
+  for (const item of [ideaItem, draftItem]) {
+    expect(item.required).toContain('takeMode');
+    expect(item.properties.takeMode.enum).toEqual(['civilizational_bet','status_takedown','one_liner','dinner_provocation','named_conviction','question']);
+  }
+  expect(originalTakeMode(undefined)).toBe('named_conviction');
+  expect(originalTakeMode(undefined, 'one_liner')).toBe('one_liner');
 });

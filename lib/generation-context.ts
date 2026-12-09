@@ -1,9 +1,11 @@
+import { loadEditorialPerformance } from './editorial-performance';
 import type { Agent, AgentLearnings, BlogWritingGuide, LearningSignal, PersonalizationMemory, ProtocolSettings, Tweet, TweetPerformance } from './types';
 import { formatBlogWritingGuideForPrompt, resolveAgentBlogWritingGuide } from './blog-writing-guide';
 import {
   getBaseline,
   getFeedback,
-  getLearningSignals,
+  getEditorialLearningSignals,
+  getAudienceVoiceComplaints,
   getLearnings,
   getFollowerSnapshots,
   getPerformanceHistory,
@@ -16,7 +18,7 @@ import {
   getVoiceDirectiveRules,
 } from './kv-storage';
 import { parseSoulMd, type VoiceProfile } from './soul-parser';
-import { ALL_FORMATS, type ContentStyleConfig } from './content-style';
+import { ALL_FORMATS, effectiveExplorationRate, type ContentStyleConfig } from './content-style';
 import { buildBanditPolicy } from './bandit';
 import { buildPersonalizationMemory, recoverEditLearningSignals, selectRecentRejectionLines } from './learning-loop';
 import { resolveSoulEvolutionState, type SoulEvolutionState } from './soul-evolution';
@@ -82,9 +84,6 @@ function describeStyleFingerprint(fp: NonNullable<AgentLearnings['operatorVoiceR
   }
   if (typeof fp.lowercaseStartPct === 'number' && fp.lowercaseStartPct >= 25) {
     lines.push(`- Casing: ${fp.lowercaseStartPct}% of strong manual posts open lowercase; match that unpolished directness on casual takes`);
-  }
-  if (typeof fp.firstPersonPct === 'number' && fp.firstPersonPct >= 30) {
-    lines.push(`- Voice posture: ${fp.firstPersonPct}% speak directly in first person ("i" / "we")`);
   }
   if (fp.usesLineBreaks) lines.push('- Strong operator-written posts often use line breaks for pacing');
   if (!fp.usesEmojis) lines.push('- Strong operator-written posts avoid emojis');
@@ -205,9 +204,9 @@ export async function buildGenerationContext(
     getRemixPatterns(agent.id).catch(() => []),
     getVoiceDirectiveRules(agent.id).catch(() => []),
     getTweets(agent.id),
-    getPerformanceHistory(agent.id, 400),
+    loadEditorialPerformance(agent.id),
     getFeedback(agent.id),
-    getLearningSignals(agent.id, 200),
+    getEditorialLearningSignals(agent.id, 200),
     getBaseline(agent.id),
     getRecentMentions(agent.id, 100).catch(() => []),
     getFollowerSnapshots(agent.id, 40).catch(() => []),
@@ -270,10 +269,10 @@ export async function buildGenerationContext(
     ...(effectiveLearnings?.topicRankings.map((entry) => entry.topic) || []),
     ...allTweets.map((tweet) => tweet.topic).filter((topic): topic is string => Boolean(topic)),
   ])];
-  const normalizedPerformanceRows = normalizeManualPerformanceSources(performanceHistory, signals)
-    .filter((entry) => Boolean(entry.topic));
-  const normalizedPerformanceHistory = collapsePerformanceSnapshots(normalizedPerformanceRows).slice(0, 100);
+  const normalizedPerformanceRows = normalizeManualPerformanceSources(performanceHistory, signals);
+  const normalizedPerformanceHistory = collapsePerformanceSnapshots(normalizedPerformanceRows.filter(entry => entry.topic)).slice(0, 100);
   const banditPolicy = buildBanditPolicy({
+    seed: `${agent.id}:${new Date().toISOString().slice(0, 10)}`,
     performanceHistory: normalizedPerformanceRows,
     feedback,
     signals,
@@ -282,6 +281,7 @@ export async function buildGenerationContext(
     candidateTopics,
     baseline,
     globalPrior: null,
+    complaintXTweetIds: (await getAudienceVoiceComplaints(agent.id).catch(() => [])).filter(row => row.confidence >= .8).map(row => row.parentXTweetId),
   });
   const soulEvolution = resolveSoulEvolutionState({
     settings,
@@ -327,13 +327,7 @@ export async function buildGenerationContext(
     trendTolerance: settings.trendTolerance ?? DEFAULT_STYLE.trendTolerance,
     shitpoastEnabled: settings.shitpoastEnabled ?? DEFAULT_STYLE.shitpoastEnabled,
     exploration: {
-      rate: Math.max(0, Math.min(100,
-        settings.autonomyMode === 'safe'
-          ? Math.min(settings.explorationRate ?? DEFAULT_STYLE.exploration.rate, 20)
-          : settings.autonomyMode === 'explore'
-            ? Math.max(settings.explorationRate ?? DEFAULT_STYLE.exploration.rate, 45)
-            : settings.explorationRate ?? DEFAULT_STYLE.exploration.rate
-      )),
+      rate: effectiveExplorationRate(settings.autonomyMode, settings.explorationRate ?? DEFAULT_STYLE.exploration.rate),
       underusedFormats: rankUnderusedFormats(allTweets, allowedFormats),
       underusedTopics: rankUnderusedTopics(allTweets, voiceProfile.topics),
     },

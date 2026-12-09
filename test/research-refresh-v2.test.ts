@@ -42,6 +42,8 @@ vi.mock('@/lib/kv-storage', () => ({
   getLearnings: mocks.getLearnings,
   getLearningSignals: mocks.getLearningSignals,
   getPerformanceHistory: mocks.getPerformanceHistory,
+  getVoiceCorpusSnapshot: vi.fn().mockResolvedValue(null),
+  getAiOperationalState: vi.fn().mockResolvedValue(null),
   getProtocolSettings: mocks.getProtocolSettings,
   getResearchAgenda: mocks.getResearchAgenda,
   getResearchRefreshState: mocks.getResearchRefreshState,

@@ -89,13 +89,22 @@ const voiceProfile = {
   summary: 'A founder and investor who cares about company formation, markets, and human performance.',
 };
 
-it('allows a subjective idea from a researched subject without borrowing its facts',()=>{
- const make=(publicMove:string)=>normalizeIdeaCandidatesV2({raw:[{briefId:'space',publicMove,contentMode:'opinion',evidenceIds:[],factualRisk:'low'}],
-   agentId:'13',runId:'subjective',briefs:[brief('space','space exploration','verified_source')],voiceProfile,recentPosts:[],blocks:[],simpleContract:true,now:new Date().toISOString()})[0];
- const opinion=make('i still want us building for mars, even without an obvious earthside market.');
- expect(opinion.rejectionCodes).not.toContain('missing_verified_evidence');
- expect(opinion.rejectionCodes).not.toContain('unsupported_operator_fact');
- expect(make('starship flight 14 is my favorite rocket launch.').rejectionCodes).toContain('unsupported_operator_fact');
+it.each(['opinion', 'prediction'])('retains verified evidence and concept requirements for an idea labeled %s', contentMode => {
+  const subject = brief('space', 'space exploration', 'verified_source');
+  const fact = 'The company says the rocket landed on the platform.';
+  subject.evidence[0].claim = fact;
+  const make = (publicMove: string, evidenceIds: string[], claim = fact) => normalizeIdeaCandidatesV2({
+    raw: [{ briefId: subject.id, publicMove, claim, contentMode, evidenceIds, factualRisk: 'low' }],
+    agentId: '13', runId: 'source-mode', briefs: [subject], voiceProfile, recentPosts: [], blocks: [],
+    documents: [{ id: subject.evidenceIds[0], excerpt: fact, claims: [{ id: subject.qualifiedClaimIds[0], text: fact }] } as SourceDocument],
+    simpleContract: true, now: '2026-12-08T00:00:00Z',
+  })[0];
+  const topicOnly = 'i still want us building for mars, even without an obvious earthside market.';
+  expect(make(topicOnly, []).rejectionCodes).toContain('missing_verified_evidence');
+  expect(make(topicOnly, subject.evidenceIds).rejectionCodes).not.toContain('claim_not_grounded_in_evidence');
+  const unsupported = 'The rocket landed on the platform. I would bet on its gross margins.';
+  expect(make(unsupported, subject.evidenceIds).rejectionCodes).toContain('claim_not_grounded_in_evidence');
+  expect(make(topicOnly, subject.evidenceIds, unsupported).rejectionCodes).toContain('claim_not_grounded_in_evidence');
 });
 
 function brief(id: string, topic: string, evidenceMode: GenerationBriefV2['evidenceMode'] = 'operator_opinion'): GenerationBriefV2 {
@@ -4929,7 +4938,7 @@ describe('Tweet Generation V2', () => {
       'owning OpenAI can be the status purchase and the investment at the same time. that is exactly when the price deserves more scrutiny, not less.',
     ];
 
-    expect(rejectedProductionDrafts.every((draft) => getV2GeneratedWritingIssue(draft) !== null)).toBe(true);
+    expect(rejectedProductionDrafts.filter(draft => getV2GeneratedWritingIssue(draft) === null)).toEqual([]);
     expect(GEOFFREY_NATIVE_EVAL.every((anchor) => getV2GeneratedWritingIssue(anchor) === null)).toBe(true);
     expect(getV2GeneratedWritingIssue('i think google should buy @cognition for $200b and make @ScottWu46 ceo')).toBeNull();
     expect(getV2GeneratedWritingIssue("i'd bet @cognition is worth $200b before most public software companies catch up")).toBeNull();

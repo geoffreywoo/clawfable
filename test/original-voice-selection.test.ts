@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { attestedUnclassifiedDictionIds, selectOriginalProductionVoiceExamples } from '@/lib/original-voice-selection';
+import { corpusVoiceReferenceRows, attestedUnclassifiedDictionIds, selectOriginalProductionVoiceExamples } from '@/lib/original-voice-selection';
+import { buildVoiceCorpusSnapshot } from '@/lib/voice-corpus';
 import type { DraftCandidate, Tweet, TweetPerformance } from '@/lib/types';
 
 const reference = (id: string, topic: string, content: string, extra: Partial<TweetPerformance> = {}): TweetPerformance => ({
@@ -51,12 +52,12 @@ describe('production authored voice selection', () => {
   it('replaces the static first three with subject-register examples and varied authored shapes', () => {
     const f = fixture(), before = structuredClone(f), ai = selectOriginalProductionVoiceExamples(f);
     const vc = selectOriginalProductionVoiceExamples({ ...f, subjectTexts: ['startups', 'venture investing and board meetings'] });
-    expect(ai).toHaveLength(3); expect(vc).toHaveLength(3);
+    expect(ai).toHaveLength(6); expect(vc).toHaveLength(6);
     expect(ai.slice(0, 2).every(row => row.id.startsWith('ai-'))).toBe(true);
     expect(vc.slice(0, 2).every(row => row.id.startsWith('vc-'))).toBe(true);
     expect(ai.map(row => row.id)).not.toEqual(f.references.slice(0, 3).map(row => row.xTweetId));
     expect(ai.map(row => row.id)).not.toEqual(vc.map(row => row.id));
-    expect(new Set(ai.map(row => row.id)).size).toBe(3);
+    expect(new Set(ai.map(row => row.id)).size).toBe(6);
     expect(ai.some(row => row.content.includes('?'))).toBe(true);
     expect(ai.some(row => !row.content.includes('?'))).toBe(true);
     for (const selected of [...ai, ...vc]) {
@@ -67,7 +68,7 @@ describe('production authored voice selection', () => {
     expect(f).toEqual(before);
   });
 
-  it('filters all trust/whole-text exclusions before spending the three slots', () => {
+  it('filters all trust/whole-text exclusions before filling prompt slots', () => {
     const f = fixture(), bad = [
       reference('generated', 'AI', 'generated text', { authorshipProvenance: 'known_clawfable_generated' }),
       reference('unknown', 'AI', 'unknown text', { authorshipProvenance: 'unknown' }),
@@ -133,4 +134,76 @@ describe('production authored voice selection', () => {
     ] });
     expect(selected).toEqual(selectOriginalProductionVoiceExamples(f));
   });
+
+  it('retains a verified manual correction across the metrics join without clearing contrary lineage', () => {
+    const f = fixture();
+    const human = reference('manual-x', 'AI', 'the electric bill for a night shift fits on the back of a receipt.', {
+      source: 'manual', authorshipProvenance: 'operator_composed', tweetId: 'app-manual', format: 'hot_take',
+      postedAt: '2026-12-01T10:00:00Z', checkedAt: '2026-12-03T10:00:00Z', likes: 10, retweets: 2, replies: 0,
+    });
+    const app = { id: human.tweetId, agentId: f.agentId, xTweetId: human.xTweetId, content: human.content,
+      type: 'original', status: 'posted', contentProvenance: 'operator_written' } as Tweet;
+    const checkpoint = { ...human, source: 'autopilot' as const, authorshipProvenance: undefined };
+    const snapshot = { ...buildVoiceCorpusSnapshot({ agentId: f.agentId, history: [human], rawHistory: [checkpoint],
+      tweets: [app], signals: [], postLog: [], curation: { pinnedXTweetIds: [], blockedXTweetIds: [], updatedAt: human.checkedAt } }), active: true };
+    const select = (history: TweetPerformance[], tweets: Tweet[], corpus = snapshot, fallback: TweetPerformance[] = []) =>
+      selectOriginalProductionVoiceExamples({ ...f, references: corpusVoiceReferenceRows(corpus, history, fallback),
+        tweets, attestation: null }).map(row => row.id);
+    expect(select([checkpoint], [app])).toEqual([human.xTweetId]);
+    const older = { ...snapshot, entries: [{ ...snapshot.entries[0], source: undefined }] };
+    expect(select([checkpoint], [app], older, [human])).toEqual([human.xTweetId]);
+    expect(select([checkpoint], [app], older)).toEqual([]);
+    expect(select([checkpoint], [])).toEqual([]);
+    expect(select([checkpoint], [{ ...app, generationModel: 'generated' }])).toEqual([]);
+    for (const conflict of [{ content: 'an unrelated checkpoint' }, { tweetId: 'other-app' },
+      { experimentHoldout: true }, { authorshipProvenance: 'known_clawfable_generated' as const }]) {
+      expect(select([checkpoint, { ...checkpoint, ...conflict }], [app])).toEqual([]);
+    }
+  });
+});
+
+it('uses the full corpus and reproducibly fills two breakout, two matched and two cross-topic slots', () => {
+  const source = fixture();
+  const rows = Array.from({ length: 36 }, (_, i) => {
+    const topic = i % 3 === 0 ? 'AI' : 'health';
+    const opening = i % 4 === 0 ? "i'd keep" : 'keep';
+    let content = opening + ' the receipt for experiment ' + i + '. ' + 'the deadline was longer than the time it took the office to send a revised estimate.';
+    if (i === 22) content = 'if the cook walked out, i would order in.';
+    if (i === 23) content = 'electric kettles forgive a late lunch.';
+    return reference('r' + i, topic, content, { likes: i === 35 ? 150_000 : i < 4 ? 9000 : 10, retweets: 1,
+      authorshipProvenance: 'attested_owner_external', checkedAt: i === 35 ? '2026-12-01T10:10:00Z' : '2026-12-07T10:00:00Z',
+      postedAt: '2026-12-01T10:00:00Z' });
+  });
+  const snapshot = { active: true, entries: rows.map(row => ({ ...row, dispositions: ['diction_anchor'], provenance: row.authorshipProvenance })) } as any;
+  const references = corpusVoiceReferenceRows(snapshot, rows, rows.slice(0, 3));
+  const select = (seedRotationKey: string) => selectOriginalProductionVoiceExamples({ ...source, references, seedRotationKey });
+  const selection = select('run:a');
+  expect(selection).toHaveLength(6);
+  expect(select('run:a')).toEqual(selection);
+  expect(select('run:b')).not.toEqual(selection);
+  expect(selection.map(row => row.selectionReason)).toEqual(['breakout','breakout','subject_register','subject_register','cross_topic_diction','cross_topic_diction']);
+  expect(selection.slice(0, 2).every(row => Number(row.id.slice(1)) < 4)).toBe(true);
+  expect(selection.filter(row => /^i\b/i.test(row.content)).length).toBeLessThanOrEqual(2);
+  expect(selection.map(row => row.id)).toContain('r23');
+  expect(selection.filter(row => row.selectionReason === 'subject_register').every(row => row.topic === 'AI')).toBe(true);
+  expect(corpusVoiceReferenceRows(undefined, [], rows.slice(0, 3))).toEqual(rows.slice(0, 3));
+});
+
+it('keeps close internal copies and historical holdouts out of legacy unmatched references', () => {
+  const f = fixture();
+  const original = reference('old', 'AI', 'the utility owns the fence around the transformer but the county owns the access road');
+  const quote = reference('qt', 'health', 'a simple lunch needs its own place at the table even if nobody invited the cook to dinner',
+    { referenceType: 'quoted', authorshipProvenance: 'attested_owner_external' });
+  const held = reference('held', 'AI', 'a second checkpoint cannot bless an evaluation sample');
+  const references = corpusVoiceReferenceRows(undefined, [{ ...held, experimentHoldout: true }], [original, held, quote]);
+  const selected = selectOriginalProductionVoiceExamples({ ...f, references,
+    tweets: [{ content: original.content.replace('fence', 'gate'), id: 'app' }] as Tweet[] });
+  expect(selected.map(row => row.id)).toEqual(['qt']);
+});
+
+it('retains three distinct examples from a ten-item all-first-person pool', () => {
+  const references = Array.from({ length: 10 }, (_, i) => reference('first' + i, 'AI', 'I would take the late train home after dinner ' + i));
+  const selected = selectOriginalProductionVoiceExamples({ ...fixture(), references, seedRotationKey: 'all-first-person' });
+  expect(new Set(selected.map(example => example.id)).size).toBe(3);
+  expect(selected.every(example => /^I\b/.test(example.content))).toBe(true);
 });

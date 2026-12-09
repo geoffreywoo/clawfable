@@ -1,5 +1,9 @@
+import { buildGrowthCalibrationMetrics, getPredictedOutcomeValue } from './growth-calibration';
+export { getPredictedOutcomeValue } from './growth-calibration';
+import { effectiveExplorationRate } from './content-style';
 import type { BanditArmScore, BanditPolicy } from './bandit';
 import { episodeBanditReward } from './bandit';
+import { spreadPredictionTarget } from './human-spread';
 import type {
   AgentLearnings,
   ContentSourceLane,
@@ -60,6 +64,8 @@ export interface LearningOverview {
   averageConfidencePercent: number | null;
   autonomyMode: ProtocolSettings['autonomyMode'];
   explorationRate: number;
+  configuredExplorationRate: number;
+  effectiveExplorationRate: number;
   activeMix: {
     total: number;
     safe: number;
@@ -248,6 +254,7 @@ export interface LearningPlannerPreview {
 
 export interface LearningSnapshot {
   overview: LearningOverview;
+  diagnostics: ReturnType<typeof buildGrowthCalibrationMetrics>;
   scoreboard: LearningScoreboard;
   topRules: string[];
   weeklyChanges: string[];
@@ -955,11 +962,10 @@ function computeQueueQualityScore(
   return Math.round(score * 100);
 }
 
-function getPredictedOutcomeValue(tweet: Tweet): number | null {
-  if (typeof tweet.rewardPrediction === 'number') return clamp(tweet.rewardPrediction);
-  if (typeof tweet.confidenceScore === 'number') return clamp(tweet.confidenceScore);
-  if (typeof tweet.candidateScore === 'number') return clamp(tweet.candidateScore / 100);
-  return null;
+function measuredPredictionTarget(tweet: Tweet, episode: OutcomeEpisode): number | null {
+  if (episode.stage !== 'final') return null;
+  if (tweet.scoreProvenance?.calibration) return episode.reward.observedPercentileTarget ?? null;
+  return tweet.scoreProvenance?.predictionVersion ? spreadPredictionTarget(episode.reward.observedSpreadLift ?? episode.reward.engagementLift) : episodeBanditReward(episode);
 }
 
 function computeCalibrationScore(episodes: OutcomeEpisode[], tweets: Map<string, Tweet>): number {
@@ -968,10 +974,10 @@ function computeCalibrationScore(episodes: OutcomeEpisode[], tweets: Map<string,
     .map((episode) => {
       const tweet = tweets.get(String(episode.tweetId));
       if (!tweet) return null;
-      const predicted = getPredictedOutcomeValue(tweet);
+      const predicted = tweet.scoreProvenance?.calibration?.calibratedScore ?? getPredictedOutcomeValue(tweet);
       if (predicted === null) return null;
-      const actual = episodeBanditReward(episode);
-      return Math.abs(predicted - actual);
+      const actual = measuredPredictionTarget(tweet, episode);
+      return actual === null ? null : Math.abs(predicted - actual);
     })
     .filter((value): value is number => value !== null);
 
@@ -1558,9 +1564,9 @@ function buildDecisionInsights(
   const episodeByTweetId = new Map(outcomeEpisodes.map((episode) => [String(episode.tweetId), episode]));
 
   return Object.fromEntries(allTweets.map((tweet) => {
-    const predictedValue = getPredictedOutcomeValue(tweet);
+    const predictedValue = tweet.scoreProvenance?.calibration?.calibratedScore ?? getPredictedOutcomeValue(tweet);
     const outcomeEpisode = episodeByTweetId.get(String(tweet.id));
-    const actualValue = outcomeEpisode ? clamp((outcomeEpisode.reward.total + 1) / 2) : null;
+    const actualValue = outcomeEpisode ? measuredPredictionTarget(tweet, outcomeEpisode) : null;
     const learningDelta = predictedValue !== null && actualValue !== null
       ? round(actualValue - predictedValue, 2)
       : null;
@@ -1661,6 +1667,8 @@ export interface BuildLearningSnapshotOptions {
   feedback: FeedbackEntry[];
   allTweets: Tweet[];
   performanceHistory: TweetPerformance[];
+  growthPerformanceHistory?: TweetPerformance[];
+  p90HumanAnchorRecall?: number | null;
   baseline?: { avgLikes: number; avgRetweets: number } | null;
   sourcePlan?: SourcePlannerPlan | null;
   manualExampleCuration?: ManualExampleCuration | null;
@@ -1788,15 +1796,17 @@ export function buildLearningSnapshot({
   signals,
   feedback,
   allTweets,
-  performanceHistory,
+  performanceHistory, growthPerformanceHistory, p90HumanAnchorRecall,
   baseline,
   sourcePlan,
   manualExampleCuration,
   trending,
 }: BuildLearningSnapshotOptions): LearningSnapshot {
   ({ signals, feedback } = filterLearningEvidence(signals, feedback, allTweets));
-  performanceHistory = performanceHistory.filter(isMaturePerformance);
   const nowMs = Date.now();
+  const diagnostics = buildGrowthCalibrationMetrics(growthPerformanceHistory ?? performanceHistory, allTweets, nowMs,
+    p90HumanAnchorRecall === undefined ? learnings?.voiceCorpus?.p90HumanAnchorRecall : p90HumanAnchorRecall);
+  performanceHistory = performanceHistory.filter(isMaturePerformance);
   const sevenDays = 7 * 24 * 60 * 60 * 1000;
   const tweetById = new Map(allTweets.map((tweet) => [String(tweet.id), tweet]));
   const liveTweets = allTweets.filter((tweet) => LIVE_TWEET_STATUSES.has(tweet.status));
@@ -1831,6 +1841,7 @@ export function buildLearningSnapshot({
   );
 
   return {
+    diagnostics,
     overview: {
       approvalRate: {
         currentWeek: currentWeek.approvalRate,
@@ -1847,7 +1858,8 @@ export function buildLearningSnapshot({
       ),
       averageConfidencePercent,
       autonomyMode: settings.autonomyMode,
-      explorationRate: settings.explorationRate,
+      explorationRate: settings.explorationRate, configuredExplorationRate: settings.explorationRate,
+      effectiveExplorationRate: effectiveExplorationRate(settings.autonomyMode, settings.explorationRate),
       activeMix: activeMix(allTweets),
       trainingSource: banditPolicy?.trainingSource || null,
       trainingPulls: banditPolicy?.totalPulls || 0,

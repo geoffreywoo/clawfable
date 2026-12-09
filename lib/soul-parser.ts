@@ -1,3 +1,4 @@
+import { readLearnedSoul } from './learned-soul-section';
 /**
  * SOUL.md parser
  * Takes raw SOUL.md text and extracts a structured voice profile.
@@ -9,6 +10,7 @@ export interface VoiceProfile {
   tone: string;
   topics: string[];
   antiGoals: string[];
+  learnedVoiceGuidance?: string;
   communicationStyle: string;
   summary: string;
 }
@@ -43,6 +45,8 @@ function isNegativeHeading(key: string): boolean {
  * Parse a SOUL.md document and return a structured voice profile.
  */
 export function parseSoulMd(agentName: string, soulMd: string, accountHandle?: string | null): VoiceProfile {
+  const { core, guidance } = readLearnedSoul(soulMd);
+  soulMd = core;
   const lines = soulMd.split('\n');
 
   // ─── Extract sections ────────────────────────────────────────────────────
@@ -238,6 +242,7 @@ export function parseSoulMd(agentName: string, soulMd: string, accountHandle?: s
     topics: topics.slice(0, 8),
     antiGoals: antiGoals.slice(0, 4),
     communicationStyle,
+    ...(guidance ? { learnedVoiceGuidance: guidance } : {}),
     summary,
   };
 }

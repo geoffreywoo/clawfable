@@ -100,7 +100,7 @@ export async function evaluateAutopilotHealth(
 ): Promise<AutopilotHealthSnapshot> {
   const settings = settingsArg || await getProtocolSettings(agent.id);
   const postLog = postLogArg || await getPostLog(agent.id, 500);
-  const queue = await inspectAutopilotQueue(agent.id, settings);
+  const queue = await inspectAutopilotQueue(agent.id, settings, postLog);
   const now = new Date();
   const nowMs = now.getTime();
   const cadenceMs = getAutopilotCadenceMs(settings, now);
@@ -140,20 +140,29 @@ export async function evaluateAutopilotHealth(
     reason = 'X post API backoff is active.';
     externalBlocker = 'x_api';
     details.push(postBackoff);
-  } else if (queue.queueDepth === 0) {
+  } else if (queue.queueDepth === 0 && queue.refillableSlots > 0) {
     status = 'degraded';
     reason = 'Autopilot queue is empty.';
     externalBlocker = 'queue';
-  } else if (queue.postableQueueDepth === 0) {
+  } else if (queue.postableQueueDepth === 0 && queue.refillableSlots > 0) {
     status = 'degraded';
     reason = `No queued draft clears ${queue.mode} mode's ${queue.threshold.toFixed(2)} confidence gate.`;
     externalBlocker = 'queue';
+  } else if (queue.refillableSlots > 0 && queue.coveredSlots === 0) {
+    status = 'degraded';
+    externalBlocker = 'queue';
+    reason = 'Queued drafts expire before the next posting slot.';
   } else if (minutesOverdue > 0) {
     status = 'degraded';
     reason = `No autopost has landed within the expected ${Math.round(watchdogWindowMs / 3600000)}h cadence window.`;
+  } else if (queue.refillableSlots > 0) {
+    status = 'watch';
+    reason = 'The upcoming posting slots need more valid drafts.';
   }
 
   if (queue.queueDepth > 0) details.push(`${queue.postableQueueDepth}/${queue.queueDepth} queued drafts are postable.`);
+  if (queue.uncoveredSlots > 0) details.push(`${queue.coveredSlots}/${settings.minQueueSize} upcoming original posting slots have a valid queued draft.`);
+  if (queue.beyondFreshHorizonUncoveredSlots > 0) details.push(`Uncovered slots beyond the 24-hour refill horizon: ${queue.beyondFreshHorizonUncoveredSlots}.`);
   if (queue.lowConfidenceDepth > 0) details.push(`${queue.lowConfidenceDepth} queued draft${queue.lowConfidenceDepth === 1 ? '' : 's'} sit below the active confidence gate.`);
   if (lastPostedAt) details.push(`Last successful autopost: ${lastPostedAt}.`);
 
@@ -168,6 +177,8 @@ export async function evaluateAutopilotHealth(
     minutesOverdue,
     cadenceHours: Number((cadenceMs / 3600000).toFixed(2)),
     queueDepth: queue.queueDepth,
+    coveredSlots: queue.coveredSlots, uncoveredSlots: queue.uncoveredSlots, expiringBeforeSlotIds: queue.expiringBeforeSlotIds,
+    refillableSlots: queue.refillableSlots, beyondFreshHorizonUncoveredSlots: queue.beyondFreshHorizonUncoveredSlots,
     postableQueueDepth: queue.postableQueueDepth,
     staleLowConfidenceDepth: queue.staleLowConfidenceDepth,
     maxConfidence: queue.maxConfidence,
@@ -241,6 +252,11 @@ export async function runAutopilotWatchdog(
   const settings = settingsArg || await getProtocolSettings(agent.id);
   let health = await evaluateAutopilotHealth(agent, settings);
 
+  if (health.status === 'watch' && settings.enabled && !health.externalBlocker && health.refillableSlots) {
+    const healed = await selfHealAutopilotQueue(agent, settings);
+    if (healed.generated) health = await evaluateAutopilotHealth(agent, settings);
+    health.selfHealAction = healed.action;
+  }
   if (health.status === 'healthy' || health.status === 'watch' || !settings.enabled) {
     return setAutopilotHealth(health);
   }

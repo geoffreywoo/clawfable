@@ -10,14 +10,16 @@ export interface ClaimEvidenceAssessment {
 }
 
 export interface ClaimEvidenceOptions {
-  lockEvidenceConcepts?: boolean;
+  lockEvidenceConcepts?: boolean | 'asserted';
   allowForecastTimingNumbers?: boolean;
 }
 
 const PERSONAL_EXPERIENCE_PATTERNS = [
-  /\b(?:i|we)\s+(?:saw|watched|met|spoke|talked|visited|tested|measured|ran|run|built|bought|sold|funded|invested|backed|read|used|tried|hired|fired|remember|learned|had a call|got a demo)\b/i,
+  /\b(?:i|we)(?:['’]ve|\s+have)?\s+(?:recently\s+)?(?:saw|seen|heard|watched|met|spoke|spoken|talked|visited|tested|measured|ran|run|built|bought|sold|funded|invested|backed|read|used|tried|hired|fired|remember|learned|had a call|got a demo)\b/i,
+  /\b(?:i|we)(?:['’]ve|\s+have)?\s+(?:recently\s+)?passed\s+on\b[^.!?\n]{1,80}\bat\s+(?:(?:the\s+)?(?:pre[- ]?)?seed|series\s+[a-z])\b/i,
   /\b(?:i|we)\s+(?:always|usually|never)\s+(?:ask|check|photograph|look|visit|tour|measure|test|write|save)\b/i,
-  /\b(?:showed|told|sent|walked)\s+(?:me|us)\b/i,
+  /\b(?:showed|told|telling|sent|walked)\s+(?:me|us)\b|\bheard\s+from\b/i,
+  /\b(?:a|my|our)\s+friend\s+(?:at|inside)\s+@?[\w-]+(?:\s+[\w-]+){0,2}\s+(?:says|said|tells|told|claims)\b/i,
   /\b(?:a|an|one|this)\s+(?:[a-z][a-z-]*\s+){0,3}(?:founder|owner|engineer|operator|customer|buyer|manager|technician|scientist|investor|machinist)\s+(?:showed|told|sent|walked|said|asked|called|emailed|replaced|ran|built)\b/i,
   /^(?:personal|my|house)\s+rule\s*:/im,
 ];
@@ -63,7 +65,11 @@ function isNormativeProposalSentence(sentence: string): boolean {
   return PROPOSAL_INTENT_RE.test(sentence);
 }
 
+const INSIDER_SOURCING = /\b(?:people|folks|sources|insiders|engineers|employees|execs|friends?)\s+(?:inside|at)\b/i;
+const COMPARATIVE_MARKET_CLAIM = /\b(?:highest|lowest|biggest|largest|smallest|fastest|slowest|leading|beating|outpacing|ahead\s+of|above|below)\b.{0,40}\b(?:margins?|revenue|valuation|multiples?|market\s+share|usage|growth|capex|burn|profit|ebitda)\b|\b(?:margins?|revenue|valuation|multiples?|market\s+share|usage|growth|capex|burn|profit|ebitda)\b.{0,40}\b(?:is|are|was|were)\s+(?:the\s+)?(?:highest|lowest|biggest|largest|smallest|fastest|slowest|leading|ahead|above|below)\b/i;
 const EVIDENCE_LOCKED_CONCEPTS = [
+  { name: 'insider sourcing', pattern: INSIDER_SOURCING },
+  { name: 'comparative financial or market claim', pattern: COMPARATIVE_MARKET_CLAIM },
   { name: 'processing or refining', pattern: /\b(?:process(?:ing|ed)?|refin(?:e|ed|ing|ery|eries)|smelt(?:ed|ing|er|ers))\b/i },
   { name: 'industrial infrastructure', pattern: /\b(?:industrial\s+(?:capacity|infrastructure)|manufacturing\s+(?:capacity|base)|logistics\s+(?:network|capacity))\b/i },
   { name: 'pricing or valuation', pattern: /\b(?:pric(?:e|ed|es|ing)|valu(?:e|ed|ation)|margin(?:s)?|revenue)\b/i },
@@ -226,6 +232,18 @@ function isProposalConceptExempt(content: string, concept: (typeof EVIDENCE_LOCK
   });
 }
 
+const OPERATOR_JUDGMENT_POSTURE = /\b(?:i\s+do\s+(?:want|prefer)|would\s+make\s+me\s+prefer|i(?:['’]d| would|['’]ll| will| can| prefer| rather| trust| distrust| discount| want| care| choose| take| accept| avoid| refuse| own| buy| sell| long| short| judge| rate| treat| believe| think)|i(?:['’]m|\s+am)\s+(?:in|out|long|short)|my (?:rule|preference|preferred|test|view|default|philosophy)|give me|should\s+(?:buy|sell|pay|be|hire|fire|acquire)|deserves?|is\s+(?:a\s+)?(?:good|bad|great|terrible|overpriced|underpriced)|(?:more|less)\s+interesting|(?:sounds?|feels?|looks?)\s+(?:miserable|great|terrible|good|bad|expensive|cheap|interesting|boring|awkward)|worth\s+(?:caring|buying|owning|watching|backing|funding))\b/i;
+
+/** Topic words such as "military" or "multiples" do not establish that a fact was asserted. */
+export function assertsExternalMechanism(sentence: string): boolean {
+  if (INSIDER_SOURCING.test(sentence) || COMPARATIVE_MARKET_CLAIM.test(sentence)
+    || /\b(?:say|says|tell|telling|claim|claims|heard\s+from|ahead\s+of\s+plan|behind\s+plan)\b/i.test(sentence)) return true;
+  if (/\b(?:priced at|traded at|reached|crossed|doubled|increased|decreased|rose|fell|grew|processed|refined|imposed|banned)\b/i.test(sentence)) return true;
+  if (OPERATOR_JUDGMENT_POSTURE.test(sentence) || /\b(?:if|could|would|will|might|should|expect|forecast)\b/i.test(sentence)) return false;
+  return /\b(?:only when|changes? when|result(?:s|ed) in|led to|driven by|caused|depends? on|requires?|has already|have already|currently|was|were)\b/i.test(sentence)
+    || /\bbecause\b/i.test(sentence) && !/\b(?:is|are) (?:dead|obsolete|absurd|pointless)\b/i.test(sentence);
+}
+
 function unsupportedEvidenceConcepts(content: string, supportTexts: string[]): string[] {
   const combinedSupport = supportTexts.join(' ');
   return EVIDENCE_LOCKED_CONCEPTS
@@ -243,7 +261,6 @@ function quotedClaims(content: string): string[] {
   for (const match of content.matchAll(pattern)) {
     const quote = match[1].replace(/\s+/g, ' ').trim();
     const wordCount = (quote.match(/[a-z0-9]+(?:'[a-z0-9]+)?/gi) || []).length;
-    if (wordCount < 3) continue;
 
     const index = match.index || 0;
     const beforeLine = content.slice(content.lastIndexOf('\n', Math.max(0, index - 1)) + 1, index);
@@ -251,8 +268,8 @@ function quotedClaims(content: string): string[] {
     const nextNewline = content.indexOf('\n', afterIndex);
     const afterLine = content.slice(afterIndex, nextNewline >= 0 ? nextNewline : content.length);
     const standaloneLine = beforeLine.trim().length === 0 && afterLine.trim().length === 0;
-    const nearbyAttribution = /\b(?:said|says|asked|asks|called|calls|quote)\s*:?\s*$/i.test(content.slice(Math.max(0, index - 40), index));
-    if (standaloneLine || nearbyAttribution) claims.push(quote);
+    const nearbyAttribution = /\b(?:said|says|asked|asks|called|calls|quote|put\s+it|(?:told|telling)\s+(?:me|us))\s*[:,]?\s*$/i.test(beforeLine);
+    if ((standaloneLine && wordCount >= 3) || (nearbyAttribution && wordCount > 0)) claims.push(quote);
   }
   return [...new Set(claims)];
 }
@@ -278,9 +295,9 @@ export function assessClaimEvidence(
     !allowedForecastTiming.has(claim) && !numericClaimSupported(claim, cleanSupport)
   ));
   const crossClaimNumericSynthesis = crossClaimNumbers(content, cleanSupport);
-  const unsupportedConcepts = options.lockEvidenceConcepts
-    ? unsupportedEvidenceConcepts(content, cleanSupport)
-    : [];
+  const conceptClaims = options.lockEvidenceConcepts === 'asserted'
+    ? content.split(/(?<=[.!?])\s+|\n+/).filter(assertsExternalMechanism).join(' ') : content;
+  const unsupportedConcepts = options.lockEvidenceConcepts ? unsupportedEvidenceConcepts(conceptClaims, cleanSupport) : [];
   const unsupportedQuotes = quotedClaims(content).filter((quote) => !quoteIsSupported(quote, cleanSupport));
 
   const risk = clamp(

@@ -1,11 +1,12 @@
+import { maybeEvolveSoul } from '@/lib/soul-evolution';
 import { NextRequest, NextResponse } from 'next/server';
 import { getPrimaryAgent } from '@/lib/account-access';
 import { PUBLISHING_V2_MODEL_STACK } from '@/lib/ai';
 import { getAgentAutomationEntitlement } from '@/lib/automation-entitlement';
 import { durableGenerationEnabled } from '@/lib/generation-job';
 import { getInternalRequestAuthError } from '@/lib/internal-request-auth';
-import { getProtocolSettings, resetReadCache } from '@/lib/kv-storage';
-import { buildLearnings, checkPerformance } from '@/lib/performance';
+import { getLearnings, getProtocolSettings, resetReadCache } from '@/lib/kv-storage';
+import { autoAdjustSettings, buildLearnings, checkPerformance, maybeReanalyze } from '@/lib/performance';
 import { refreshAgentResearch, type ResearchRefreshResult } from '@/lib/research-pipeline';
 import { refreshDynamicIdeaSeeds } from '@/lib/seed-synthesis';
 import { refreshAgentTopicIntelligence } from '@/lib/topic-intelligence-refresh';
@@ -38,7 +39,12 @@ export async function GET(request: NextRequest) {
         const entitlement = await getAgentAutomationEntitlement(agent.id, { agent });
         if (entitlement.eligible) {
           if (durableGenerationEnabled(agent.id, settings)) {
-            await refreshAgentTopicIntelligence(agent);
+            const maintenance = async (name: string, fn: () => Promise<unknown>) => {
+              try { await fn(); }
+              catch (error) { partialFailures.push({ agentId: agent.id, error: name + ': ' + (error instanceof Error ? error.message : String(error)) }); }
+            };
+            await maintenance('topic_intelligence', () => refreshAgentTopicIntelligence(agent));
+            let learnings: Awaited<ReturnType<typeof buildLearnings>> | undefined;
             try {
               await checkPerformance(agent);
             } catch (err) {
@@ -46,11 +52,21 @@ export async function GET(request: NextRequest) {
               partialFailures.push({ agentId: agent.id, error: `performance: ${performanceError}` });
             }
             try {
-              await buildLearnings(agent, { refreshBlogGuide: true });
+              // Durable learning also refreshes the account’s weekly spread model from mature receipts.
+              learnings = await buildLearnings(agent, { refreshBlogGuide: true });
             } catch (err) {
               learningsError = err instanceof Error ? err.message : 'build_learnings_failed';
               partialFailures.push({ agentId: agent.id, error: `learnings: ${learningsError}` });
             }
+            await maintenance('reanalyze', () => maybeReanalyze(agent, { propagateFailure: true }));
+            await maintenance('auto_adjust', async () => {
+              const evidence = learnings || await getLearnings(agent.id);
+              if (evidence) await autoAdjustSettings(agent.id, evidence);
+            });
+            await maintenance('soul_evolution', async () => {
+              const result = await maybeEvolveSoul(agent);
+              if (result.reason.startsWith('Evolution failed:')) throw new Error(result.reason);
+            });
           }
 
           const result = await refreshAgentResearch(agent, {

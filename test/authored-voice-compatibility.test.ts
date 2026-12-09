@@ -8,7 +8,7 @@ import { ORIGINAL_EDITORIAL_POLICY_VERSION } from '@/lib/original-editorial-poli
 import { AUTHORED_VOICE_POLICY_VERSION, authoredVoiceInstruction } from '@/lib/authored-voice-policy';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-function legacyFixture() {
+function unmarkedFixture() {
   const context = buildOriginalEditorialContext({
     voiceProfile: { accountHandle: 'anotherowner', summary: 'An operator.', tone: 'direct', communicationStyle: 'casual', topics: ['AI'], antiGoals: ['Do not disclose private customers.'] },
     subject: { version: 'subject-packet-1', subject: 'Agent deployment', sourceIds: ['source-a'], supportedFacts: ['Acme says its agent passed its internal test.'],
@@ -22,9 +22,9 @@ function legacyFixture() {
   return { context, idea, evaluation };
 }
 
-describe('authored voice legacy request compatibility', () => {
-  it('pins prechange compact, ideation, writing and final-request bytes', async () => {
-    const { context, idea, evaluation } = legacyFixture();
+describe('authored voice request compatibility', () => {
+  it('pins the v4 compact payload, ideation, writing and final request for unmarked voice', async () => {
+    const { context, idea, evaluation } = unmarkedFixture();
     const assessmentContext = originalAssessmentContext(context, evaluation);
     const final = editorialAssessmentRequest({ stage: 'final', context, variants: [{ id: 'draft-1', content: idea.publicMove }], model: 'gpt-6-astra', assessmentContext });
     let captured: unknown;
@@ -37,16 +37,16 @@ describe('authored voice legacy request compatibility', () => {
       ideaTwo: hash(buildOriginalIdeationPrompt([{ briefId: idea.briefId, context }, { briefId: 'brief-2', context }])),
       writing: hash(buildOriginalWritingPrompt({ idea, context })), final: hash(final), continuousCall: hash(captured) }).toEqual({
       compact: 'a7e916f8678489a6b4adb2ac14f6b3c8bd2a1dfe80542faf170b0a67f62ac89d',
-      ideaOne: 'ece7527c3ccd7ca2b7ba2e3d4ba0442d46bf2cd08f4e0dc74831aa18530f7659',
-      ideaTwo: '581f3b820dabf083d7b90237ae8aff1f6fc57eb49fa5d5efeaa487ac0f87e457',
-      writing: '572bd5cd9a7e1618ff4211220ca6f84ef01e8e75d90ab38d26f0ffa0e00f8f88',
-      final: '86091e75deeeda44a8fa938da08628469afc402c0943389355f514d893375994',
-      continuousCall: '412beb8617d0573b9320d93316020bcca7f29d288dcc0ef1fba7fc2e241d3e40',
+      ideaOne: 'fe363778587133b8042cf31cff49c2541d26d92c8d8c336b688100759020853e',
+      ideaTwo: 'a7654ea26d0261fd4e9d3f2422a32a87adc8b956da6b7c392c6bb415610af8d9',
+      writing: '6880ee6de0602ae2f4c11fb51cda3698e9e20950e7b0a2aa7ba3918bd1c1b467',
+      final: '6c2884d1c7c5aae31558c8418d3d390773e78d9efa397ad4525e43b55fe31661',
+      continuousCall: 'abb6bd482233d86d22a60605bb4f52f6d36ba31cb26a819321bfa5fc81abb41e',
     });
   });
 
   it('opts in only recognized new contexts across all three stages and hashes the final system', () => {
-    const { context: legacy, idea, evaluation } = legacyFixture();
+    const { context: legacy, idea, evaluation } = unmarkedFixture();
     const context: OriginalEditorialContext = { ...legacy, authoredVoicePolicy: AUTHORED_VOICE_POLICY_VERSION };
     const assessmentContext = originalAssessmentContext(context, evaluation);
     const variants = [{ id: 'draft-1', content: idea.publicMove }];
@@ -59,7 +59,7 @@ describe('authored voice legacy request compatibility', () => {
       expect(system).toContain('without copying their wording, premises, facts or experience');
     }
     expect(marked.requestKey).not.toBe(old.requestKey);
-    expect(marked.requestKey).toBe(hash(['original-editorial-assessment-1', marked.system, JSON.parse(marked.prompt), 'gpt-6-astra']));
+    expect(marked.requestKey).toBe(hash(['original-editorial-assessment-2', marked.system, JSON.parse(marked.prompt), 'gpt-6-astra']));
     expect(JSON.parse(marked.prompt).originalEditorialContext.voiceExamples).toEqual(JSON.parse(buildOriginalWritingPrompt({ idea, context }).prompt).context.voiceExamples);
     expect(buildOriginalWritingPrompt({ idea, context }).jsonSchema).toEqual(buildOriginalWritingPrompt({ idea, context: legacy }).jsonSchema);
     expect(authoredVoiceInstruction({ authoredVoicePolicy: 'unknown-version' })).toBe('');

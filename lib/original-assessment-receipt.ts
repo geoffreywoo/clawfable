@@ -20,6 +20,7 @@ type Receipt = NonNullable<Tweet['assessmentReceipt']> & {
 type ReceiptCandidate = Partial<Pick<Tweet,
   'agentId' | 'content' | 'pipelineVersion' | 'contentProvenance' | 'generationSurface'
   | 'generationRunId' | 'ideaId' | 'draftCandidateId' | 'qualityPolicyVersion'
+  | 'generationProvider' | 'generationModel' | 'judgeProvider' | 'judgeModel'
   | 'voiceCorpusVersion' | 'finalCriticVersion' | 'finalCriticVerdict'
   | 'finalCriticProvider' | 'finalCriticModel' | 'finalCriticScores'
   | 'sourceEvidenceTexts' | 'generationEvidenceReferences' | 'evidenceReferences'
@@ -44,6 +45,8 @@ function editorialBindingHash(candidate: ReceiptCandidate, receipt: Receipt): st
     candidate.ideaId, candidate.draftCandidateId, candidate.voiceCorpusVersion,
     receipt.contentHash, receipt.policyVersion, receipt.criticVersion,
     receipt.assessedAt, receipt.validUntil || null, receipt.editorialDecision,
+    ...(receipt.generationModel ? [receipt.generationProvider, receipt.generationModel, receipt.judgeProvider, receipt.judgeModel] : []),
+    ...(receipt.tournamentComparison ? [receipt.tournamentComparison] : []),
   ]);
 }
 
@@ -54,6 +57,10 @@ export function createOriginalAssessmentReceipt(candidate: ReceiptCandidate, bas
   if (!assessment && !editorialDecision) return base;
   const receipt: Receipt = {
     ...base,
+    ...(editorialDecision && (candidate.generationProvider === 'openai' || candidate.generationProvider === 'anthropic') && candidate.generationModel ? {
+      generationProvider: candidate.generationProvider, generationModel: candidate.generationModel,
+      judgeProvider: editorialDecision.provider, judgeModel: editorialDecision.model,
+    } : {}),
     evidenceContextHash: evidenceContextHash(candidate, base),
     ...(editorialDecision ? { agentId: candidate.agentId || base.agentId, editorialDecision } : { sourceCopyAssessment: assessment }),
   };
@@ -84,6 +91,10 @@ export function getOriginalAssessmentReceiptIssue(candidate: ReceiptCandidate, n
       return 'Original editorial assessment belongs to another account.';
     }
     if (!isCurrentOriginalEditorialDecision(decision)
+      || (receipt.generationModel && (receipt.generationModel !== candidate.generationModel
+        || receipt.generationProvider !== candidate.generationProvider || receipt.judgeProvider !== decision.provider
+        || receipt.judgeModel !== decision.model || receipt.judgeProvider !== (candidate.judgeProvider ?? candidate.finalCriticProvider)
+        || receipt.judgeModel !== (candidate.judgeModel ?? candidate.finalCriticModel)))
       || (decision.repetition && decision.repetition.contentHash !== receipt.contentHash)
       || decision.policyVersion !== candidate.qualityPolicyVersion || decision.criticVersion !== candidate.finalCriticVersion
       || candidate.finalCriticVerdict !== 'allow' || decision.provider !== candidate.finalCriticProvider

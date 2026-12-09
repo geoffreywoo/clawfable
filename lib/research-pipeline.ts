@@ -1,3 +1,6 @@
+import { activeEditorialSteering, type EditorialSteeringGuidance } from './editorial-steering';
+import { loadEditorialPerformance } from './editorial-performance';
+import { buildEditorialTopicOutcomeLearning, editorialTopicOutcomePriorFor, type EditorialTopicOutcomeLearning } from './editorial-topic-learning';
 import { cachedAiValue } from './ai-value-cache';
 import { aiSpendContext } from './ai-budget';
 import { isCurrentSourceEvidence } from './source-validity';
@@ -27,7 +30,6 @@ import {
   getFeedback,
   getLearnings,
   getLearningSignals,
-  getPerformanceHistory,
   getResearchAgenda,
   getProtocolSettings,
   getResearchRefreshState,
@@ -370,10 +372,10 @@ export function buildResearchAgenda({
     blockedTopics,
     blockedStoryKeys: current?.blockedStoryKeys || [],
     domainWeights: buildDomainWeights(weightedValues),
-    rssFeeds: current?.rssFeeds?.length ? current.rssFeeds : DEFAULT_RESEARCH_FEEDS,
-    githubRepositories: current?.githubRepositories?.length
-      ? current.githubRepositories
-      : DEFAULT_RESEARCH_GITHUB_REPOSITORIES,
+    rssFeeds: (current?.rssFeeds?.length ? current.rssFeeds : DEFAULT_RESEARCH_FEEDS)
+      .filter(feed => !(agent.id === '13' || isGeoffreyAccount(agent.handle)) || !['nasa-jpl', 'nasa-technology'].includes(feed.id)),
+    githubRepositories: (current?.githubRepositories?.length ? current.githubRepositories : DEFAULT_RESEARCH_GITHUB_REPOSITORIES)
+      .filter(repo => !(agent.id === '13' || isGeoffreyAccount(agent.handle)) || !DEFAULT_RESEARCH_GITHUB_REPOSITORIES.includes(repo)),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -655,22 +657,27 @@ function identityFit(document: SourceDocument, agenda: ResearchAgenda): number {
   return clampResearchScore(identity * 0.7 + queryCoverage * 0.3);
 }
 
-function consequenceScore(documents: SourceDocument[]): number {
-  const text = documents.map((entry) => `${entry.title} ${entry.excerpt}`).join(' ');
+export function consequenceScore(documents: SourceDocument[]): number {
+  const text = documents.map(entry => [entry.title, entry.excerpt, ...(entry.claims || []).map(c => c.text)].join(' ')).join(' ');
   const tokens = significantResearchTokens(text);
   const hits = new Set(tokens.filter((token) => CONSEQUENCE_TERMS.has(token))).size;
-  const measuredMagnitude = /\b(?:\d+(?:[.,]\d+)?\s*%|half|double[ds]?|triple[ds]?|\d+(?:[.,]\d+)?x)\b/i.test(text);
+  const measuredMagnitude = /\b(?:\d+(?:[.,]\d+)?\s*%(?!\w)|(?:half|double[ds]?|triple[ds]?|\d+(?:[.,]\d+)?x)\b)/i.test(text);
   const causalChange = /\b(?:cut|cuts|cutting|drop(?:ped|s|ping)?|fall(?:en|ing|s)?|fell|halv(?:e|ed|es|ing)|increase(?:d|s|ing)?|lower(?:ed|s|ing)?|rais(?:e|ed|es|ing)|reduc(?:e|ed|es|ing)|ris(?:e|en|es|ing)|rose)\b/i.test(text);
   const marketOutcome = /\b(?:adoption|capacity|costs?|customers?|demand|deployments?|margins?|output|prices?|revenue|supply|users?|yield)\b/i.test(text);
   const measuredOutcomeFloor = measuredMagnitude && causalChange && marketOutcome ? 0.61 : 0;
   const currencyMagnitude = /(?:[$\u00a3\u20ac]\s*|\b(?:usd|eur|gbp)\s*)\d+(?:[.,]\d+)?\s*(?:[kmbt]|thousand|million|billion|trillion)\b/i.test(text);
   const marketTransaction = /\b(?:acquir(?:e|es|ed|ing|ition)|bought|buy(?:s|ing)?|contracts?|deals?|financ(?:e|es|ed|ing)|funding|invest(?:ed|ing|ment|ments)|merg(?:e|ed|er|ers|es|ing)|takeover|valuation)\b/i.test(text);
   const transactionMagnitudeFloor = currencyMagnitude && marketTransaction ? 0.61 : 0;
-  return clampResearchScore(Math.max(
-    0.22 + hits * 0.13,
-    measuredOutcomeFloor,
-    transactionMagnitudeFloor,
-  ));
+  const actor = documents.some(doc => (doc.entities || []).some(entity => entity.length >= 2
+    && text.toLowerCase().includes(entity.toLowerCase())));
+  const decision = causalChange || marketTransaction || /\b(?:approv|ban|launch|deploy|switch|adopt|order|cancel|replac|export|open.source|commit|sign|default|ship)\w*/i.test(text);
+  const stake = marketOutcome || currencyMagnitude || /\b(?:power|ownership|market share|access|capital|license|jobs|control|payroll|budget|compute)\b/i.test(text);
+  const consequential = actor && decision && stake;
+  if (documents.every(doc => doc.sourceType === 'github_releases' || /\b(?:sdk|changelog|bugfix|release notes|dependency bump)\b/i.test(doc.title))
+    && !(consequential && (measuredMagnitude || currencyMagnitude))) return .25;
+  return clampResearchScore(Math.min(consequential ? 1 : .5, Math.max(
+    .22 + hits * .13, measuredOutcomeFloor, transactionMagnitudeFloor, consequential ? .58 : 0,
+  )));
 }
 
 function freshnessScore(documents: SourceDocument[], nowMs: number): number {
@@ -829,6 +836,7 @@ export function clusterAndQualifySources({
   existingClusters = [],
   blocks = [],
   observedDocumentIds,
+  steering = [], topicLearning,
   now = new Date(),
 }: {
   agentId: string;
@@ -837,6 +845,8 @@ export function clusterAndQualifySources({
   existingClusters?: StoryCluster[];
   blocks?: SemanticBlock[];
   observedDocumentIds?: Set<string>;
+  steering?: EditorialSteeringGuidance[];
+  topicLearning?: EditorialTopicOutcomeLearning;
   now?: Date;
 }): StoryCluster[] {
   const groups: SourceDocument[][] = [];
@@ -865,8 +875,11 @@ export function clusterAndQualifySources({
     const qualifiedClaims = qualifiedClaimIds(group);
     const topic = representative.topics[0] || agenda.queries.find((query) => researchTokenSimilarity(query, representative.title) >= 0.2) || 'research';
     const currentIdentity = Math.max(...group.map((document) => identityFit(document, agenda)));
+    const consequence = consequenceScore(group);
+    const maintenance = consequence < .55 && independentSourceCount === 1 && group.every(doc =>
+      ['github_releases', 'arxiv'].includes(doc.sourceType) || /\b(?:sdk|changelog|maintenance|release notes)\b/i.test(doc.title));
     const evidenceStrength = clampResearchScore(
-      (primarySourceCount > 0 ? 0.72 : 0.25)
+      (primarySourceCount > 0 ? maintenance ? .4 : .72 : .25)
       + Math.max(0, independentSourceCount - 1) * 0.2,
     );
     const existingSimilarity = Math.max(0, ...existingClusters
@@ -877,19 +890,22 @@ export function clusterAndQualifySources({
     const scores = {
       identityFit: currentIdentity,
       evidenceStrength,
-      consequence: consequenceScore(group),
+      consequence,
+      ownerAlignment: Math.max(0, ...steering.filter(s => s.provenance === 'explicit_authenticated_owner').map(s =>
+        researchTokenSimilarity(s.topic || s.instruction, topic + ' ' + representative.title))),
+      topicBreakout: editorialTopicOutcomePriorFor(topicLearning, topic)?.breakoutRate ?? .1,
       freshness: freshnessScore(group, now.getTime()),
       novelty,
       networkMomentum: clampResearchScore(networkMomentum),
       total: 0,
     };
     scores.total = clampResearchScore(
-      scores.identityFit * 0.28
-      + scores.evidenceStrength * 0.24
-      + scores.consequence * 0.16
-      + scores.freshness * 0.14
-      + scores.novelty * 0.12
-      + scores.networkMomentum * 0.06,
+      scores.identityFit * .19
+      + scores.evidenceStrength * .19
+      + scores.consequence * .23
+      + scores.freshness * .08
+      + scores.novelty * .05
+      + scores.networkMomentum * .20 + scores.ownerAlignment * .035 + scores.topicBreakout * .025,
     );
     const block = blockForStory(semanticKey, topic, storyId, agenda, blocks);
     const prior = existingClusters.find((entry) => entry.id === storyId);
@@ -1003,20 +1019,21 @@ export async function refreshAgentResearch(
     };
     await saveResearchRefreshState(agent.id, runningState);
 
-    const [currentAgenda, learnings, learningSignals, performance, feedback, tweets, semanticBlocks, existingClusters, trendSnapshot, settings] = await Promise.all([
+    const [currentAgenda, learnings, learningSignals, performance, feedback, tweets, semanticBlocks, existingClusters, trendSnapshot, settings, steering] = await Promise.all([
       getResearchAgenda(agent.id),
       getLearnings(agent.id),
       getLearningSignals(agent.id),
-      getPerformanceHistory(agent.id, 250),
+      loadEditorialPerformance(agent.id),
       getFeedback(agent.id),
       getTweets(agent.id),
       getSemanticBlocks(agent.id),
       getStoryClusters(agent.id),
       getTrendingCacheSnapshot(agent.id),
-      getProtocolSettings(agent.id),
+      getProtocolSettings(agent.id), activeEditorialSteering(agent.id, now.getTime()),
     ]);
     const voiceProfile = parseSoulMd(agent.name || agent.handle, agent.soulMd || '', agent.handle);
     const banditPolicy = buildBanditPolicy({
+      seed: `${agent.id}:${now.toISOString().slice(0, 10)}`,
       performanceHistory: performance,
       feedback,
       signals: learningSignals,
@@ -1075,6 +1092,7 @@ export async function refreshAgentResearch(
     await saveResearchAgenda(agent.id, agenda);
 
     const adapterContext: ResearchAdapterContext = {
+      primaryWriter: agent.id === '13' || isGeoffreyAccount(agent.handle),
       agentId: agent.id,
       agenda,
       trending,
@@ -1114,7 +1132,7 @@ export async function refreshAgentResearch(
     ));
     const clusters = clusterAndQualifySources({
       agentId: agent.id,
-      documents: clusterDocuments,
+      documents: clusterDocuments, steering, topicLearning: buildEditorialTopicOutcomeLearning({ tweets, performance, now: now.getTime() }),
       agenda,
       existingClusters,
       blocks: effectiveSemanticBlocks,

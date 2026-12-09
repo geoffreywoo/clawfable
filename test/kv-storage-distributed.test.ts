@@ -1,3 +1,5 @@
+import { buildHumanBaseline } from '@/lib/human-spread';
+import * as learningEvidence from '@/lib/learning-evidence';
 import { normalizeSourceBrief } from '@/lib/source-brief';
 import { normalizeCandidateDisposition } from '@/lib/candidate-disposition';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -47,6 +49,7 @@ function redisServer() {
     race(key: string) { barrierKey = key; barrierReads = 0; barrier = new Promise((resolve) => { releaseBarrier = resolve; }); },
     loseNextResponse(marker: string) { loseResponseFor = marker; },
     async get(key: string) { purge(key); return decode(strings.get(key)); },
+    async exists(key: string) { purge(key); return Number(strings.has(key) || hashes.has(key) || lists.has(key) || sets.has(key)); },
     async incr(key: string) { const value = Number(strings.get(key) || 0) + 1; strings.set(key, String(value)); return value; },
     async set(key: string, value: unknown) { strings.set(key, JSON.stringify(value)); return 'OK'; },
     async sadd(key: string, ...members: string[]) {
@@ -54,6 +57,7 @@ function redisServer() {
       members.forEach((member) => set.add(member));
       sets.set(key, set);
     },
+    async smembers(key: string) { return Array.from(sets.get(key) || []); },
     async hset(key: string, value: Record<string, unknown>) {
       hashes.set(key, { ...hashes.get(key), ...Object.fromEntries(Object.entries(value).map(([field, entry]) => [field, typeof entry === 'string' ? entry : JSON.stringify(entry ?? null)])) });
     },
@@ -107,6 +111,7 @@ function independentStorage(server: ReturnType<typeof redisServer>): typeof impo
     '@vercel/kv': { kv: server }, './kv-atomic': { mutateRemoteValue },
     'node:async_hooks': { AsyncLocalStorage },
     './performance-signals': { isMaturePerformance },
+    './learning-evidence': learningEvidence,
     './performance-rewards': { deriveMaturePerformanceRewards },
     './virality-signals': { computeActionRewards, computeEarlyVelocityScore },
     './primary-account': { normalizeHandle },
@@ -329,18 +334,18 @@ describe('storage across independent server instances', () => {
   it('repairs cached mature rewards against the current measured baseline without changing raw history', async () => {
     const server = redisServer(), storage = independentStorage(server);
     await seedExperiment(server, storage);
-    const target = { tweetId: 'tweet-1', xTweetId: 'x-1', draftExperimentId: 'exp-1',
+    const target = { source: 'autopilot', tweetId: 'tweet-1', xTweetId: 'x-1', draftExperimentId: 'exp-1',
       content: 'A measured observation.', postedAt: '2026-09-01T00:00:00.000Z', checkedAt: '2026-09-02T00:00:00.000Z',
       likes: 10, retweets: 2, replies: 1, quotes: 0, bookmarks: 0, impressions: 1000, engagementRate: 1.3,
       actionRewards: { total: 0.95, qualityAdjustedGrowthReward: 0.95 }, qualityAdjustedGrowthScore: 99 } as any;
     const baselineRows = ['baseline-1', 'baseline-2', 'baseline-3'].map((id) => ({
-      ...target, tweetId: id, xTweetId: id, draftExperimentId: undefined,
+      ...target, source: 'manual', tweetId: id, xTweetId: id, draftExperimentId: undefined,
       likes: 100, retweets: 20, quotes: 10, bookmarks: 5,
     }));
     for (const entry of [target, ...baselineRows]) await storage.addPerformanceEntry('a1', entry);
     expect((await storage.getDraftExperiment('exp-1'))?.finalReward).toBe(0.95);
     const rawHistory = [...server.lists.get('agent:a1:performance')!];
-    const expectedRewards = computeActionRewards(target, { avgLikes: 100, avgRetweets: 20, avgQuotes: 10, avgBookmarks: 5 });
+    const expectedRewards = computeActionRewards(target, buildHumanBaseline(baselineRows));
     const expectedReward = Number(expectedRewards.qualityAdjustedGrowthReward.toFixed(3));
     expect(expectedReward).not.toBe(0.95);
 
@@ -393,6 +398,44 @@ describe('storage across independent server instances', () => {
     await replay.replayDerivedExperimentRewards('a1');
     replay.resetReadCache();
     expect(await replay.getDraftExperiment('exp-1')).toMatchObject({ finalReward: 0.6, status: 'measured' });
+  });
+
+  it('archives pre-upgrade accepted edits before an operational write prunes the old event ring', async () => {
+    const server = redisServer(), storage = independentStorage(server);
+    const edit = { id: 'legacy-edit', agentId: 'a1', tweetId: '1', surface: 'queue', signalType: 'edited_before_queue',
+      createdAt: '2025-01-01T00:00:00Z', rewardDelta: .4,
+      metadata: { acceptedEdit: true, originalDraft: 'Old line.', editedDraft: 'An accepted operator revision.' } };
+    await server.set('agent:a1:signals', [edit]);
+    await storage.addLearningSignal('a1', { surface: 'cron', signalType: 'x_post_succeeded', rewardDelta: 0, tweetId: '2' });
+    expect(await storage.getLearningSignals('a1')).toHaveLength(1);
+    expect(await server.get('agent:a1:accepted-edits')).toEqual([edit]);
+    expect(await independentStorage(server).getEditorialLearningSignals('a1')).toContainEqual(edit);
+  });
+
+  it('preserves an owner SOUL edit committed while another instance is applying a weekly update', async () => {
+    const server = redisServer(), owner = independentStorage(server), weekly = independentStorage(server);
+    const key = 'agent:13', core = '# Original owner voice\r\n', edited = '# New owner words\r\n  ';
+    const proposed = core + '\r\n## LEARNED VOICE & VIRALITY EDGE (auto-updated weekly)\r\nUse short openings.';
+    await server.hset(key, { id: '13', handle: 'geoffwoo', soulMd: core, soulSummary: 'Owner', createdAt: '2026-12-01' });
+    await server.sadd('agents', '13');
+    let release!: () => void, started!: () => void;
+    const pendingWrite = new Promise<void>(resolve => { started = resolve; });
+    const releaseWrite = new Promise<void>(resolve => { release = resolve; });
+    const evaluate = server.eval.bind(server);
+    server.eval = async (script, keys, args) => {
+      if (keys[0] === key && script.includes('clawfable:cas-commit:v1') && JSON.parse(args[2]).soulMd === proposed) {
+        started();
+        await releaseWrite;
+      }
+      return evaluate(script, keys, args);
+    };
+    const evolution = weekly.updateSoulIfCurrent('13', core, proposed, 'Weekly update');
+    await pendingWrite;
+    try { await owner.updateAgent('13', { soulMd: edited, soulSummary: 'Owner revision' }); }
+    finally { release(); }
+    await expect(evolution).rejects.toThrow('owner_soul_changed_during_evolution');
+    expect(server.conflicts()).toBe(1);
+    expect(await owner.getAgent('13')).toMatchObject({ soulMd: edited, soulSummary: 'Owner revision' });
   });
 
   it('preserves concurrent protocol updates across independent instances without clobbering enabled or lastPostedAt', async () => {

@@ -1,3 +1,5 @@
+import { loadEditorialPerformance } from './editorial-performance';
+import { selectEditorialSteeringRows } from './editorial-steering-policy';
 import { createHash, randomUUID } from 'node:crypto';
 import { getPrimaryAgent } from './account-access';
 import { getAccountPublishingPolicyIssue } from './account-publish-policy';
@@ -41,7 +43,7 @@ import {
   buildGenerationBriefsV2,
   getStoryGenerationPlanningRejectionCodesV2,
   isStoryEditoriallyQualifiedV2,
-  prioritizeCurrentInterestBriefsV2,
+  rankOriginalSubjects,
 } from './generation-v2';
 import { getGeoffreyContentMixDecision } from './geoffrey-content-mix';
 import {
@@ -100,7 +102,7 @@ import {
   validateQueueDeleteRequest,
   validateQueueUpdateRequest,
 } from './request-validation';
-import { refreshDynamicIdeaSeeds } from './seed-synthesis';
+import { refreshDynamicIdeaSeeds, rankActiveDynamicSeeds } from './seed-synthesis';
 import { parseSoulMd } from './soul-parser';
 import { getSoulEvolutionState, resolvePendingSoulProposal, type SoulProposalDecision } from './soul-evolution';
 import { enrichTrendingTopics } from './source-planner';
@@ -340,7 +342,7 @@ export async function getOperatorBriefing() {
     getAgentQueueFeed(agent.id),
     getTweets(agent.id),
     getEditorialSteering(agent.id),
-    getPerformanceHistory(agent.id, 400),
+    loadEditorialPerformance(agent.id),
     getStoryClusters(agent.id, 60),
     getTrendingCacheSnapshot(agent.id),
     getDynamicIdeaSeeds(agent.id),
@@ -393,6 +395,7 @@ export async function getOperatorBriefing() {
   );
   const voiceProfile = parseSoulMd(agent.name || agent.handle, agent.soulMd || '', agent.handle);
   const banditPolicy = buildBanditPolicy({
+    seed: `${agent.id}:${new Date().toISOString().slice(0, 10)}`,
     performanceHistory: performance,
     feedback,
     signals: learningSignals,
@@ -545,12 +548,12 @@ export async function getOperatorTopics(params: OperatorTopicsParams = {}) {
     getIdeaCandidates(agent.id, 300),
     getTrendingCacheSnapshot(agent.id),
     getTopicIntelligenceState(agent.id),
-    getPerformanceHistory(agent.id, 400),
+    loadEditorialPerformance(agent.id),
     getAgentResearchAgenda(agent),
     getEditorialSteering(agent.id),
   ]);
 
-  const dynamicIdeaSeeds = Array.isArray(rawDynamicSeeds) ? rawDynamicSeeds : [];
+  const dynamicIdeaSeeds = rankActiveDynamicSeeds(rawDynamicSeeds || [], Date.now(), context.voiceProfile, agenda?.blockedTopics);
   const rawTrending = Array.isArray(trendingSnapshot?.data) ? (trendingSnapshot.data as TrendingTopic[]) : [];
   const enrichedTrending = enrichTrendingTopics(
     rawTrending,
@@ -566,7 +569,8 @@ export async function getOperatorTopics(params: OperatorTopicsParams = {}) {
 
   const durable = durableGenerationEnabled(agent.id, context.settings);
   const effectiveAnalysis = analysis || buildFallbackAnalysis(agent.id);
-  const builtBriefs = buildGenerationBriefsV2({
+  const runId = `codex-topics:${agent.id}:${new Date().toISOString().slice(0, 13)}`;
+  const build = (requestedTopic?: string | null) => buildGenerationBriefsV2({
     count,
     requestedTopic,
     stories,
@@ -583,13 +587,10 @@ export async function getOperatorTopics(params: OperatorTopicsParams = {}) {
     dynamicIdeaSeeds,
     durable,
     topicOutcomeLearning,
-    seedRotationKey: `codex-topics:${agent.id}:${new Date().toISOString().slice(0, 13)}`,
+    seedRotationKey: runId, performance, agentId: agent.id,
   });
-  const plannedBriefs = prioritizeCurrentInterestBriefsV2(
-    builtBriefs,
-    `codex-topics:${agent.id}`,
-    durable,
-  );
+  const plannedBriefs = rankOriginalSubjects(build, { runId, requestedTopic, durable, style: context.style,
+    steering: selectEditorialSteeringRows(steering, runId).selected });
 
   const documentById = new Map<string, SourceDocument>(documents.map((doc) => [doc.id, doc]));
   const committedTweets = context.allTweets.filter(
@@ -672,7 +673,8 @@ export async function getOperatorTopics(params: OperatorTopicsParams = {}) {
       topic: brief.topic,
       sourceLane: brief.sourceLane,
       evidenceMode: brief.evidenceMode,
-      storyClusterId: brief.storyClusterId,
+      storyClusterId: brief.storyClusterId, networkTopicId: brief.networkTopicId, trendTopicId: brief.trendTopicId,
+      ownerSteeringId: brief.ownerSteeringId, priorWinningPostId: brief.priorWinningPostId, experimentHoldout: brief.experimentHoldout, styleMode: brief.styleMode,
       title: brief.title,
       summary: brief.summary,
       authorOpportunity: brief.authorOpportunity,
@@ -767,7 +769,7 @@ export async function preflightOperatorDraft(params: PreflightDraftParams) {
   const cleanTopic = asOptionalString(params.topic, 120);
   const [allTweets, performance, learnings, feedback, learningSignals, stories, documents] = await Promise.all([
     getTweets(agent.id),
-    getPerformanceHistory(agent.id, 400),
+    loadEditorialPerformance(agent.id),
     getLearnings(agent.id).catch(() => null),
     cleanTopic ? getFeedback(agent.id).catch(() => []) : Promise.resolve([]),
     cleanTopic ? getLearningSignals(agent.id).catch(() => []) : Promise.resolve([]),
@@ -882,6 +884,7 @@ export async function preflightOperatorDraft(params: PreflightDraftParams) {
   const topicSignal = cleanTopic
     ? scoreTopicBanditSignal(
         buildBanditPolicy({
+          seed: `${agent.id}:${new Date().toISOString().slice(0, 10)}`,
           performanceHistory: performance,
           feedback,
           signals: learningSignals,
@@ -1504,7 +1507,7 @@ export async function getOperatorLearning(params: {
     getStoryClusters(agent.id, 100),
     getTrendingCacheSnapshot(agent.id),
     getTweets(agent.id),
-    getPerformanceHistory(agent.id, 400),
+    loadEditorialPerformance(agent.id),
     getFeedback(agent.id),
     getSemanticBlocks(agent.id),
     params.includeAudit ? buildGenerationQualityAudit(agent) : Promise.resolve(null),

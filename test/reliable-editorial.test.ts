@@ -33,7 +33,8 @@ it('does not freshen a retained trend packet when building another brief',()=>{
  const now=Date.now(), observedAt=new Date(now-23*3600000).toISOString();
  const packet=buildSubjectPacket({title:'rocket launches',observedAt,evidenceMode:'operator_opinion',sourceDocumentIds:[],evidence:[],trendTopicId:'trend',identityScore:.8} as any,[],now);
  expect(packet.observedAt).toBe(observedAt);
- expect(Date.parse(packet.expiresAt)).toBe(now+3600000);
+ expect(Date.parse(packet.expiresAt)).toBe(now+49*3600000);
+ expect(packet.clockKind).toBe('editorial_horizon');
  expect(packet.supportedFacts).toEqual([]);
 });
 it('allows an opinion without treating an unverified numbered event as evidence',()=>{

@@ -108,6 +108,7 @@ const PATTERN_RULES: PatternRule[] = [
   { label: 'that-number-is-company', weight: 0.2, pattern: /\bthat number is the company\b/i },
   { label: 'how-to-open', weight: 0.16, pattern: /^how to\b/i },
   { label: 'headlines-upstream-scaffold', weight: 0.42, pattern: /\b(?:gets?|grabs?|takes?) the headlines?\b[^.!?\n]{0,100}[.!?]\s*(?:\n\s*)*(?:but|while|the|i)\b[^.!?\n]{0,160}\b(?:upstream|processor|supplier|business)\b/i },
+  { label: 'prescriptive-real-product', weight: 0.52, pattern: /\b(?:the )?real (?:product|business) is (?:boring|simple|obvious):\s*(?:sell|build|charge|give)\b[^.!?]{3,160}[.!?]\s*stop\s+\w+ing\b/i },
   { label: 'better-business-scaffold', weight: 0.38, pattern: /\bthe (?:better|best|real) business (?:is|sits|may be|might be)\b/i },
   { label: 'packaged-industrial-closer', weight: 0.34, pattern: /\b(?:processors?|suppliers?|whoever owns? [a-z -]{2,40})\s+(?:win|wins|set|sets|hold|holds)\s+(?:the pace|the cards|this market|the market)?\.?$/i },
   { label: 'prediction-percentage-card', weight: 0.52, pattern: /(?:^|\n)\s*final (?:call|prediction|pick)\s*:\s*(?:\n|$)[\s\S]{0,180}(?:^|\n)[^\n%]{1,50}\b\d{1,3}%\s*(?:\n|$)[\s\S]{0,80}(?:^|\n)[^\n%]{1,50}\b\d{1,3}%\s*$/im },
@@ -135,13 +136,12 @@ function clamp(value: number, min = 0, max = 1): number {
   return Math.max(min, Math.min(max, value));
 }
 
-export function assessGeneratedWritingPatterns(content: string): GeneratedWritingPatternAssessment {
-  const hits = PATTERN_RULES.filter((rule) => rule.pattern.test(content)).map((rule) => rule.label);
+export function assessGeneratedWritingPatterns(content: string, { mode = 'generated' }: { mode?: 'generated' | 'corpus' } = {}): GeneratedWritingPatternAssessment {
+  const hits = PATTERN_RULES.filter(rule => (mode !== 'corpus' || rule.label !== 'copied-anchor-typo') && rule.pattern.test(content)).map((rule) => rule.label);
   const questionLines = content.split('\n').filter((line) => /\?\s*$/.test(line.trim())).length;
   if (questionLines >= 3) hits.push('question-stack');
   const paragraphs = content.split(/\n\s*\n/).map((paragraph) => paragraph.trim()).filter(Boolean);
   const hasSituatedVoice = /@\w+|https?:\/\/|\b(?:i|we|my|our)\b/i.test(content);
-  const hasConcreteSituation = /@\w+|https?:\/\/|\b(?:i|my|our)\b/i.test(content);
   if (
     paragraphs.length === 3
     && paragraphs.every((paragraph) => paragraph.length >= 18 && paragraph.length <= 260)
@@ -154,7 +154,7 @@ export function assessGeneratedWritingPatterns(content: string): GeneratedWritin
     paragraphs.length >= 3
     && content.length >= 320
     && sentenceCount >= 4
-    && !hasConcreteSituation
+    && !hasSituatedVoice
   ) {
     hits.push('unsituated-mini-lecture');
   }

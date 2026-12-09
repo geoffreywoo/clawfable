@@ -90,21 +90,15 @@ function isOriginalPostEntry(entry: PostLogEntry): boolean {
   return true;
 }
 
-/**
- * Count how many autopilot original posts happened in the last 24 hours.
- * Only counts entries with source='autopilot' and action='posted' (or no action, for legacy entries).
- */
+/** Both dispatch and the slot forecast charge only automated original posts against this cap. */
+export function countsTowardRollingPostCap(entry: PostLogEntry): boolean {
+  return (entry.source === 'autopilot' || entry.source === 'cron')
+    && (!entry.action || entry.action === 'posted') && isOriginalPostEntry(entry);
+}
+
 export function countPostsInLast24h(postLog: PostLogEntry[]): number {
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-  return postLog.filter((entry) => {
-    if (entry.source !== 'autopilot' && entry.source !== 'cron') return false;
-    // Only count actual posts, not skips/errors/mention-refreshes
-    const isPost = !entry.action || entry.action === 'posted';
-    if (!isPost) return false;
-    if (!isOriginalPostEntry(entry)) return false;
-    const ts = new Date(entry.postedAt).getTime();
-    return ts >= cutoff;
-  }).length;
+  return postLog.filter(entry => countsTowardRollingPostCap(entry) && Date.parse(entry.postedAt) >= cutoff).length;
 }
 
 /**

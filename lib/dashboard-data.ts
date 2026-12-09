@@ -1,3 +1,5 @@
+import { withEditorialProvenance } from './editorial-performance';
+import { humanBreakoutAnchorCounts } from './growth-calibration';
 import { durableGenerationEnabled } from './generation-job';
 import { getReliableGenerationStatus } from './reliable-generation-status';
 import { withDecisionProvenanceSummary } from './decision-provenance';
@@ -13,7 +15,7 @@ import {
   getFeedback,
   getLearningSignals,
   getManualExampleCuration,
-  getPerformanceHistory,
+  getPerformanceHistory, getVoiceCorpusSnapshot,
   getPostLog,
   getProtocolSettings,
   getTrendingCache,
@@ -125,14 +127,14 @@ export async function getProtocolSnapshot(agentOrId: Agent | string): Promise<Pr
 }
 
 export async function getAgentLearningSnapshot(agent: Agent): Promise<LearningSnapshot> {
-  const [context, signals, feedback, performanceHistory, baseline, trending, manualExampleCuration] = await Promise.all([
+  const [context, signals, feedback, performanceHistory, baseline, trending, manualExampleCuration, corpus] = await Promise.all([
     buildGenerationContext(agent, { negativeLimit: 10, directiveLimit: 10 }),
     getLearningSignals(agent.id, 250),
     getFeedback(agent.id),
-    getPerformanceHistory(agent.id, 200),
+    getPerformanceHistory(agent.id, 5000),
     getBaseline(agent.id),
     getAgentTopics(agent),
-    getManualExampleCuration(agent.id),
+    getManualExampleCuration(agent.id), getVoiceCorpusSnapshot(agent.id),
   ]);
   const enrichedTrending = enrichTrendingTopics(
     trending,
@@ -159,7 +161,9 @@ export async function getAgentLearningSnapshot(agent: Agent): Promise<LearningSn
     signals,
     feedback,
     allTweets: context.allTweets,
-    performanceHistory,
+    performanceHistory: performanceHistory.slice(0, 200),
+    growthPerformanceHistory: withEditorialProvenance(agent.id, performanceHistory, corpus),
+    p90HumanAnchorRecall: corpus ? humanBreakoutAnchorCounts(corpus.entries).p90HumanAnchorRecall : undefined,
     baseline,
     sourcePlan,
     manualExampleCuration,

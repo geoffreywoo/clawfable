@@ -39,6 +39,8 @@ function doc(id: string, title: string): SourceDocument {
     id,
     title,
     publisher: 'Test Wire',
+    entities: ['Anthropic'],
+    isPrimary: true,
     claims: [{ id: `${id}:claim`, text: `${title} claim text with substance.` } as never],
   } as unknown as SourceDocument;
 }
@@ -50,6 +52,7 @@ function story(topic: string, overrides: Partial<StoryCluster> = {}): StoryClust
     summary: `${topic} summary`,
     sourceDocumentIds: ['doc-1'],
     evidenceQualified: true,
+    scores: { consequence: .75, total: .72, networkMomentum: .35 } as StoryCluster['scores'],
     blockedUntil: null,
     blockReason: null,
     ...overrides,
@@ -99,6 +102,7 @@ describe('synthesizeDynamicIdeaSeeds', () => {
   it('accepts corpus-grounded seeds and stamps provenance', async () => {
     generateTextMock.mockResolvedValueOnce(aiSeeds([{
       kind: 'ai_product',
+      decisionActor: 'Anthropic', observedChange: 'Anthropic cuts agent pricing',
       topic: 'inference price war',
       technicalObject: 'flat-rate agent subscriptions vs metered token pricing',
       hiddenConstraint: 'flat pricing subsidizes the heaviest agent users until margins invert',
@@ -109,7 +113,7 @@ describe('synthesizeDynamicIdeaSeeds', () => {
 
     const seeds = await synthesizeDynamicIdeaSeeds({
       stories: [story('inference pricing')],
-      documents: [doc('doc-1', 'Lab cuts agent pricing')],
+      documents: [doc('doc-1', 'Anthropic cuts agent pricing')],
       existingSeeds: [],
       now: NOW,
     });
@@ -170,12 +174,12 @@ describe('synthesizeDynamicIdeaSeeds', () => {
         story('temporarily blocked', { sourceDocumentIds: ['doc-5'], blockReason: 'Operator paused this story.', blockedUntil: '2026-09-10T00:00:00.000Z' }),
       ],
       documents: [
-        doc('doc-1', 'Lab cuts agent pricing'),
+        doc('doc-1', 'Anthropic cuts agent pricing'),
         doc('doc-2', 'Merger nobody wanted'),
         doc('doc-3', 'Election AI policy'),
         doc('doc-4', 'Unsupported rumor'),
         doc('doc-5', 'Paused story'),
-        doc('doc-6', 'Standalone primary source'),
+        doc('doc-6', 'Anthropic cuts inference prices in half'),
       ],
       existingSeeds: [],
       now: NOW,
@@ -301,12 +305,12 @@ describe('refreshDynamicIdeaSeeds', () => {
   beforeEach(() => {
     generateTextMock.mockReset();
     kvMocks.getStoryClusters.mockReset().mockResolvedValue([story('agent pricing')]);
-    kvMocks.getSourceDocuments.mockReset().mockResolvedValue([doc('doc-1', 'Lab cuts agent pricing')]);
+    kvMocks.getSourceDocuments.mockReset().mockResolvedValue([doc('doc-1', 'Anthropic cuts agent pricing')]);
     kvMocks.getDynamicIdeaSeeds.mockReset();
     kvMocks.saveDynamicIdeaSeeds.mockReset().mockResolvedValue(undefined);
   });
 
-  it('does not touch the stored pool when nothing new was synthesized', async () => {
+  it('prunes expired seeds even when nothing new was synthesized', async () => {
     kvMocks.getDynamicIdeaSeeds.mockResolvedValue([
       dynamicSeed('dynamic:keep', '2026-08-25T00:00:00.000Z'),
       dynamicSeed('dynamic:expired', '2026-08-01T00:00:00.000Z'),
@@ -315,14 +319,15 @@ describe('refreshDynamicIdeaSeeds', () => {
 
     const result = await refreshDynamicIdeaSeeds(geoffrey, { now: NOW });
 
-    expect(result).toEqual({ synthesized: 0, retained: 1, saved: false, skipReason: 'nothing_synthesized' });
-    expect(kvMocks.saveDynamicIdeaSeeds).not.toHaveBeenCalled();
+    expect(result).toEqual({ synthesized: 0, retained: 1, saved: true, skipReason: 'nothing_synthesized' });
+    expect(kvMocks.saveDynamicIdeaSeeds.mock.calls[0][1].map((row: DynamicIdeaSeed) => row.id)).toEqual(['dynamic:keep']);
   });
 
   it('skips the save when the stored pool could not be read', async () => {
     kvMocks.getDynamicIdeaSeeds.mockResolvedValue(null);
     generateTextMock.mockResolvedValueOnce(aiSeeds([{
       kind: 'ai_product',
+      decisionActor: 'Anthropic', observedChange: 'Anthropic cuts agent pricing',
       topic: 'inference price war',
       technicalObject: 'flat-rate agent subscriptions vs metered token pricing',
       hiddenConstraint: 'flat pricing subsidizes the heaviest agent users until margins invert',
@@ -342,6 +347,7 @@ describe('refreshDynamicIdeaSeeds', () => {
     kvMocks.getDynamicIdeaSeeds.mockResolvedValue([kept, dynamicSeed('dynamic:expired', '2026-08-01T00:00:00.000Z')]);
     generateTextMock.mockResolvedValueOnce(aiSeeds([{
       kind: 'ai_product',
+      decisionActor: 'Anthropic', observedChange: 'Anthropic cuts agent pricing',
       topic: 'inference price war',
       technicalObject: 'flat-rate agent subscriptions vs metered token pricing',
       hiddenConstraint: 'flat pricing subsidizes the heaviest agent users until margins invert',
@@ -357,4 +363,69 @@ describe('refreshDynamicIdeaSeeds', () => {
     expect(saved.map((seed) => seed.id)).toEqual([expect.stringContaining('dynamic:'), 'dynamic:keep']);
     expect(saved[0]).toMatchObject({ provenance: 'research_synthesis', sourceDocumentIds: ['doc-1'], synthesizedAt: '2026-08-30T07:00:00.000Z' });
   });
+
+  it('replaces an overlapping cached premise only when its grounded evidence earns the higher priority', async () => {
+    const premise = {
+      topic: 'Riverton grid connection auction', technicalObject: 'overnight transformer reservation rights',
+      hiddenConstraint: 'the overnight tariff prices out the cold storage operator',
+      nonConsensusImplication: 'Cold storage buyers will reserve shorter connections.', kind: 'markets' as const,
+      domains: ['energy'],
+    };
+    const cached = dynamicSeed('old-auction', '2026-08-25T00:00:00.000Z', { ...premise, researchPriority: .1 });
+    const material = (id: string, title: string) => ({ ...doc(id, title), entities: ['Riverton'] });
+    const low = material('a', 'Riverton renews the transformer auction');
+    const high = material('b', 'Riverton triples the overnight connection price');
+    kvMocks.getSourceDocuments.mockResolvedValue([low, high]);
+    kvMocks.getStoryClusters.mockResolvedValue([
+      story(premise.topic, { sourceDocumentIds: ['a'], scores: { consequence: .6, total: .5, networkMomentum: 0 } as any }),
+      story(premise.topic, { sourceDocumentIds: ['b'], scores: { consequence: .9, total: .9, networkMomentum: .8 } as any }),
+    ]);
+    kvMocks.getDynamicIdeaSeeds.mockResolvedValue([cached]);
+    const response = aiSeeds([low, high].map(source => ({
+      ...premise, decisionActor: 'Riverton', observedChange: source.title, sourceDocumentIds: ['a', 'b'],
+    })));
+    generateTextMock.mockResolvedValue(response);
+    expect(await refreshDynamicIdeaSeeds(geoffrey, { now: NOW })).toMatchObject({ synthesized: 1, retained: 0, saved: true });
+    const saved = kvMocks.saveDynamicIdeaSeeds.mock.calls[0][1] as DynamicIdeaSeed[];
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ sourceDocumentIds: ['b'], observedChange: high.title });
+    expect(saved[0].researchPriority).toBeGreaterThan(cached.researchPriority!);
+
+    kvMocks.getDynamicIdeaSeeds.mockResolvedValue(saved);
+    expect(await refreshDynamicIdeaSeeds(geoffrey, { now: NOW + 1000 })).toMatchObject({ synthesized: 0, retained: 1, saved: false });
+    expect(kvMocks.saveDynamicIdeaSeeds).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('enforces consequence, cited changes, a named actor and the owner exclusions before retaining a seed', async () => {
+  generateTextMock.mockReset();
+  const profile = { accountHandle: 'geoffwoo', summary: 'Investor', topics: ['AI'], antiGoals: [], tone: 'direct', communicationStyle: '' };
+  const candidate = { kind: 'ai_product', topic: 'inference pricing', technicalObject: 'metered tokens', hiddenConstraint: 'fixed agent subscriptions',
+    nonConsensusImplication: 'Customers will switch inference vendors.', observedChange: 'Anthropic cuts agent pricing', decisionActor: 'Anthropic',
+    domains: ['ai'], sourceDocumentIds: ['doc-1'] };
+  const others = ['minerals', 'high school', 'fucking pricing', 'explicitly paused subject'].map(topic => ({ ...candidate, topic }));
+  generateTextMock.mockResolvedValueOnce(aiSeeds([{ ...candidate, sourceDocumentIds: [] }, { ...candidate, decisionActor: 'Fictitious Lab' },
+    { ...candidate, decisionActor: 'pricing' }, { ...candidate, observedChange: 'Anthropic eliminated electricity costs' }, ...others, candidate]));
+  const low = story('boilerplate', { sourceDocumentIds: ['doc-2'], scores: { total: 1, consequence: .549, networkMomentum: 1 } as any });
+  const seeds = await synthesizeDynamicIdeaSeeds({ now: NOW, voiceProfile: profile, stories: [low, story('pricing')], existingSeeds: [],
+    documents: [doc('doc-1', candidate.observedChange), doc('doc-2', 'Immediate SDK maintenance')], exclusions: ['explicitly paused subject'],
+    steering: [{ id: 's', kind: 'topic', topic: 'pricing', instruction: 'Track pricing changes', scope: 'standing',
+      provenance: 'explicit_authenticated_owner', ownerUserId: 'owner' }] });
+  expect(seeds.map(row => row.topic)).toEqual([candidate.topic]);
+  expect(seeds[0].decisionActor).toBe(candidate.decisionActor);
+  const input = JSON.parse(generateTextMock.mock.calls[0][0].prompt);
+  expect(input.stories.map((row: any) => row.topic)).toEqual(['pricing']);
+  expect(input.documents.map((row: any) => row.id)).toEqual(['doc-1']);
+  expect(input.editorialSteering[0].instruction).toBe('Track pricing changes');
+  expect(seeds[0].researchPriority).toBeGreaterThan(0);
+});
+
+it('merges duplicate seed IDs and premises by value with deterministic expiry and ordering', async () => {
+  const { rankActiveDynamicSeeds } = await import('@/lib/seed-synthesis');
+  const weak = dynamicSeed('weak', new Date(NOW).toISOString(), { researchPriority: .3 });
+  const strong = dynamicSeed('strong', new Date(NOW - 3_600_000).toISOString(), { researchPriority: .8 });
+  const input = [weak, strong, { ...weak, id: 'invalid', sourceDocumentIds: [] }, { ...strong },
+    { ...strong, id: 'stale', synthesizedAt: '2026-01-01', researchPriority: 1 }];
+  expect(rankActiveDynamicSeeds(input, NOW)).toEqual([strong]);
+  expect(rankActiveDynamicSeeds(input.reverse(), NOW)).toEqual([strong]);
 });

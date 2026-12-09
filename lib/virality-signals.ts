@@ -1,3 +1,4 @@
+import { logLift, measuredSpreadLift, type HumanSpreadBaseline } from './human-spread';
 import type {
   ActionRewardBreakdown,
   AudienceSegment,
@@ -591,31 +592,20 @@ export function computeActionRewards(
     avgRetweets: number;
     avgQuotes?: number;
     avgBookmarks?: number;
-  } | null,
+  } & Partial<HumanSpreadBaseline> | null,
 ): ActionRewardBreakdown {
-  const baselineLikes = Math.max(1, baseline?.avgLikes || 12);
-  const baselineRetweets = Math.max(1, baseline?.avgRetweets || 2);
+  const baselineLikes = Math.max(0, baseline?.avgLikes ?? 12);
+  const baselineRetweets = Math.max(0, baseline?.avgRetweets ?? 2);
   const quality = computeEngagementQualitySignals(entry, {
     avgLikes: baselineLikes,
     avgRetweets: baselineRetweets,
   });
-  const likeReward = clamp((entry.likes - baselineLikes) / baselineLikes * 0.26, -0.28, 0.46);
-  const repostReward = clamp((entry.retweets - baselineRetweets) / baselineRetweets * 0.25, -0.24, 0.48);
-  // Quote/bookmark counts only go negative against a real account baseline.
-  // Without one, a typical 0-quote post measured against the default divisor
-  // would take a constant penalty purely for having the metric available.
-  // An account whose median post gets zero quotes has no real baseline to fall
-  // below, so the negative floor only opens once the account median is >= 1.
-  const hasQuoteBaseline = typeof baseline?.avgQuotes === 'number' && baseline.avgQuotes >= 1;
-  const quoteBaseline = Math.max(1, baseline?.avgQuotes || 1);
-  const quoteReward = typeof entry.quotes === 'number'
-    ? clamp((entry.quotes - quoteBaseline) / quoteBaseline * 0.24, hasQuoteBaseline ? -0.2 : 0, 0.46)
-    : 0;
-  const hasBookmarkBaseline = typeof baseline?.avgBookmarks === 'number' && baseline.avgBookmarks >= 1;
-  const bookmarkBaseline = Math.max(1, baseline?.avgBookmarks || 1);
-  const bookmarkReward = typeof entry.bookmarks === 'number'
-    ? clamp((entry.bookmarks - bookmarkBaseline) / bookmarkBaseline * 0.2, hasBookmarkBaseline ? -0.16 : 0, 0.4)
-    : 0;
+  const likeReward = .18 * logLift(entry.likes, baselineLikes);
+  const repostReward = .23 * logLift(entry.retweets, baselineRetweets);
+  const optionalReward = (value: number | undefined, reference: number | undefined, weight: number) =>
+    typeof value !== 'number' ? 0 : weight * logLift(value, reference ?? 0);
+  const quoteReward = optionalReward(entry.quotes, baseline?.avgQuotes, .19) * (1 - quality.ratioRisk);
+  const bookmarkReward = optionalReward(entry.bookmarks, baseline?.avgBookmarks, .18);
   const replyReward = clamp((entry.replies * quality.endorsementGate) / Math.max(2, baselineLikes * 0.35) * 0.16, 0, 0.28);
   const impressionReward = entry.impressions > 0 ? clamp(Math.log10(entry.impressions + 1) / 12, 0, 0.28) : 0;
   // Engagement rate is only evidence when impressions were actually measured;
@@ -624,11 +614,10 @@ export function computeActionRewards(
   const engagementRateReward = entry.impressions > 0
     ? clamp((entry.engagementRate - 2) / 20, -0.1, 0.25)
     : 0;
-  // Profile clicks are the measurable top of the follow funnel. Reward the
-  // click-through RATE above a ~0.4%-of-impressions baseline so reach alone
-  // earns nothing; requires non_public_metrics from the API (null otherwise).
+  // Older callers lack a measured profile click density. Use four per thousand until available.
+  const profilePer1k = baseline?.profilePer1k ?? 4;
   const profileClickReward = typeof entry.profileClicks === 'number' && entry.impressions >= 200
-    ? clamp(((entry.profileClicks / entry.impressions) - 0.004) * 30, -0.08, 0.3)
+    ? clamp(((entry.profileClicks / entry.impressions) - profilePer1k / 1000) * 30, -0.08, 0.3)
     : 0;
   // Per-tweet follow attribution is not served by the API; account-level
   // follower trend reaches the prompt via personalization memory instead.
@@ -656,44 +645,18 @@ export function computeActionRewards(
   );
   // Unmeasured bookmarks remain 0 instead of synthesizing a proxy from impressions/ER.
   const bookmarkProxyReward = 0;
-  const cringeRiskPenalty = clamp(
-    (entry.slopScore || 0) * 0.14
-    + (entry.creativeRiskScore || 0) * 0.12
-    + (quality.ratioRisk * 0.25)
-    + (!entry.wasViral && entry.likes <= Math.max(1, baselineLikes * 0.35) ? 0.08 : 0),
-    0,
-    0.38,
-  );
-  const negativeFeedbackRisk = clamp(
-    (entry.wasViral ? 0 : ((entry.creativeRiskScore || 0) * 0.12) + ((entry.slopScore || 0) * 0.08))
-    + (quality.ratioRisk * 0.55),
-    0,
-    0.42,
-  );
-  const qualityAdjustedGrowthReward = clamp(
-    (likeReward * 0.78)
-    + (repostReward * 1.0)
-    + (quoteReward * 1.0)
-    + (bookmarkReward * 0.85)
-    + (profileClickReward * 0.9)
-    + highQualityReplyReward
-    + relationshipReward
-    + targetAudienceReward
-    + bookmarkProxyReward
-    + (engagementRateReward * 0.72)
-    + quality.likeRetweetQualityBonus
-    - cringeRiskPenalty
-    - (negativeFeedbackRisk * 0.75),
-    -0.6,
-    0.9,
-  );
-  const qualityAdjustedGrowthScore = Math.round(clamp((qualityAdjustedGrowthReward + 0.6) / 1.5) * 100);
-  const total = clamp(
-    (likeReward + replyReward + repostReward + quoteReward + bookmarkReward + impressionReward + engagementRateReward + profileClickReward + followReward - negativeFeedbackRisk) * 0.45
-    + qualityAdjustedGrowthReward * 0.55,
-    -0.6,
-    0.9,
-  );
+  const cringeRiskPenalty = quality.ratioRisk * .25;
+  const negativeFeedbackRisk = quality.ratioRisk * .55;
+  const p50 = baseline?.p50 ?? baselineLikes + 4 * baselineRetweets + 6 * (baseline?.avgQuotes ?? 0) + 5 * (baseline?.avgBookmarks ?? 0);
+  const spreadLift = measuredSpreadLift(entry, {
+    avgLikes: baselineLikes, avgRetweets: baselineRetweets, p50, p90: baseline?.p90 ?? 3 * p50,
+    rtPer1k: baseline?.rtPer1k ?? 1, bmPer1k: baseline?.bmPer1k ?? 1, profilePer1k,
+  });
+  const rawGrowth = spreadLift + highQualityReplyReward + quality.likeRetweetQualityBonus - negativeFeedbackRisk;
+  // A smooth bounded display score preserves ordering far into the tail.
+  const qualityAdjustedGrowthReward = Math.tanh(rawGrowth / 2);
+  const qualityAdjustedGrowthScore = Math.round((1 + qualityAdjustedGrowthReward) * 50);
+  const total = Math.tanh((rawGrowth + replyReward + impressionReward + engagementRateReward) / 2);
 
   return {
     likeReward: Number(likeReward.toFixed(3)),

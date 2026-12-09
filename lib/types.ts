@@ -194,6 +194,13 @@ export interface CriticVerdict {
 }
 
 export interface CandidateScoreProvenance {
+  predictionVersion?: 'human-spread-1' | 'ridge-logistic-spread-1' | 'ridge-logistic-spread-2';
+  calibratorFeatures?: number[];
+  calibration?: { pBeatHumanP50: number; pHitHumanP90: number; calibratedScore: number; empiricalScore: number; calibrationWeight: number; p50Active?: boolean; p90Active?: boolean; fittedAt: string | null; sampleCount: number };
+  measuredArmCount?: number;
+  globalSamples?: number;
+  globalPriorSource?: 'account_originals' | 'shared_arms' | 'neutral';
+  topicPriorId?: string;
   localPrior: number;
   globalPrior: number;
   judge: number;
@@ -252,6 +259,9 @@ export interface CandidateScoreProvenance {
 }
 
 export interface RewardBreakdown {
+  /** Realized human-relative spread, before exploration or approval adjustments. */
+  observedSpreadLift?: number;
+  observedPercentileTarget?: number;
   approval: number;
   editBurden: number;
   deletionPenalty: number;
@@ -293,7 +303,8 @@ export type ContentSourceLane =
   | 'manual_core_exploit'
   | 'trend_aligned_exploit'
   | 'trend_adjacent_explore'
-  | 'core_explore_fallback';
+  | 'core_explore_fallback'
+  | 'banger_return';
 
 export type ContentStyleMode = 'standard' | 'shitpoast';
 
@@ -412,9 +423,23 @@ export interface GenerationSelectionTrace {
   qualityMarginTolerance: number;
 }
 
+export interface TournamentComparison {
+  method: 'critic_mean_centering';
+  contenders: Array<{
+    draftId: string; provider: string; model: string; criticGroupSize: number;
+    rawEditorial: number; adjustedEditorial: number; rawBreakout: number; adjustedBreakout: number;
+    rawOutcome: number; adjustedOutcome: number;
+  }>;
+}
+
 export interface OriginalAssessmentReceipt {
+  generationProvider?: 'openai' | 'anthropic';
+  generationModel?: string;
+  judgeProvider?: 'openai' | 'anthropic';
+  judgeModel?: string;
   agentId?: string;
   editorialDecision?: import('./original-editorial-policy').OriginalEditorialDecision;
+  tournamentComparison?: TournamentComparison;
   editorialBindingHash?: string;
   sourceCopyAssessment?: import('./source-copy-assessment').SourceCopyAssessment;
   evidenceContextHash?: string;
@@ -429,6 +454,10 @@ export interface OriginalAssessmentReceipt {
 }
 
 export interface Tweet {
+  priorWinningPostId?: string | null;
+  networkTopicId?: string | null;
+  ownerSteeringId?: string | null;
+  posture?: string;
   assessmentReceipt?: OriginalAssessmentReceipt | null;
   id: string;
   agentId: string;
@@ -715,6 +744,8 @@ export interface SourceDocument {
 }
 
 export interface StoryClusterScores {
+  ownerAlignment?: number;
+  topicBreakout?: number;
   identityFit: number;
   evidenceStrength: number;
   consequence: number;
@@ -795,7 +826,10 @@ export interface IdeaJudgeBreakdown {
   exponentialIntuition: number;
 }
 
+export type OriginalTakeMode = 'civilizational_bet' | 'status_takedown' | 'one_liner' | 'dinner_provocation' | 'named_conviction' | 'question';
+
 export interface IdeaCandidate {
+  takeMode?: OriginalTakeMode;
   failureCategory?: 'editorial' | 'selection' | 'provider' | 'malformed_assessment' | 'budget' | 'evidence' | 'deadline';
   diagnosticCodes?: string[];
   contentMode?: 'observation' | 'opinion' | 'prediction' | 'factual_claim';
@@ -816,6 +850,8 @@ export interface IdeaCandidate {
   publicMove?: string;
   /** Writer's own ranking estimate, never a final editorial approval. */
   generatorRankScore?: number;
+  premiseRanking?: { generator: number; novelty: number; consequence: number; steering: number; topicP90: number;
+    comparison?: number; comparisonProvider?: 'openai' | 'anthropic'; comparisonModel?: string; score: number };
   /** Optional private explanation of the proposed thought, not additional evidence. */
   supportingReasoning?: string | null;
   claim: string;
@@ -838,6 +874,14 @@ export interface IdeaCandidate {
 }
 
 export interface DraftCandidate {
+  globalPriorWeight?: number;
+  localPriorWeight?: number;
+  experimentHoldout?: boolean;
+  styleMode?: ContentStyleMode;
+  rewardPrediction?: number;
+  predictedEngagementScore?: number;
+  scoreProvenance?: CandidateScoreProvenance;
+  takeMode?: OriginalTakeMode;
   editorialDecision?: import('./original-editorial-policy').OriginalEditorialDecision;
   diagnosticCodes?: string[];
   failureCategory?: IdeaCandidate['failureCategory'];
@@ -995,7 +1039,7 @@ export interface GenerationModelCallTrace {
   fallbackAttempts?: Array<{
     provider: 'openai' | 'anthropic';
     model: string;
-    reason: 'empty_text' | 'provider_error' | 'provider_unconfigured' | 'timeout' | 'incomplete';
+    reason: 'empty_text' | 'provider_error' | 'provider_unconfigured' | 'budget_exhausted' | 'timeout' | 'incomplete';
     stopReason: string | null;
     statusCode: number | null;
     errorType: string | null;
@@ -1160,6 +1204,12 @@ export interface ProtocolSettings {
 export type AutopilotHealthStatus = 'healthy' | 'watch' | 'degraded' | 'blocked';
 
 export interface AutopilotHealthSnapshot {
+  /** Older persisted health snapshots predate cadence forecasts. */
+  coveredSlots?: number;
+  uncoveredSlots?: number;
+  refillableSlots?: number;
+  beyondFreshHorizonUncoveredSlots?: number;
+  expiringBeforeSlotIds?: string[];
   agentId: string;
   status: AutopilotHealthStatus;
   checkedAt: string;
@@ -1249,6 +1299,9 @@ export interface PostLogEntry {
 // ─── Performance tracking types ──────────────────────────────────────────────
 
 export interface TweetPerformance {
+  agentId?: string;
+  followersCount?: number;
+  posture?: string;
   tweetId: string;         // internal ID (empty for timeline-tracked tweets)
   xTweetId: string;        // X post ID
   content: string;
@@ -1309,6 +1362,7 @@ export interface TweetPerformance {
 export type VoiceCorpusAuthorshipProvenance =
   | 'known_clawfable_generated'
   | 'operator_composed'
+  | 'attested_owner_external'
   | 'codex_assisted'
   | 'timeline_unmatched'
   | 'unknown';
@@ -1321,8 +1375,10 @@ export type VoiceCorpusDisposition =
   | 'excluded';
 
 export interface VoiceCorpusEntry {
-  /** Unclassified external prose admitted for diction under an explicit account attestation. */
+  /** External prose covered by an explicit account authorship statement. */
   dictionAuthorshipAttestationId?: string;
+  /** Includes corrections backed by a successful manual-post receipt. */
+  source?: TweetPerformance['source'];
   xTweetId: string;
   tweetId: string | null;
   content: string;
@@ -1341,10 +1397,16 @@ export interface VoiceCorpusEntry {
   likes: number;
   retweets: number;
   replies: number;
+  quotes?: number;
+  bookmarks?: number;
+  checkedAt?: string;
+  referenceType?: TweetPerformance['referenceType'];
+  spreadEngagement?: number;
   postedAt: string;
 }
 
 export interface VoiceCorpusSummary {
+  p90HumanAnchorRecall?: number | null;
   snapshotId: string;
   version: number;
   active: boolean;
@@ -1520,6 +1582,7 @@ export interface FrontierForecastLearningProfile {
 }
 
 export interface AgentLearnings {
+  outcomeCalibrator?: import('./outcome-calibrator').OutcomeCalibrator;
   learningDerivation?: {
     version: string;
     rewardMathVersion?: string;
@@ -1778,6 +1841,8 @@ export interface FallbackShapeOutcomeCounter {
 }
 
 export interface DynamicIdeaSeed extends FrontierIdeaSeed {
+  decisionActor?: string;
+  observedChange?: string;
   synthesizedAt: string;
   sourceDocumentIds: string[];
   provenance: 'research_synthesis';

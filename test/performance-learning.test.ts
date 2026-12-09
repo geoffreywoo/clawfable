@@ -370,7 +370,7 @@ describe('performance learning smoke', () => {
     expect(learnings.operatorVoiceReference?.styleFingerprint.topTones).toContain('provocative');
   });
 
-  it('only auto-tunes settings when the training set is truly autopilot-backed', async () => {
+  it('auto-tunes settings from mixed and autopilot training sets', async () => {
     const mixedAgent = await createAgent({
       handle: 'perf-agent-2',
       name: 'Perf Agent 2',
@@ -406,9 +406,9 @@ describe('performance learning smoke', () => {
       },
     });
 
-    const unchanged = await getProtocolSettings(mixedAgent.id);
-    expect(unchanged.enabledFormats).toEqual([]);
-    expect(unchanged.lengthMix).toEqual({ short: 30, medium: 30, long: 40 });
+    const mixedSettings = await getProtocolSettings(mixedAgent.id);
+    expect(mixedSettings.enabledFormats).toEqual([]);
+    expect(mixedSettings.lengthMix.short).toBeGreaterThan(mixedSettings.lengthMix.long);
 
     const autopilotAgent = await createAgent({
       handle: 'perf-agent-3',

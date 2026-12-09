@@ -437,9 +437,6 @@ export function buildProductionVoiceStylePreferences({
     if (typeof styleFingerprint.lowercaseStartPct === 'number' && styleFingerprint.lowercaseStartPct >= 25) {
       parts.push(`${styleFingerprint.lowercaseStartPct}% of strong manual posts open lowercase; match that unpolished directness on casual takes`);
     }
-    if (typeof styleFingerprint.firstPersonPct === 'number' && styleFingerprint.firstPersonPct >= 30) {
-      parts.push(`${styleFingerprint.firstPersonPct}% speak directly in first person ("i" / "we")`);
-    }
     if (styleFingerprint.punctuationSignature) {
       parts.push(`punctuation: ${styleFingerprint.punctuationSignature}`);
     }
@@ -453,7 +450,7 @@ export function buildProductionVoiceStylePreferences({
       id: 'learned:manual-style-fingerprint',
       text: `Manual post cadence: ${parts.join('; ')}.`,
       kind: 'preference',
-      source: 'owner_directive',
+      source: 'account_policy',
     });
   }
 
@@ -464,7 +461,7 @@ export function buildProductionVoiceStylePreferences({
       id: 'learned:blog-writing-guide',
       text: `Essay craft guide (${writingGuide.siteUrl}, ${writingGuide.essayCount} essays, ~${writingGuide.styleSignature.avgSentenceWords} avg words/sentence): ${principle} ${cadence}`,
       kind: 'preference',
-      source: 'owner_directive',
+      source: 'account_policy',
     });
   }
 

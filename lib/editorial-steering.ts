@@ -200,3 +200,7 @@ export async function completeEditorialSteeringJob(agentId: string, jobId: strin
     return { value: { ...ledger, events: [...ledger.events, ...consumed] }, result: undefined, skip: !consumed.length };
   });
 }
+
+export async function activeEditorialSteering(agentId: string, now = Date.now()): Promise<EditorialSteeringGuidance[]> {
+  return selectEditorialSteeringRows(await getEditorialSteering(agentId, now), '').selected.filter(row => row.provenance === 'explicit_authenticated_owner');
+}

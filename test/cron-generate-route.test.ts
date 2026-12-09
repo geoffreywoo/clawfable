@@ -1,0 +1,51 @@
+import type { NextRequest } from 'next/server';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { GET } from '@/app/api/cron/generate/route';
+
+const mocks = vi.hoisted(() => ({
+  inspectQueue: vi.fn(), refillQueue: vi.fn(), status: vi.fn(), reconcile: vi.fn(),
+}));
+vi.mock('@/lib/account-access', () => ({ getPrimaryAgent: async () => ({ id: '13', isConnected: true }) }));
+vi.mock('@/lib/ai', () => ({ reconcileAiProviderAttempts: mocks.reconcile }));
+vi.mock('@/lib/autopilot', async () => ({
+  forecastUpcomingPostingSlots: (await import('@/lib/original-post-cadence')).forecastUpcomingPostingSlots,
+  inspectPublishableOriginalQueue: mocks.inspectQueue, refillQueue: mocks.refillQueue,
+}));
+vi.mock('@/lib/generation-job', () => ({ durableGenerationEnabled: () => true }));
+vi.mock('@/lib/kv-storage', () => ({
+  resetReadCache: vi.fn(), getPostLog: async () => [],
+  getProtocolSettings: async () => ({ enabled: true, postsPerDay: 3, minQueueSize: 5 }),
+}));
+vi.mock('@/lib/reliable-generation-status', () => ({ getReliableGenerationStatus: mocks.status }));
+
+const request = () => new Request('http://localhost/api/cron/generate', {
+  headers: { Authorization: 'Bearer fixture-secret' },
+}) as NextRequest;
+const queue = ['a', 'b', 'c'].map(id => ({ id, expiresAt: '2026-12-09T08:00:00Z' }));
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.stubEnv('CRON_SECRET', 'fixture-secret');
+  vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime('2026-12-08T08:00:00Z');
+});
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
+
+it('returns reserveFull on repeated ticks with all three fresh slots covered', async () => {
+  mocks.inspectQueue.mockResolvedValue(queue);
+  for (let tick = 0; tick < 2; tick++) {
+    expect(await (await GET(request())).json()).toEqual({ results: [{
+      agentId: '13', queued: 0, reserveFull: true, beyondFreshHorizonUncoveredSlots: 2,
+    }] });
+  }
+  expect(mocks.reconcile).toHaveBeenCalledTimes(2);
+  expect(mocks.refillQueue).not.toHaveBeenCalled();
+  expect(mocks.status).not.toHaveBeenCalled();
+});
+
+it('requests the single missing near-term draft and recognizes a concurrent refill', async () => {
+  mocks.inspectQueue.mockResolvedValue(queue.slice(1));
+  mocks.refillQueue.mockResolvedValue(0);
+  mocks.status.mockResolvedValue({ refillableSlots: 0 });
+  expect((await (await GET(request())).json()).results[0]).toMatchObject({ queued: 0, reserveFull: true });
+  expect(mocks.refillQueue).toHaveBeenCalledWith(expect.objectContaining({ id: '13' }), 1, {}, { generationWorker: true });
+});

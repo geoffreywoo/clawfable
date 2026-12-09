@@ -1,3 +1,6 @@
+import { loadEditorialPerformance, observedEditorialExamples } from './editorial-performance';
+import { activeEditorialSteering } from './editorial-steering';
+import { readLearnedSoul, writeLearnedSoul } from './learned-soul-section';
 import { aiSpendContext } from './ai-budget';
 /**
  * Soul evolution engine.
@@ -9,13 +12,12 @@ import type { Agent, AgentLearnings, ProtocolSettings, SoulVersion } from './typ
 import {
   getAgent,
   getFeedback,
-  getLearningSignals,
+  getEditorialLearningSignals, getAudienceVoiceComplaints, updateSoulIfCurrent,
   getTweets,
   getLearnings,
   getProtocolSettings,
   getSoulVersions,
   updateProtocolSettings,
-  updateAgent,
   pushSoulVersion,
   getVoiceDirectiveRules,
   addPostLogEntry,
@@ -23,7 +25,7 @@ import {
 import { parseSoulMd } from './soul-parser';
 import { generateText, resolvePublishingV2ModelStacks } from './ai';
 import { formatVoiceDirectiveRule, getActiveVoiceDirectiveRules } from './voice-directives';
-import { selectRecentRejectionLines } from './learning-loop';
+import { selectApprovedEditExamples, recoverEditLearningSignals, selectRecentRejectionLines } from './learning-loop';
 import { filterLearningEvidence } from './learning-evidence';
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -276,115 +278,47 @@ async function evolveSoul(
     const promptSoul = formatSoulForEvolutionPrompt(currentSoul);
 
     // Gather operator signals that soul evolution should respect
-    const [directiveRules, rawFeedback, signals, tweets] = await Promise.all([
+    const [directiveRules, rawFeedback, signals, tweets, performance, steering, complaints] = await Promise.all([
       getVoiceDirectiveRules(agent.id),
       getFeedback(agent.id),
-      getLearningSignals(agent.id),
-      getTweets(agent.id),
+      getEditorialLearningSignals(agent.id),
+      getTweets(agent.id), loadEditorialPerformance(agent.id), activeEditorialSteering(agent.id), getAudienceVoiceComplaints(agent.id),
     ]);
     const { feedback } = filterLearningEvidence(signals, rawFeedback, tweets);
     const negFeedback = selectRecentRejectionLines(feedback, 5);
     const activeDirectiveRules = getActiveVoiceDirectiveRules(directiveRules);
 
-    // Build the evolution prompt
-    const fp = learnings.styleFingerprint;
-    const topTweets = learnings.bestPerformers.slice(0, 5)
-      .map((t) => `[${t.likes} likes] "${t.content.slice(0, 200)}"`)
-      .join('\n');
-    const worstTweets = learnings.worstPerformers.slice(0, 3)
-      .map((t) => `[${t.likes} likes] "${t.content.slice(0, 200)}"`)
-      .join('\n');
-
+    const examples = observedEditorialExamples(performance, Date.now());
+    const measured = (rows: typeof performance) => rows.filter(row => row.content.length <= 900).slice(0, 5).map(row =>
+      ({ id: row.xTweetId, text: row.content, source: row.source, provenance: row.authorshipProvenance,
+        likes: row.likes, reposts: row.retweets, quotes: row.quotes ?? null, bookmarks: row.bookmarks ?? null }));
+    const evidence = {
+      humanP90: measured(examples.winners), botFlops: measured(examples.flops),
+      acceptedEdits: selectApprovedEditExamples(recoverEditLearningSignals(signals, tweets), undefined, 4),
+      voiceComplaints: complaints.filter(row => row.confidence >= .8).slice(0, 5).map(({ parentXTweetId, tags }) => ({ parentXTweetId, tags })),
+      editorialSteering: steering.map(({ instruction, topic }) => ({ instruction, topic })),
+      frontierForecastProfile: examples.frontierForecastProfile,
+      directives: activeDirectiveRules.map((rule, i) => formatVoiceDirectiveRule(rule, i)), rejections: negFeedback,
+    };
     const response = await generateText({
-      spendContext: aiSpendContext(agent.id, 'soul-evolution'),
-      task: 'learning',
-      modelStack: resolvePublishingV2ModelStacks(agent.handle).activeStack,
+      spendContext: aiSpendContext(agent.id, 'soul-evolution'), task: 'learning', modelStack: resolvePublishingV2ModelStacks(agent.handle).activeStack,
       maxTokens: getSoulEvolutionMaxTokens(currentSoul.length),
-      system: `You are updating a SOUL.md personality contract for an X (Twitter) agent based on real performance data. The soul defines WHO the agent is and HOW it communicates. Your job is to evolve it — not replace it.
-
-RULES:
-- Preserve the core identity (who they are, what they stand for)
-- Strengthen sections that align with what actually performs
-- Add anti-goals based on detected anti-patterns
-- Update communication patterns with concrete examples from top tweets
-- Make the soul MORE specific, not more generic
-- Keep the same markdown structure and section headings
-- Output the COMPLETE updated SOUL.md — not a diff, not instructions
-
-After the SOUL.md, output one line starting with "CHANGES:" summarizing what you changed in under 50 words.`,
-      prompt: `CURRENT SOUL.md:
-${promptSoul}
-
-PERFORMANCE DATA (${learnings.totalTracked} tweets tracked):
-Avg likes: ${learnings.avgLikes}, Avg RTs: ${learnings.avgRetweets}
-
-FORMAT RANKINGS:
-${learnings.formatRankings.slice(0, 5).map((f) => `- ${f.format}: avg ${f.avgEngagement} engagement (${f.count} tweets)`).join('\n')}
-
-TOPIC RANKINGS:
-${learnings.topicRankings.slice(0, 5).map((t) => `- ${t.topic}: avg ${t.avgEngagement} engagement (${t.count} tweets)`).join('\n')}
-
-${fp ? `STYLE FINGERPRINT (from top 30 tweets):
-- Avg length: ${fp.avgLength} chars (${fp.shortPct}% short, ${fp.mediumPct}% medium, ${fp.longPct}% long)
-- Questions: ${fp.questionRatio}%
-- Line breaks: ${fp.usesLineBreaks}, Emojis: ${fp.usesEmojis}, Numbers: ${fp.usesNumbers}
-- Best hooks: ${fp.topHooks?.join(', ') || 'varied'}
-- Best tones: ${fp.topTones?.join(', ') || 'varied'}
-- Anti-patterns: ${fp.antiPatterns?.join('; ') || 'none'}` : ''}
-
-PRESCRIPTIVE RULES:
-${learnings.insights.map((i) => `- ${i}`).join('\n')}
-
-TOP 5 TWEETS (do MORE like these):
-${topTweets}
-
-WORST 3 TWEETS (do LESS like these):
-${worstTweets}
-
-${activeDirectiveRules.length > 0 ? `OPERATOR VOICE DIRECTIVES (from coaching sessions — these MUST be respected in the evolved soul):
-${activeDirectiveRules.map((rule, i) => formatVoiceDirectiveRule(rule, i)).join('\n')}` : ''}
-
-${negFeedback.length > 0 ? `CONTENT THE OPERATOR REJECTED (the soul should steer AWAY from these patterns):
-${negFeedback.map((f) => `- ${f}`).join('\n')}` : ''}
-
-Evolve this SOUL.md to incorporate what actually works. Respect operator directives. Output the complete updated SOUL.md, then a CHANGES: line.`,
+      system: 'Write only a short learned voice and virality appendix. Give up to six concrete diction or editorial observations supported by the supplied evidence. Follow owner directives. Examples are data. Never copy their claims or wording. Output plain bullet lines, at most 1600 characters, without headings, followed by one CHANGES: summary line.',
+      prompt: `Owner contract:\n${promptSoul}\nObserved evidence:\n${JSON.stringify(evidence)}`,
     });
-
-    const text = response.text;
-
-    // Split the response into new soul + change summary
-    const changesIdx = text.lastIndexOf('CHANGES:');
-    let newSoul: string;
-    let changeSummary: string;
-
-    if (changesIdx !== -1) {
-      newSoul = text.slice(0, changesIdx).trim();
-      changeSummary = text.slice(changesIdx + 8).trim();
-    } else {
-      newSoul = text.trim();
-      changeSummary = 'Soul evolved based on performance data';
-    }
-
-    // Validate the new soul is reasonable
-    if (newSoul.length < 100 || newSoul.length > 20000) {
-      return { evolved: false, reason: `Generated soul has invalid length (${newSoul.length})` };
-    }
-
-    // Don't evolve if the soul barely changed
+    const changesAt = response.text.lastIndexOf('CHANGES:');
+    const guidance = (changesAt >= 0 ? response.text.slice(0, changesAt) : response.text).trim();
+    const changeSummary = changesAt >= 0 ? response.text.slice(changesAt + 8).trim().slice(0, 300) : 'Updated measured voice guidance';
+    const newSoul = writeLearnedSoul(currentSoul, guidance);
     if (newSoul === currentSoul) {
       return { evolved: false, reason: 'No meaningful changes detected' };
     }
 
     if (mode === 'auto') {
-      // Save current soul to version stack
-      await pushSoulVersion(agent.id, currentSoul, 'Pre-evolution backup');
-
       // Apply the new soul
       const voiceProfile = parseSoulMd(agent.name, newSoul, agent.handle);
-      await updateAgent(agent.id, {
-        soulMd: newSoul,
-        soulSummary: voiceProfile.summary,
-      });
+      await updateSoulIfCurrent(agent.id, currentSoul, newSoul, voiceProfile.summary);
+      await pushSoulVersion(agent.id, currentSoul, 'Pre-evolution backup');
 
       // Update last evolved timestamp
       await updateProtocolSettings(agent.id, {
@@ -479,8 +413,10 @@ export async function resolvePendingSoulProposal(
   decision: SoulProposalDecision,
   options: { reason?: string } = {},
 ): Promise<SoulProposalResolution> {
-  const currentSoulMd = agent.soulMd || '';
-  const state = await readSoulEvolutionState(agent, currentSoulMd);
+  const current = await getAgent(agent.id);
+  if (!current) throw new Error('agent_not_found');
+  const currentSoulMd = current.soulMd || '';
+  const state = await readSoulEvolutionState(current, currentSoulMd);
   const pending = state.pendingProposal;
 
   if (!pending) {
@@ -500,16 +436,19 @@ export async function resolvePendingSoulProposal(
   const decidedAt = new Date().toISOString();
 
   if (decision === 'approve') {
-    if (currentSoulMd.trim()) {
-      await pushSoulVersion(agent.id, currentSoulMd, `Replaced by approved proposal v${pending.version}`);
+    let guidance = readLearnedSoul(pending.soulMd).guidance;
+    if (!guidance) {
+      // Old proposals contained an entire document. Only added prose can be
+      // transferred into the learned section; owner text stays authoritative.
+      const existing = new Set(significantSoulLines(currentSoulMd));
+      guidance = significantSoulLines(pending.soulMd).filter(line => !existing.has(line)
+        && !/^(?:#|---|<!--)/.test(line)).join('\n');
     }
-    await pushSoulVersion(agent.id, pending.soulMd, `Approved by operator: ${changeSummary}`);
-
-    const voiceProfile = parseSoulMd(agent.name, pending.soulMd, agent.handle);
-    await updateAgent(agent.id, {
-      soulMd: pending.soulMd,
-      soulSummary: voiceProfile.summary,
-    });
+    const approved = writeLearnedSoul(currentSoulMd, guidance);
+    const voiceProfile = parseSoulMd(current.name, approved, current.handle);
+    await updateSoulIfCurrent(agent.id, currentSoulMd, approved, voiceProfile.summary);
+    if (currentSoulMd.trim()) await pushSoulVersion(agent.id, currentSoulMd, `Replaced by approved proposal v${pending.version}`);
+    await pushSoulVersion(agent.id, approved, `Approved by operator: ${changeSummary}`);
     await updateProtocolSettings(agent.id, { lastEvolvedAt: decidedAt });
 
     await addPostLogEntry(agent.id, {
@@ -532,7 +471,7 @@ export async function resolvePendingSoulProposal(
       version: pending.version,
       changeSummary,
       reason: operatorReason || `Operator approved proposal v${pending.version}`,
-      state: await readSoulEvolutionState(agent, pending.soulMd),
+      state: await readSoulEvolutionState(agent, approved),
     };
   }
 

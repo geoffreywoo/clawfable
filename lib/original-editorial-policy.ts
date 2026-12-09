@@ -1,26 +1,29 @@
+import { textCalibratorSignals } from './outcome-calibrator';
 import { candidateEditorialDecision, deterministicEditorialBlockers, editorialHash, parseEditorialAssessment, type EditorialAssessment, type EditorialHardBlocker } from './editorial-contract';
 import { isValidOriginalRepetitionProof, type OriginalRepetitionProof } from './original-repetition';
 
-export const ORIGINAL_EDITORIAL_POLICY_VERSION = 'original-editorial-policy-1';
-export const ORIGINAL_EDITORIAL_CRITIC_VERSION = 'original-editorial-critic-1';
+export const ORIGINAL_EDITORIAL_POLICY_VERSION = 'original-editorial-policy-2';
+export const ORIGINAL_EDITORIAL_CRITIC_VERSION = 'original-editorial-critic-2';
 /** Provisional product cutoff, not an owner-calibrated probability. */
 export const ORIGINAL_EDITORIAL_QUALITY_THRESHOLD = 0.75;
 export const ORIGINAL_EDITORIAL_THRESHOLD = ORIGINAL_EDITORIAL_QUALITY_THRESHOLD;
 
-/** Only break an exact editorial tie. An off-voice or hollow provocation cannot
- * win solely from an inflated audience-interest score. All inputs are already
- * recorded in the assessment, and none is a separate qualification threshold. */
-export function groundedTakeTieBreak(assessment: EditorialAssessment): number {
-  const { voice, substance, interest, originality } = assessment.dimensions;
-  return Math.min(voice.score, substance.score, interest.score, originality.score);
+export function breakoutTakeRankScore(assessment: EditorialAssessment, content = ''): number {
+  const { voice, substance, interest, originality, conviction, shapeNovelty } = assessment.dimensions;
+  if (voice.score < .78 || substance.score < .72) return -Infinity;
+  const hedgePenalty = textCalibratorSignals(content).hedgedOpener || /^(?:i (?:really )?(?:want|wish)|i(?:['’]d| would) (?:like|include))\b/i.test(content.trim()) ? .15 : 0;
+  return .26 * interest.score + .22 * originality.score + .18 * (conviction?.score ?? assessment.editorialScore)
+    + .14 * voice.score + .12 * substance.score + .08 * (shapeNovelty?.score ?? originality.score) - hedgePenalty;
 }
+
+export const groundedTakeTieBreak = breakoutTakeRankScore;
 
 export function originalEditorialPreflightBlockers(codes: string[]): EditorialHardBlocker[] {
   return [...new Set(codes.flatMap((code): EditorialHardBlocker[] => {
     // Broad certainty is a writing heuristic, not evidence of invented experience.
     // Actual fabricated experiences are checked by factual preflight and the judge.
     if (code === 'unearned_authority') return [];
-    if (code === 'blocked_copy_pattern') return ['owner_restriction'];
+    if (['blocked_copy_pattern', 'generic_product_wishlist', 'shape_repeat'].includes(code)) return ['owner_restriction'];
     if (code === 'operator_stripped_event_reintroduced') return ['unsupported_fact'];
     return deterministicEditorialBlockers([code]);
   }))];
@@ -50,6 +53,7 @@ export function isCurrentOriginalEditorialDecision(value: unknown): value is Ori
     && /^[a-f0-9]{64}$/.test(decision.requestKey || '')
     && ['openai', 'anthropic'].includes(decision.provider) && typeof decision.model === 'string' && decision.model.trim()
     && parseEditorialAssessment(decision.assessment)
+    && Number.isFinite(breakoutTakeRankScore(decision.assessment))
     && (!decision.repetition || isValidOriginalRepetitionProof(decision.repetition))
     && editorialHash(decision.assessment) === decision.assessmentHash
     && candidateEditorialDecision(decision.assessment, decision.threshold).accepted);

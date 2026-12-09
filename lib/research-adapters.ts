@@ -80,6 +80,7 @@ export const DEFAULT_RESEARCH_GITHUB_REPOSITORIES = [
 
 export interface ResearchAdapterContext {
   agentId: string;
+  primaryWriter?: boolean;
   agenda: ResearchAgenda;
   trending: TrendingTopic[];
   fetchImpl?: typeof fetch;
@@ -609,6 +610,7 @@ export async function fetchConfiguredFeeds(
   const fetchImpl = context.fetchImpl || fetch;
   const now = context.now || new Date();
   const configuredFeeds = [...DEFAULT_RESEARCH_FEEDS, ...context.agenda.rssFeeds]
+    .filter(feed => !(context.agentId === '13' || context.primaryWriter) || !['nasa-technology', 'nasa-jpl'].includes(feed.id))
     .filter((feed, index, entries) => entries.findIndex((item) => item.url === feed.url) === index)
     .filter((feed) => lane === 'all' || (feed.sourceType || 'rss_atom') === lane);
   const feeds = configuredFeeds.filter((feed) => !getResearchFeedUrlIssue(feed));
@@ -712,10 +714,11 @@ export async function fetchArxiv(
   const fetchImpl = context.fetchImpl || fetch;
   const now = context.now || new Date();
   const technicalQuery = /\b(?:agent|ai|asic|battery|chip|compute|energy|fusion|inference|material|model|nuclear|robot|semiconductor|software|space)\b/i;
-  const queries = [
+  const broadQueries = [
     ...context.agenda.queries.filter((query) => technicalQuery.test(query)),
     ...context.agenda.queries,
   ].filter((query, index, entries) => entries.indexOf(query) === index).slice(0, 3);
+  const queries = context.agentId === '13' || context.primaryWriter ? context.agenda.pinnedQuestions.filter(q => technicalQuery.test(q)).slice(0, 2) : broadQueries;
   const feed = {
     publisher: 'arXiv',
     // The paper is the primary source for its own reported result; downstream
@@ -751,6 +754,7 @@ export async function fetchGithubReleases(
   const repositories = [...DEFAULT_RESEARCH_GITHUB_REPOSITORIES, ...context.agenda.githubRepositories]
     .map((repository) => repository.replace(/^https?:\/\/github\.com\//i, '').replace(/\/$/, ''))
     .filter((repository) => /^[\w.-]+\/[\w.-]+$/.test(repository))
+    .filter(repository => !(context.agentId === '13' || context.primaryWriter) || !DEFAULT_RESEARCH_GITHUB_REPOSITORIES.includes(repository))
     .filter((repository, index, entries) => entries.indexOf(repository) === index)
     .slice(0, 12);
   const documents: SourceDocument[] = [];

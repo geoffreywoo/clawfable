@@ -14,6 +14,7 @@ export interface FrontierIdeaSeed {
   sourceQueries: string[];
   /** Set on research-synthesized seeds; at equal relevance the newest seed wins. */
   synthesizedAt?: string;
+  researchPriority?: number;
 }
 
 export interface FrontierSeedSourceFamily {
@@ -546,6 +547,7 @@ export function pickGeoffreyIdeaSeed({
       .sort((left, right) => (
         Number(usedSeedIds.has(left.id)) - Number(usedSeedIds.has(right.id))
         || seedScore(right, targetTopic) - seedScore(left, targetTopic)
+        || (right.researchPriority || 0) - (left.researchPriority || 0)
         || seedFreshness(right) - seedFreshness(left)
       ))[0] || null;
   }
@@ -576,6 +578,7 @@ export function pickGeoffreyIdeaSeed({
       || Number(a.used) - Number(b.used)
       // Freshness only breaks ties among relevant seeds; an off-topic dynamic
       // seed does not outrank an off-topic curated one just for being new.
+      || (a.relevance >= 1 ? (b.seed.researchPriority || 0) - (a.seed.researchPriority || 0) : 0)
       || (a.relevance >= 1 ? b.freshness - a.freshness : 0)
       || b.rotation - a.rotation
       || a.index - b.index

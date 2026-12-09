@@ -1,3 +1,4 @@
+import { CANDIDATE_EDITORIAL_VERSION, EDITORIAL_DIMENSIONS } from '@/lib/editorial-contract';
 import {beforeEach, expect, it, vi} from 'vitest';
 import {editorialHash, editorialPrompt} from '@/lib/editorial-contract';
 import {getEditorialSafetyFixtures} from '@/lib/editorial-safety-fixtures';
@@ -8,7 +9,7 @@ const state=vi.hoisted(()=>({calls:[] as any[],baseline:[] as any[],store:new Ma
 vi.mock('@/lib/ai',()=>({getModelChainForTask:()=>[{provider:'openai',model:'test-judge'}],generateText:vi.fn(async (options:any)=>{
  state.calls.push(options);
  const payload=JSON.parse(options.prompt);
- return {model:'test-judge',provider:'openai',text:JSON.stringify(options.task==='tweet_writing'?{drafts:['a','b','c']}:{assessments:payload.candidates.map((c:any)=>({id:c.id,assessment:{editorialScore:.8,explanation:'Test opinion.',hardBlockers:[],diagnostics:[],dimensions:Object.fromEntries(['voice','clarity','substance','interest','originality'].map(d=>[d,{score:.8,explanation:d}]))}}))})};
+ return {model:'test-judge',provider:'openai',text:JSON.stringify(options.task==='tweet_writing'?{drafts:['a','b','c']}:{assessments:payload.candidates.map((c:any)=>({id:c.id,assessment:{editorialScore:.8,explanation:'Test opinion.',hardBlockers:[],diagnostics:[],dimensions:Object.fromEntries(EDITORIAL_DIMENSIONS.map(d=>[d,{score:.8,explanation:d}]))}}))})};
 })}));
 vi.mock('@/lib/ai-value-cache',()=>({cachedAiValue:async (_a:any,operation:any,_m:any,fn:any)=>{
  const result=await fn();
@@ -112,11 +113,11 @@ it('rejects changes to duplicate history before reusing a completed assessment',
 });
 it('rejects altered frozen supplemental evidence before any paid arm',async()=>{
  const baseline={model:'test-judge',promptVersion:'test-prompt',policyVersion:'test-policy'};
- const parentBody={version:'editorial-calibration-1',id:'parent',agentId:'13',baseline,candidateVersion:'account-editorial-1',examples:[]};
+ const parentBody={version:'editorial-calibration-1',id:'parent',agentId:'13',baseline,candidateVersion:CANDIDATE_EDITORIAL_VERSION,examples:[]};
  state.manifest={...parentBody,hash:editorialHash(parentBody),frozenAt:'2026-09-28T10:00:00Z'};
  const artifact={draft:{id:'draft',content:'an independent opinion'},idea:{id:'idea',evidenceIds:[]},brief:null,documents:[]};
  const example={id:'supplement:draft',draftId:'draft',content:artifact.draft.content,contentHash:editorialHash(artifact.draft.content),group:'new-premise',split:'holdout',label:null,labelSource:'pending_owner_review',contextHash:editorialHash(context),evaluationContext:context,artifact};
- const body={version:'editorial-holdout-supplement-1',id:'supplement',agentId:'13',parentManifestId:'parent',parentManifestHash:state.manifest.hash,baseline,candidateVersion:'account-editorial-1',examples:[example]};
+ const body={version:'editorial-holdout-supplement-1',id:'supplement',agentId:'13',parentManifestId:'parent',parentManifestHash:state.manifest.hash,baseline,candidateVersion:CANDIDATE_EDITORIAL_VERSION,examples:[example]};
  state.store.set('editorial-supplement:supplement',{...body,hash:editorialHash(body),frozenAt:'2026-09-28T11:00:00Z'});
  await expect(rescoreFrozenEditorialExample({agentId:'13',spendContext:budget} as any,'parent',example.id,{...artifact,documents:[{id:'invented'}]} as any,context,'supplement')).rejects.toThrow('frozen_artifact_changed');
  expect(state.baseline).toHaveLength(0);expect(state.calls).toHaveLength(0);

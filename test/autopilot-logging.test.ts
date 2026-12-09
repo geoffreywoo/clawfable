@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { editorialTweet } from './fixtures/original-editorial-receipt';
 import type { PostLogEntry, Tweet, TweetPerformance } from '../lib/types';
 import { createOriginalAssessmentReceipt } from '@/lib/original-assessment-receipt';
+import { ANTIFUND_PORTFOLIO_SNAPSHOT_VERSION, ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT } from '@/lib/antifund-portfolio';
 import { editorialHash } from '@/lib/editorial-contract';
 
 const mocks = vi.hoisted(() => ({
@@ -216,6 +217,7 @@ vi.mock('@/lib/survivability', async (importOriginal) => ({
   getTweetLengthIssue: mocks.getTweetLengthIssue,
   getAutopostPolicyIssue: mocks.getAutopostPolicyIssue,
   countPostsInLast24h: mocks.countPostsInLast24h,
+  countsTowardRollingPostCap: (await importOriginal<typeof import('@/lib/survivability')>()).countsTowardRollingPostCap,
   getRecentPostDuplicateIssue: mocks.getRecentPostDuplicateIssue,
   extractMentionHandles: mocks.extractMentionHandles,
 }));
@@ -415,7 +417,7 @@ const refillReadyContext = {
   signals: [],
 };
 
-function spacedReturnFixture(exactCopy = false) {
+function spacedReturnFixture(exactCopy = false, externalWinner = false) {
   const day = 24 * 60 * 60 * 1000;
   const now = Date.now();
   const historical = (id: string, ageDays: number, content: string): Tweet => ({
@@ -426,21 +428,26 @@ function spacedReturnFixture(exactCopy = false) {
   const winner = historical('proven-winner', 30, 'paying for AI should buy judgment. challenge the assignment before doing it.');
   const intervening = Array.from({ length: 25 }, (_, index) => historical(`intervening-${index}`, 25 - index / 2,
     `Independent original observation number ${index}.`));
-  const history = [winner, ...intervening];
+  const history = externalWinner ? intervening : [winner, ...intervening];
   const performance: TweetPerformance[] = [winner, ...intervening.slice(0, 8)].map(post => ({
     tweetId: post.id, xTweetId: post.xTweetId!, content: post.content, format: 'observation', topic: 'AI',
     postedAt: post.postedAt!, checkedAt: new Date(Date.parse(post.postedAt!) + day).toISOString(),
     likes: post.id === winner.id ? 100 : 10, retweets: 2, replies: 1, impressions: 1000,
     engagementRate: 1.3, wasViral: post.id === winner.id, source: 'autopilot',
   }));
+  const winnerId = externalWinner ? `timeline:${winner.xTweetId}` : winner.id;
+  if (externalWinner) Object.assign(performance[0], {
+    tweetId: '', source: 'timeline', authorshipProvenance: 'attested_owner_external',
+  });
   const candidate = editorialTweet({
     id: 'approved-return', content: exactCopy ? winner.content
       : 'paying for AI should buy judgment. challenge the assignment before doing it, even when agreement is easier.',
     topic: 'AI', generationRunId: 'approved-return-run', ideaId: 'approved-return-idea', draftCandidateId: 'approved-return-draft',
+    ...(externalWinner ? { sourceLane: 'banger_return', priorWinningPostId: winnerId, generationRunId: 'generation-job-return-replay' } : {}),
   });
   const context = actualRepetition.buildOriginalRepetitionContext({ tweets: history, performance, query: winner.content, now });
   const { proof, issue } = actualRepetition.assessOriginalRepetition({ context, content: candidate.content,
-    assessment: { verdict: 'repeat', matchedTweetIds: [winner.id], explanation: 'Return to the same measured winner after sufficient spacing.' } });
+    assessment: { verdict: 'repeat', matchedTweetIds: [winnerId], explanation: 'Return to the same measured winner after sufficient spacing.' } });
   expect(issue).toBeNull();
   expect(proof).not.toBeNull();
   candidate.assessmentReceipt = createOriginalAssessmentReceipt(candidate, {
@@ -714,6 +721,19 @@ describe('autopilot remote debug logging', () => {
       }));
     });
 
+    it('quarantines elapsed opinion and factual receipts without teaching a negative subject or voice lesson', async () => {
+      const agent = setupCanaryPosting();
+      const combined = editorialTweet({ content: 'The NBA playoffs are the best part of basketball.', topic: 'sports' });
+      vi.setSystemTime(Date.parse(combined.assessmentReceipt!.validUntil!) + 1);
+      mocks.getQueuedTweets.mockResolvedValue([combined]);
+      await refreshQueuedTweetsForCurrentQualityPolicy(agent);
+      expect(mocks.updateTweet).toHaveBeenCalledWith(combined.id, expect.objectContaining({
+        status: 'quarantined', quarantineReason: expect.stringContaining('expired'),
+      }));
+      expect(mocks.addLearningSignal).not.toHaveBeenCalled();
+      expect(mocks.dispatchOriginalPost).not.toHaveBeenCalled();
+    });
+
     it.each(['changed', 'withdrawn', 'expired'] as const)('rejects %s live evidence after production editorial approval', async scenario => {
       const agent = setupCanaryPosting();
       const now = new Date().toISOString();
@@ -772,6 +792,39 @@ describe('autopilot remote debug logging', () => {
     mocks.getProtocolSettings.mockResolvedValue({ ...baseSettings, enabled: false });
     await runAutopilot(baseAgent);
     expect(mocks.generateTweetBatchV2).not.toHaveBeenCalled();
+  });
+
+  it('requests refill when raw depth meets the target but the draft will expire overnight', async () => {
+    const agent = { ...baseAgent, handle: 'geoffwoo', id: '13' };
+    vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime('2026-12-08T08:00:00Z');
+    try {
+      const settings = { ...baseSettings, postsPerDay: 1, minQueueSize: 1 };
+      const draft = editorialTweet();
+      draft.assessmentReceipt = createOriginalAssessmentReceipt(draft, { ...draft.assessmentReceipt!, validUntil: '2026-12-08T09:00:00Z' });
+      mocks.getAnalysis.mockResolvedValue({ agentId: agent.id });
+      mocks.getProtocolSettings.mockResolvedValue(settings);
+      mocks.getQueuedTweets.mockResolvedValue([draft]);
+      mocks.buildGenerationContext.mockResolvedValue({ ...refillReadyContext, settings, allTweets: [draft] });
+      await refillQueue(agent, 1, {}, { generationWorker: true });
+      expect(mocks.generateTweetBatchV2).toHaveBeenCalledOnce();
+      expect(mocks.updateTweet).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('skips generation when every slot within the source lifetime has a valid receipt', async () => {
+    const agent = { ...baseAgent, handle: 'geoffwoo', id: '13' };
+    vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime('2026-12-08T08:00:00Z');
+    try {
+      const settings = { ...baseSettings, postsPerDay: 1, minQueueSize: 5 };
+      const draft = editorialTweet();
+      draft.assessmentReceipt = createOriginalAssessmentReceipt(draft, { ...draft.assessmentReceipt!, validUntil: '2026-12-09T08:00:00Z' });
+      mocks.getAnalysis.mockResolvedValue({ agentId: agent.id });
+      mocks.getProtocolSettings.mockResolvedValue(settings);
+      mocks.getQueuedTweets.mockResolvedValue([draft]);
+      mocks.buildGenerationContext.mockResolvedValue({ ...refillReadyContext, settings, allTweets: [draft] });
+      expect(await refillQueue(agent, 5, {}, { generationWorker: true })).toBe(0);
+      expect(mocks.generateTweetBatchV2).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
   });
 
   it('uses only warmed caches during a V2 refill and never performs live topic discovery', async () => {
@@ -1308,7 +1361,9 @@ describe('autopilot remote debug logging', () => {
   });
 
   it.each(['posted', 'deleted_from_x', 'queued'] as const)('reconciles a %s replay with a known X receipt without negative acknowledgement', async status => {
-    const { candidate, history } = spacedReturnFixture();
+    const { candidate, history } = spacedReturnFixture(false, true);
+    expect(candidate.assessmentReceipt!.editorialDecision!.repetition!.history.includesExternalOriginals).toBe(true);
+    mocks.getPerformanceHistory.mockRejectedValue(new Error('timeline unavailable during replay'));
     const agent = { ...baseAgent, id: '13' };
     process.env.CLAWFABLE_PRIMARY_AGENT_ID = agent.id;
     const committed = { ...candidate, status, xTweetId: 'already-accepted-x' };
@@ -1325,6 +1380,7 @@ describe('autopilot remote debug logging', () => {
     expect(mocks.repairTweetIndexes).toHaveBeenCalledExactlyOnceWith(committed);
     expect(mocks.acknowledgeGenerationQueue).toHaveBeenCalledExactlyOnceWith(agent.id, candidate.generationRunId, true);
     expect(mocks.getOriginalRepetitionPublishIssue).not.toHaveBeenCalled();
+    expect(mocks.getPerformanceHistory).not.toHaveBeenCalled();
     expect(mocks.updateTweet).not.toHaveBeenCalled();
     expect(mocks.addLearningSignal).not.toHaveBeenCalled();
     expect(mocks.postTweet).not.toHaveBeenCalled();
@@ -2097,8 +2153,8 @@ describe('autopilot remote debug logging', () => {
       allowedMentionHandles: ['betr'],
       portfolioCompanyContext: {
         policyVersion: 'antifund-portfolio-alignment-3',
-        snapshotVersion: 'antifund-portfolio-2026-08-21',
-        snapshotExpiresAt: '2026-11-19T00:00:00.000Z',
+        snapshotVersion: ANTIFUND_PORTFOLIO_SNAPSHOT_VERSION,
+        snapshotExpiresAt: ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT,
         companyId: 'betr',
         companyName: 'Betr',
         companyUrl: 'https://betr.app/',
@@ -2161,8 +2217,8 @@ describe('autopilot remote debug logging', () => {
       allowedMentionHandles: ['elevenlabs'],
       portfolioCompanyContext: {
         policyVersion: 'antifund-portfolio-alignment-3',
-        snapshotVersion: 'antifund-portfolio-2026-08-21',
-        snapshotExpiresAt: '2026-11-19T00:00:00.000Z',
+        snapshotVersion: ANTIFUND_PORTFOLIO_SNAPSHOT_VERSION,
+        snapshotExpiresAt: ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT,
         companyId: 'elevenlabs',
         companyName: 'ElevenLabs',
         companyUrl: 'https://elevenlabs.io/',

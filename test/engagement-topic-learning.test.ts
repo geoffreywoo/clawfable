@@ -602,7 +602,7 @@ describe('engagement, like, RT, and topic exploration learning', () => {
     expect(debateBangerQuality.ratioRisk).toBe(0);
   });
 
-  it('merges canonical topic aliases into one arm and damps repeatedly failing exploration topics', () => {
+  it('merges topic aliases and distinguishes trust failures from measured misses when allocating exploration', () => {
     const recentChecked = new Date().toISOString();
     const recentPosted = new Date(Date.now() - 48 * 3_600_000).toISOString();
     const policy = buildBanditPolicy({
@@ -682,6 +682,7 @@ describe('engagement, like, RT, and topic exploration learning', () => {
         pulls: 3,
         outcomePulls: 2,
         failures: 3,
+        trustFailures: 3,
         meanReward: 0.25,
         explorationBonus: 0.28,
       }),
@@ -690,6 +691,11 @@ describe('engagement, like, RT, and topic exploration learning', () => {
     expect(failingSignal.underTested).toBe(true);
     expect(failingSignal.explorationBonus).toBeLessThan(0.1);
     expect(failingSignal.prior).toBeLessThan(0);
+    const legacy = { ...failingExplorePolicy.topicArms[0] };
+    delete legacy.trustFailures;
+    const ordinaryMiss = scoreTopicBanditSignal(makePolicy([legacy]), 'crypto');
+    expect(ordinaryMiss.explorationBonus).toBeGreaterThan(failingSignal.explorationBonus);
+    expect(ordinaryMiss.prior).toBe(0);
   });
 
   it('blocks synonymous underperforming topics from leaking into explorationBets', () => {

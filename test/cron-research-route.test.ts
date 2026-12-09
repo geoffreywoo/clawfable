@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   getPrimaryAgent: vi.fn(),
+  maybeReanalyze: vi.fn(), autoAdjustSettings: vi.fn(), maybeEvolveSoul: vi.fn(),
   getProtocolSettings: vi.fn(),
   resetReadCache: vi.fn(),
   refreshAgentResearch: vi.fn(),
@@ -20,6 +21,7 @@ vi.mock('@/lib/account-access', () => ({
 vi.mock('@/lib/kv-storage', () => ({
   getProtocolSettings: mocks.getProtocolSettings,
   resetReadCache: mocks.resetReadCache,
+  getLearnings: vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock('@/lib/research-pipeline', () => ({
@@ -41,11 +43,14 @@ vi.mock('@/lib/topic-intelligence-refresh', () => ({
 vi.mock('@/lib/performance', () => ({
   checkPerformance: mocks.checkPerformance,
   buildLearnings: mocks.buildLearnings,
+  maybeReanalyze: mocks.maybeReanalyze, autoAdjustSettings: mocks.autoAdjustSettings,
 }));
 
 vi.mock('@/lib/generation-job', () => ({
   durableGenerationEnabled: mocks.durableGenerationEnabled,
 }));
+
+vi.mock('@/lib/soul-evolution', () => ({ maybeEvolveSoul: mocks.maybeEvolveSoul }));
 
 import { GET } from '@/app/api/cron/research/route';
 
@@ -60,6 +65,7 @@ describe('cron research single-account runner', () => {
     mocks.refreshAgentTopicIntelligence.mockResolvedValue({ refreshed: false });
     mocks.checkPerformance.mockResolvedValue(0);
     mocks.buildLearnings.mockResolvedValue({});
+    mocks.maybeEvolveSoul.mockResolvedValue({ evolved: false, reason: 'weekly cooldown' });
     mocks.refreshDynamicIdeaSeeds.mockResolvedValue(null);
   });
 
@@ -127,4 +133,27 @@ describe('cron research single-account runner', () => {
     ]);
     expect(mocks.refreshDynamicIdeaSeeds).toHaveBeenCalledTimes(1);
   });
+});
+
+it('runs all three durable maintenance steps and reports their failures independently of research refresh', async () => {
+  process.env.CRON_SECRET = 'test-cron-secret';
+  try {
+    mocks.durableGenerationEnabled.mockReturnValue(true);
+    mocks.getPrimaryAgent.mockResolvedValue({ id: '13' });
+    mocks.getProtocolSettings.mockResolvedValue({ enabled: true });
+    mocks.getAgentAutomationEntitlement.mockResolvedValue({ eligible: true });
+    mocks.checkPerformance.mockResolvedValue(0);
+    const learnings = { totalTracked: 53 };
+    mocks.buildLearnings.mockResolvedValue(learnings);
+    mocks.maybeReanalyze.mockRejectedValueOnce(new Error('weekly read failed'));
+    mocks.autoAdjustSettings.mockRejectedValueOnce(new Error('settings update failed'));
+    mocks.maybeEvolveSoul.mockResolvedValueOnce({ evolved: false, reason: 'Evolution failed: model unavailable' });
+    mocks.refreshAgentResearch.mockResolvedValueOnce({ agentId: '13', refreshed: true, errors: [] });
+    const response = await GET(new Request('http://localhost/api/cron/research', { headers: { authorization: 'Bearer test-cron-secret' } }) as any);
+    const data = await response.json();
+    expect(data.results[0].refreshed).toBe(true);
+    expect(mocks.autoAdjustSettings).toHaveBeenCalledWith('13', learnings);
+    expect(data.partialFailures.map((row: any) => row.error)).toEqual(['reanalyze: weekly read failed', 'auto_adjust: settings update failed',
+      'soul_evolution: Evolution failed: model unavailable']);
+  } finally { delete process.env.CRON_SECRET; }
 });

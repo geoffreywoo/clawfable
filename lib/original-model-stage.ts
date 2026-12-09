@@ -1,5 +1,5 @@
 import {
-  generateText, getModelChainForTask, estimateAiUsageCostUsd,
+  activeAiModelPolicy, generateText, getModelChainForTask, estimateAiUsageCostUsd,
   type GenerateTextOptions, type GenerateTextResult,
 } from './ai';
 import { GENERATION_RUN_LIMIT_USD, type AiSpendContext } from './ai-budget';
@@ -31,7 +31,7 @@ export function originalModelRequestKey(stage: Stage, options: OriginalModelOpti
     version: 'original-model-stage-1', stage, request,
     routing: {
       taskChain: getModelChainForTask(stage, options.modelStack),
-      modelPolicy: process.env.AI_MODEL_POLICY || '',
+      modelPolicy: activeAiModelPolicy(),
       globalReasoning: process.env.OPENAI_REASONING_EFFORT || '',
       taskReasoning: process.env[`OPENAI_REASONING_EFFORT_${stage.toUpperCase()}`] || '',
     },

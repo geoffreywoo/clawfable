@@ -30,7 +30,7 @@ function fixture() {
     agentId: 'evaluation-test', count: 8, modelStack: 'publishing_v2_astra', mode: 'preview', persistArtifacts: false,
     voiceProfile: { accountHandle: 'geoffwoo', tone: 'casual', topics: ['health'], antiGoals: [],
       communicationStyle: 'short ordinary words', summary: 'A founder who cares about health.' },
-    allTweets: ['where did the train stop?', 'why did that bridge close?'].map((content, index) => ({
+    allTweets: ['where did the train stop?', 'if that bridge closes, how long is the walk?'].map((content, index) => ({
       id: `old-${index}`, agentId: 'evaluation-test', content, status: 'posted', type: 'original',
     })) as any,
     recentPosts: [], trending: [], signals: [], memory: null, style: { autonomyMode: 'balanced', trendMixTarget: 25 } as any,

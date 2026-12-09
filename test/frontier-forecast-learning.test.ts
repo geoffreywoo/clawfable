@@ -154,3 +154,17 @@ describe('frontier forecast learning', () => {
     expect(profile.avoidPatterns.join(' ')).not.toMatch(/6 12 months|committed prediction|named threshold/i);
   });
 });
+
+it('recognizes frontier vocabulary, magnitude and dated bets while keeping ordinary dates and scarcity outside AI', () => {
+  const now = new Date('2026-12-08T00:00:00Z');
+  for (const word of ['agi', 'asi', 'singularity', 'post-agi']) {
+    const features = extractFrontierForecastFeatures(`${word} will change the price of labor in 2027`, null, now);
+    expect(features).toMatchObject({ domain: 'ai_adoption', horizon: '6_12_months', aggressive: true });
+  }
+  for (const curve of ['an order of magnitude', 'two orders of magnitude', '10x', '100x']) {
+    expect(extractFrontierForecastFeatures(`agi cuts costs by ${curve}`, null, now).exponentialMechanism).toBe(true);
+  }
+  expect(extractFrontierForecastFeatures('land scarcity post-agi', null, now)).toMatchObject({
+    domain: 'ai_capability', isForecast: true, grounding: 'mechanism_backed' });
+  expect(extractFrontierForecastFeatures('the county fair returns in 2027', null, now).isForecast).toBe(false);
+});

@@ -120,6 +120,7 @@ describe('performance tracking X API failures', () => {
       accessSecret: 'access-secret',
     });
     mocks.getPerformanceHistory.mockResolvedValue([]);
+    mocks.getFollowerSnapshots.mockResolvedValue([]);
     mocks.getTweets.mockResolvedValue([]);
     mocks.getPostLog.mockResolvedValue([]);
     mocks.getLearningSignals.mockResolvedValue([]);

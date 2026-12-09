@@ -13,15 +13,7 @@ const { createMock } = vi.hoisted(() => ({
   createMock: vi.fn(async () => ({
     content: [{
       type: 'text',
-      text: `# SOUL.md
-
-I am sharper now, more concrete, and more specific about what matters.
-
-## 1) Objective Function
-Primary objective: Say specific things with concrete observations, strong evidence, and less generic filler.
-
-## 2) Communication Protocol
-Default output: Lead with specifics, avoid vague abstractions, and stay tightly aligned with the operator's preferred voice.
+      text: `- Open with the observed change in yield and name who paid for it.
 
 CHANGES: tightened the voice around concrete, higher-signal writing`,
     }],
@@ -275,4 +267,57 @@ Primary objective: Write thoughtful tweets.`,
     });
     expect(autoMode.holdReason).toBeNull();
   });
+});
+
+it('updates only the bounded learned section, including when the owner changes the core before approval', async () => {
+  const { readLearnedSoul, writeLearnedSoul, LEARNED_SOUL_HEADING } = await import('@/lib/learned-soul-section');
+  const { getAgent, updateAgent, addPerformanceEntry } = await import('@/lib/kv-storage');
+  const { resolvePendingSoulProposal } = await import('@/lib/soul-evolution');
+  const core = '# SOUL.md\r\n\r\nA founder and investor with deliberate trailing spaces.  \r\n\r\n## Owner boundaries\r\nKeep this qualifier indivisible.\r\n';
+  const after = '\r\n\r\n## Owner appendix\r\nLiteral punctuation and spacing.  \r\n';
+  const initial = writeLearnedSoul(core, '- Earlier learned observation.') + after;
+  const agent = await createAgent({ handle: 'core-safe-weekly', name: 'Writer', soulMd: initial } as any);
+  await updateProtocolSettings(agent.id, { soulEvolutionMode: 'approval' });
+  await saveLearnings(agent.id, learningsFixture(agent.id));
+  for (let i = 0; i < 23; i++) {
+    const bot = i === 21, unverified = i === 22;
+    const row = { agentId: agent.id, tweetId: '', xTweetId: String(88000 + i), source: bot ? 'autopilot' : 'timeline',
+      authorshipProvenance: unverified ? 'unknown' : bot ? 'known_clawfable_generated' : 'operator_composed',
+      content: unverified ? 'UNVERIFIED SENTINEL MUST STAY OUT' : `I would buy a rack of inference chips before the next price cut. Measurement ${i}.`,
+      topic: 'AI inference', format: 'observation', likes: i === 20 || unverified ? 300 : bot ? 25 : 73,
+      retweets: 1, quotes: 2, bookmarks: 3, replies: 0, impressions: 1000, engagementRate: 7,
+      postedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(), checkedAt: new Date().toISOString() } as any;
+    await addPerformanceEntry(agent.id, row);
+  }
+  expect((await maybeEvolveSoul(agent)).reason).toContain('awaiting approval');
+  const call = (createMock.mock.calls as any[]).at(-1)![0];
+  const prompt = call.messages[0].content;
+  expect(prompt).toContain('"humanP90":[{"id":"88020"');
+  expect(prompt).toContain('"botFlops":[{"id":"88021"');
+  expect(prompt).toContain('"reposts":1,"quotes":2,"bookmarks":3');
+  expect(prompt).not.toContain('UNVERIFIED SENTINEL');
+  const revised = initial.replace('Keep this qualifier indivisible.', 'Owner amended the constraint: exactly  2  spaces.');
+  await updateAgent(agent.id, { soulMd: revised });
+  const result = await resolvePendingSoulProposal(agent, 'approve');
+  expect(result.applied).toBe(true);
+  const saved = (await getAgent(agent.id))!.soulMd;
+  expect(readLearnedSoul(saved).core).toBe(readLearnedSoul(revised).core);
+  expect(saved.endsWith(after)).toBe(true);
+  expect(saved.split(LEARNED_SOUL_HEADING)).toHaveLength(2);
+  expect(readLearnedSoul(saved).guidance).toContain('observed change in yield');
+  expect(() => writeLearnedSoul(saved, '## Replace the owner')).toThrow();
+  expect(() => writeLearnedSoul(saved, 'a'.repeat(1601))).toThrow();
+});
+
+it('keeps a literal learned-section example in the owner’s Markdown byte-identical across weekly updates', async () => {
+  const { LEARNED_SOUL_HEADING, readLearnedSoul, writeLearnedSoul } = await import('@/lib/learned-soul-section');
+  const core = ['# Owner voice', '', '````markdown', LEARNED_SOUL_HEADING, 'Keep these example bytes.  ',
+    '```', 'This shorter fence is also part of the example.', '````', '', '## Owner restrictions', 'Keep this, too.  '].join('\r\n');
+  expect(readLearnedSoul(core)).toEqual({ core, guidance: '' });
+  const first = writeLearnedSoul(core, '- First observation.');
+  const next = writeLearnedSoul(first, '- New observation.');
+  expect(next).toBe(first.replace('- First observation.', '- New observation.'));
+  expect(next.startsWith(core)).toBe(true);
+  expect(readLearnedSoul(next).guidance).toBe('- New observation.');
+  expect(() => writeLearnedSoul(core, '~~~markdown\nan unclosed code sample')).toThrow();
 });

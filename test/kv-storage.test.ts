@@ -303,3 +303,21 @@ describe('kv-storage', () => {
     });
   });
 });
+
+it('retains accepted operator revisions through 300 operational events in the independent 250-signal window', async () => {
+  const { addLearningSignal, getLearningSignals, getEditorialLearningSignals } = await import('@/lib/kv-storage');
+  const { buildEditLearningMetadata, selectApprovedEditExamples } = await import('@/lib/learning-loop');
+  const agentId = 'durable-accepted-revision';
+  const input = { tweetId: 'original', signalType: 'edited_before_queue' as const, surface: 'queue' as const,
+    rewardDelta: .4, metadata: buildEditLearningMetadata('The old observation.', 'The revised observation about power prices.', 'power') };
+  await addLearningSignal(agentId, input);
+  await addLearningSignal(agentId, input);
+  for (let i = 0; i < 300; i++) {
+    await addLearningSignal(agentId, { tweetId: 'operational-' + i, signalType: i % 2 === 0 ? 'deleted_from_queue' : 'x_post_succeeded',
+      surface: 'cron', rewardDelta: 0, metadata: { softArchive: true } });
+  }
+  const raw = await getLearningSignals(agentId, 500);
+  expect(raw).toHaveLength(250);
+  expect(raw.some(row => row.signalType === 'edited_before_queue')).toBe(false);
+  expect(selectApprovedEditExamples(await getEditorialLearningSignals(agentId))).toMatchObject([{ before: input.metadata.originalDraft, after: input.metadata.editedDraft }]);
+});

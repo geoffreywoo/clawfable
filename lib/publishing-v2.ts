@@ -283,7 +283,7 @@ function contextualVoiceAnchors(
     && (
       entry.source === 'manual'
       || entry.authorshipProvenance === 'operator_composed'
-      || (activeCorpus && entry.authorshipProvenance === 'timeline_unmatched')
+      || (activeCorpus && (entry.authorshipProvenance === 'timeline_unmatched' || entry.authorshipProvenance === 'attested_owner_external'))
     )
   ));
   const unique = entries.filter((entry, index) => (

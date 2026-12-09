@@ -104,6 +104,8 @@ export async function createTweetFromGeneratedCandidate(
     experimentHypothesis: item.experimentHypothesis ?? null,
     experimentHoldout: item.experimentHoldout ?? null,
     promptVariant: item.promptVariant ?? null,
+    networkTopicId: item.networkTopicId, priorWinningPostId: item.priorWinningPostId,
+    ownerSteeringId: item.ownerSteeringId, posture: item.posture,
     trendTopicId: item.trendTopicId ?? null,
     trendHeadline: item.trendHeadline ?? null,
     mediaExperimentType: item.mediaExperimentType ?? null,

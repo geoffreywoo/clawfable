@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getPrimaryAgent } from '@/lib/account-access';
 import { reconcileAiProviderAttempts } from '@/lib/ai';
-import { refillQueue } from '@/lib/autopilot';
+import { inspectPublishableOriginalQueue, forecastUpcomingPostingSlots, refillQueue } from '@/lib/autopilot';
 import { durableGenerationEnabled } from '@/lib/generation-job';
 import { getInternalRequestAuthError } from '@/lib/internal-request-auth';
-import { getProtocolSettings, getQueuedTweets, resetReadCache } from '@/lib/kv-storage';
+import { getProtocolSettings, getPostLog, resetReadCache } from '@/lib/kv-storage';
 import { getReliableGenerationStatus } from '@/lib/reliable-generation-status';
 
 export const maxDuration = 300;
@@ -26,16 +26,15 @@ export async function GET(request: NextRequest) {
 
   try {
     await reconcileAiProviderAttempts(agent.id);
-    const queued = await refillQueue(agent, settings.minQueueSize, {}, { generationWorker: true });
-    if (queued === 0) {
-      const activeQueued = (await getQueuedTweets(agent.id)).filter(
-        (tweet) => !tweet.quarantinedAt && tweet.type !== 'reply' && !tweet.followupForTweetId,
-      );
-      if (activeQueued.length >= Math.max(1, settings.minQueueSize || 5)) {
-        return NextResponse.json({ results: [{ agentId: agent.id, queued: 0, reserveFull: true }] });
-      }
+    const [activeQueued, postLog] = await Promise.all([inspectPublishableOriginalQueue(agent), getPostLog(agent.id, 400)]);
+    const reserve = forecastUpcomingPostingSlots(agent.id, postLog, activeQueued, settings.minQueueSize, settings.postsPerDay);
+    if (reserve.refillableSlots === 0) {
+      return NextResponse.json({ results: [{ agentId: agent.id, queued: 0, reserveFull: true,
+        beyondFreshHorizonUncoveredSlots: reserve.beyondFreshHorizonUncoveredSlots }] });
     }
-    return NextResponse.json({ results: [{ agentId: agent.id, queued, ...(await getReliableGenerationStatus(agent.id)) }] });
+    const queued = await refillQueue(agent, reserve.refillableSlots, {}, { generationWorker: true });
+    const status = await getReliableGenerationStatus(agent.id);
+    return NextResponse.json({ results: [{ agentId: agent.id, queued, ...status, ...(queued === 0 && status.refillableSlots === 0 ? { reserveFull: true } : {}) }] });
   } catch (e) {
     return NextResponse.json({
       results: [{ agentId: agent.id, error: e instanceof Error ? e.message : 'generation_failed' }],

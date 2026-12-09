@@ -115,8 +115,8 @@ describe('original source-copy integration', () => {
   it('bounds portfolio provenance by its own snapshot deadline even when the subject remains current', async () => {
     vi.useFakeTimers();
     try {
-      vi.setSystemTime('2026-11-18T12:00:00.000Z');
       const context = buildAntiFundPortfolioContext(getAntiFundPortfolioCompany('openai')!, 'constructive_conviction');
+      vi.setSystemTime(Date.parse(context.snapshotExpiresAt) - 12 * 3600_000);
       const text = 'i want openai to keep making ambitious bets.';
       const { evaluation, input } = fixture(text, true, 'anotherowner', (input, { brief, idea, documents }) => {
         documents.splice(0);
