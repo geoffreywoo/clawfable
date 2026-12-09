@@ -130,11 +130,22 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
       (writers.length ? writers : resolveTournamentWriterTargets(runId)).map(writer => writer.provider),
     ),
   );
-  const previousSelectedIdea = (session.job.checkpoints.selectedIdeas as string[] | undefined)?.[0];
+  const previousSelectedIdeas = (session.job.checkpoints.selectedIdeas as string[] | undefined) || [];
+  const previousSelectedIdea = previousSelectedIdeas[0];
+  const hasSavedRepetitionContext = Boolean(previousSelectedIdea) && (
+    Object.prototype.hasOwnProperty.call(session.job.checkpoints, `repetition_context:${previousSelectedIdea}`)
+    || Object.prototype.hasOwnProperty.call(session.job.checkpoints, `repetition_context:${previousSelectedIdeas.join('+')}`)
+    || Object.keys(session.job.checkpoints).some(
+      key => key.startsWith(`repetition_context:${previousSelectedIdea}+`)
+        || key.startsWith(`repetition_context:${previousSelectedIdea}:`),
+    )
+  );
   // An old dispatched judgment may have an unresolved provider commitment or a
   // saved raw response. Its request must replay exactly, without added history.
-  const legacyPendingJudgmentIdea = session.job.stage === 'copy_judgment' && previousSelectedIdea
-    && !Object.prototype.hasOwnProperty.call(session.job.checkpoints, `repetition_context:${previousSelectedIdea}`)
+  const legacyPendingJudgmentIdea = session.job.stage === 'copy_judgment'
+    && previousSelectedIdeas.length === 1
+    && previousSelectedIdea
+    && !hasSavedRepetitionContext
     ? previousSelectedIdea : null;
   const policy = continuous ? { qualityPolicyVersion: ORIGINAL_EDITORIAL_POLICY_VERSION, finalCriticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION } : getGenerationPolicyVersions(input.voiceProfile, 'original');
   let ideas: IdeaCandidate[] = [], drafts: DraftCandidate[] = [];
@@ -324,7 +335,12 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
       repetitionKey: string,
     ) => {
       const primaryIdea = ideasForContext[0];
-      if (!continuous || legacyPendingJudgmentIdea === primaryIdea.id) return undefined;
+      if (!continuous) return undefined;
+      if (
+        !Object.prototype.hasOwnProperty.call(session.job.checkpoints, repetitionKey)
+        && ideasForContext.length === 1
+        && legacyPendingJudgmentIdea === primaryIdea.id
+      ) return undefined;
       return session.checkpoint(repetitionKey, async () => {
         // Paid generation can outlive a request-scoped history read. Only
         // a new comparison checkpoint refreshes; retries reuse its bytes.

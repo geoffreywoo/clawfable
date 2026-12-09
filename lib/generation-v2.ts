@@ -2775,7 +2775,10 @@ export function buildGenerationBriefsV2({
     .slice(0, briefCount)
     .map((brief) => {
       if (!durable || brief.topicOutcomeLearning || !topicOutcomeLearning) return brief;
-      const prior = editorialTopicOutcomePriorFor(topicOutcomeLearning, brief.topic, recentTopicKeys.has(topicKey(brief.topic)));
+      const briefCanon = editorialTopicKey(canonicalizeLearningTopic({ topic: brief.topic, content: '' }));
+      const recentlyCommitted = recentTopicKeys.has(topicKey(brief.topic))
+        || Boolean(briefCanon && briefCanon !== 'general' && recentTopicKeys.has(`canonical:${briefCanon}`));
+      const prior = editorialTopicOutcomePriorFor(topicOutcomeLearning, brief.topic, recentlyCommitted);
       return prior ? { ...brief, topicOutcomeLearning: prior } : brief;
     });
 }

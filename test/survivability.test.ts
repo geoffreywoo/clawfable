@@ -403,6 +403,15 @@ describe('pickDiverseTweet', () => {
       makeTweet({ id: 'evergreen', format: 'short_punch', topic: 'Startups', content: 'Great founders ship faster.' }),
     ];
     expect(pickDiverseTweet(breakingQueue, [{ format: 'short_punch', topic: 'AI', content: 'why are labs hiring?' }], now)?.id).toBe('expiring-news');
+
+    const expiredQueue = [
+      makeTweet({
+        id: 'expired-news', format: 'question', topic: 'Silicon', content: 'why did foundry lead times jump?',
+        storyClusterId: 'story-2', expiresAt: new Date(now - 60_000).toISOString(),
+      } as Partial<Tweet>),
+      makeTweet({ id: 'evergreen', format: 'short_punch', topic: 'Startups', content: 'Great founders ship faster.' }),
+    ];
+    expect(pickDiverseTweet(expiredQueue, [{ format: 'short_punch', topic: 'AI', content: 'why are labs hiring?' }], now)?.id).toBe('evergreen');
   });
 
   it('returns the top-ranked draft when there is no recent history', () => {

@@ -12,6 +12,8 @@ import {
   buildCalibrationBatches,
   buildGeoffreyEvalContext,
   buildInterleavedPool,
+  computeRubricHash,
+  formatMisclassifiedHeader,
   loadVoiceAnchorsAndFlops,
   parseCliArgs,
   runCalibrateCriticCli,
@@ -174,5 +176,38 @@ describe('calibrate-critic-v3 harness', () => {
     expect(jsonOut.targets).toHaveLength(3);
     expect(jsonOut.runs).toHaveLength(6);
     expect(jsonOut.runs[0].diagnosticsTriggered).toBeGreaterThan(0);
+    expect(jsonOut.rubricHash).toBe(computeRubricHash());
+    expect(jsonOut.runs[0].preflightBlockedCount).toBeGreaterThan(0);
+    expect(jsonOut.runs[0].judgeablePoolSize + jsonOut.runs[0].preflightBlockedCount).toBe(jsonOut.runs[0].poolSize);
+  });
+
+  it('computes a stable rubricHash, excludes preflight-blocked items from critic batches, and never reports clean separation on empty/errored outcomes', () => {
+    const hash1 = computeRubricHash();
+    const hash2 = computeRubricHash();
+    expect(hash1).toMatch(/^[a-f0-9]{16}$/);
+    expect(hash1).toBe(hash2);
+
+    const { voiceExamples, calibrationFlops } = loadVoiceAnchorsAndFlops(process.cwd());
+    const context = buildGeoffreyEvalContext(voiceExamples, calibrationFlops, 'saturated');
+    const pool = buildInterleavedPool(15, { seed: 'seed-sat', scenario: 'saturated' });
+    const blockedItems = pool.filter((item) => item.preflightBlocked);
+    expect(blockedItems.length).toBeGreaterThan(0);
+
+    const batches = buildCalibrationBatches(pool, 6, context, 'gemini-4-carbon');
+    const batchedIds = new Set(batches.flatMap((batch) => batch.batch.map((item) => item.id)));
+    for (const blocked of blockedItems) {
+      expect(batchedIds.has(blocked.id)).toBe(false);
+    }
+    for (const batch of batches) {
+      expect(batch.prompt).not.toContain('shape_repeat_formulaic_streak');
+    }
+
+    const summary = summarizeCohort('known_bad', [], blockedItems.length);
+    expect(summary.preflightBlockedCount).toBe(blockedItems.length);
+
+    expect(formatMisclassifiedHeader({ outcomeCount: 0, misclassifiedCount: 0, batchErrorsCount: 6 })).not.toContain('clean separation');
+    expect(formatMisclassifiedHeader({ outcomeCount: 12, misclassifiedCount: 0, batchErrorsCount: 1 })).not.toContain('clean separation');
+    expect(formatMisclassifiedHeader({ outcomeCount: 12, misclassifiedCount: 0, batchErrorsCount: 0 })).toContain('NONE (clean separation!)');
+    expect(formatMisclassifiedHeader({ outcomeCount: 12, misclassifiedCount: 2, batchErrorsCount: 0 })).toBe('Misclassified / Edge items (2):');
   });
 });

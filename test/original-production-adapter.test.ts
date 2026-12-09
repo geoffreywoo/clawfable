@@ -1765,3 +1765,83 @@ it('returns challenger to reserve on budget failure, marks retired drafts reject
     });
   } finally { vi.unstubAllEnvs(); }
 });
+
+it('preserves repetitionContext across 2-premise blind shootout copy_judgment retries', async () => {
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  vi.stubEnv('OPENAI_API_KEY', 'offline-openai');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'offline-fable');
+  vi.stubEnv('GEMINI_API_KEY', 'offline-carbon');
+  const input = await setup('13');
+  const priorPost = await createTweet({
+    agentId: input.agentId,
+    content: 'quiet evenings beat standing networking receptions every time.',
+    type: 'original',
+    status: 'posted',
+    xTweetId: 'x-prior-shootout-retry',
+    postedAt: new Date(Date.now() - 2000).toISOString(),
+  } as any);
+  const steering = vi.spyOn(steeringStore, 'claimEditorialSteeringForJob').mockResolvedValue([]);
+  const normal = harness.generate.getMockImplementation()!;
+  const copyPrompts: Array<{ prompt: string; requestKey?: string }> = [];
+  let failCopyOnce = true;
+
+  harness.generate.mockImplementation(async (options: GenerateTextOptions) => {
+    if (options.task === 'idea_judgment') {
+      const ids = JSON.parse(options.prompt!).premises.map((r: any) => r.id);
+      return { provider: 'openai', model: 'gpt-6.1-sol', text: JSON.stringify({ scores: ids.map((id: string) => ({ id, score: .6 })) }) };
+    }
+    if (options.task === 'tweet_writing') {
+      const target = options.modelChain?.[0] ?? { provider: 'openai', model: 'gpt-6-astra' };
+      const response = await normal(options);
+      return { ...response, ...target, providerModel: target.model + '-snapshot' };
+    }
+    if (options.task === 'copy_judgment') {
+      copyPrompts.push({ prompt: options.prompt!, requestKey: options.spendContext?.requestKey });
+      if (failCopyOnce) {
+        failCopyOnce = false;
+        throw new Error('provider_pending');
+      }
+      const target = options.modelChain?.[0] ?? { provider: 'google', model: 'gemini-4-carbon' };
+      const response = await normal(options);
+      return { ...response, ...target, providerModel: target.model + '-snapshot' };
+    }
+    const target = options.modelChain?.[0] ?? { provider: 'openai', model: 'gpt-6-astra' };
+    const response = await normal(options);
+    return { ...response, ...target, providerModel: target.model + '-snapshot' };
+  });
+
+  try {
+    await expect(generateOriginalProduction(input)).rejects.toThrow('provider_pending');
+    const failedJob = input.jobSession!.job;
+    expect(failedJob.stage).toBe('copy_judgment');
+    expect(failedJob.checkpoints.selectedIdeas).toEqual(['idea-0', 'idea-1']);
+    expect(failedJob.checkpoints['repetition_context:idea-0']).toBeUndefined();
+    const savedRepetition = failedJob.checkpoints['repetition_context:idea-0+idea-1'] as any;
+    expect(savedRepetition).toBeDefined();
+    expect(savedRepetition.comparators.map((c: any) => c.tweetId)).toContain(priorPost.id);
+
+    await input.jobSession!.finish([], 'provider_pending');
+    const reclaimed = (await claimGenerationJob(
+      '13',
+      {},
+      failedJob.policy,
+      input.jobSession!.job.nextAttemptAt + 1,
+    ))!;
+    expect(reclaimed.id).toBe(failedJob.id);
+    expect(reclaimed.stage).toBe('copy_judgment');
+
+    const [winner] = await generateOriginalProduction({
+      ...input,
+      jobSession: new GenerationJobSession('13', reclaimed),
+    });
+
+    expect(copyPrompts).toHaveLength(2);
+    expect(copyPrompts[1].prompt).toBe(copyPrompts[0].prompt);
+    expect(copyPrompts[1].requestKey).toBe(copyPrompts[0].requestKey);
+    expect(JSON.parse(copyPrompts[0].prompt).repetitionContext).toBeDefined();
+    expect(JSON.parse(copyPrompts[1].prompt).repetitionContext).toBeDefined();
+    expect(harness.repetitionInputs).toHaveLength(2);
+    expect(harness.repetitionInputs[1]).toEqual(harness.repetitionInputs[0]);
+    expect(winner.assessmentReceipt?.editorialDecision?.repetition?.assessment.verdict).toBe('fresh');
+  } finally { steering.mockRestore(); vi.unstubAllEnvs(); }
+});

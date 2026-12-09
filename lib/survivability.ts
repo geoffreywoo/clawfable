@@ -428,7 +428,7 @@ function isUrgentSourcedNews(tweet: Tweet, now: number): boolean {
   );
   if (!isSourced) return false;
   const expiresAt = queuedDraftExpiryMs(tweet);
-  return Number.isFinite(expiresAt) && expiresAt - now <= 12 * 3600_000;
+  return Number.isFinite(expiresAt) && expiresAt > now && expiresAt - now <= 12 * 3600_000;
 }
 
 /**

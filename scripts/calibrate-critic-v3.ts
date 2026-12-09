@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { seededBanditRandom } from '../lib/bandit-sampling';
 import {
   EDITORIAL_ASSESSMENT_SCHEMA,
+  GROUNDED_TAKE_ASSESSMENT,
   candidateEditorialDecision,
   editorialAssessmentRequest,
   parseEditorialAssessment,
@@ -59,6 +60,9 @@ export interface EvalItem {
   cohort: EvalCohort;
   content: string;
   diagnosticCodes: string[];
+  hardDiagnosticCodes: string[];
+  softDiagnosticCodes: string[];
+  preflightBlocked: boolean;
   prescriptive: boolean;
 }
 
@@ -220,6 +224,33 @@ function parseJsonRoot(text: string): Record<string, unknown> | null {
   return null;
 }
 
+export function computeRubricHash(): string {
+  return createHash('sha256')
+    .update(JSON.stringify({
+      criticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION,
+      rubric: GROUNDED_TAKE_ASSESSMENT,
+    }))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+export function formatMisclassifiedHeader(res: {
+  outcomeCount: number;
+  misclassifiedCount: number;
+  batchErrorsCount: number;
+}): string {
+  if (res.outcomeCount === 0) {
+    return `Misclassified / Edge items: INCOMPLETE (no scored outcomes — ${res.batchErrorsCount} batch error(s))`;
+  }
+  if (res.batchErrorsCount > 0) {
+    return `Misclassified / Edge items (${res.misclassifiedCount}, INCOMPLETE — ${res.batchErrorsCount} batch error(s)):`;
+  }
+  if (res.misclassifiedCount === 0) {
+    return 'Misclassified / Edge items: NONE (clean separation!)';
+  }
+  return `Misclassified / Edge items (${res.misclassifiedCount}):`;
+}
+
 export function loadVoiceAnchorsAndFlops(cwd: string = process.cwd()): {
   voiceExamples: OriginalVoiceExample[];
   calibrationFlops: Array<{ id: string; text: string; likes: number; reposts: number }>;
@@ -333,11 +364,21 @@ export function buildInterleavedPool(nearMissLimit: number, options: PoolOptions
     if (PRODUCT_WISHLIST_TEMPLATE.test(entry.content)) {
       diagnosticCodes.push('generic_product_wishlist');
     }
+    const uniqueDiagnostics = [...new Set(diagnosticCodes)];
+    const hardDiagnosticCodes = uniqueDiagnostics.filter(
+      (code) => originalEditorialPreflightBlockers([code]).length > 0,
+    );
+    const softDiagnosticCodes = uniqueDiagnostics.filter(
+      (code) => !hardDiagnosticCodes.includes(code),
+    );
     return {
       id,
       cohort: entry.cohort,
       content: entry.content,
-      diagnosticCodes: [...new Set(diagnosticCodes)],
+      diagnosticCodes: uniqueDiagnostics,
+      hardDiagnosticCodes,
+      softDiagnosticCodes,
+      preflightBlocked: hardDiagnosticCodes.length > 0,
       prescriptive: isPrescriptiveDraft(entry.content),
     };
   });
@@ -395,7 +436,7 @@ function mean(values: number[]): number {
   return values.reduce((sum, v) => sum + v, 0) / values.length;
 }
 
-export function summarizeCohort(cohort: EvalCohort, rows: EvalOutcome[]) {
+export function summarizeCohort(cohort: EvalCohort, rows: EvalOutcome[], preflightBlockedCount = 0) {
   const scores = rows.map((r) => r.editorialScore);
   const finiteRanks = rows.map((r) => r.breakoutRank).filter((v) => Number.isFinite(v));
   const rejectedByFloorCount = rows.length - finiteRanks.length;
@@ -404,6 +445,7 @@ export function summarizeCohort(cohort: EvalCohort, rows: EvalOutcome[]) {
   return {
     cohort,
     n: rows.length,
+    preflightBlockedCount,
     min: rows.length ? Math.min(...scores) : 0,
     median: median(scores),
     mean: mean(scores),
@@ -439,12 +481,13 @@ export function buildCalibrationBatches(
     jsonSchema: Record<string, unknown>;
   }> = [];
 
-  for (let start = 0; start < pool.length; start += batchSize) {
-    const batch = pool.slice(start, start + batchSize);
+  const judgeablePool = pool.filter((item) => !item.preflightBlocked);
+  for (let start = 0; start < judgeablePool.length; start += batchSize) {
+    const batch = judgeablePool.slice(start, start + batchSize);
     const batchIndex = Math.floor(start / batchSize) + 1;
     const diagnosticEntries = batch
-      .filter((item) => item.diagnosticCodes.length > 0)
-      .map((item) => [item.id, item.diagnosticCodes] as const);
+      .filter((item) => item.softDiagnosticCodes.length > 0)
+      .map((item) => [item.id, item.softDiagnosticCodes] as const);
 
     const assessmentContext = {
       originalEditorialContext: modelContext,
@@ -530,6 +573,7 @@ export async function runCalibrateCriticCli(
     : [targetByProvider[args.provider]];
 
   const { voiceExamples, calibrationFlops, fixtureHash } = loadVoiceAnchorsAndFlops(cwd);
+  const rubricHash = computeRubricHash();
   const context = buildGeoffreyEvalContext(voiceExamples, calibrationFlops, args.scenario);
 
   if (args.dryRun) {
@@ -541,13 +585,17 @@ export async function runCalibrateCriticCli(
           preserveCase: args.preserveCase,
           scenario: args.scenario,
         });
+        const judgeablePool = pool.filter((item) => !item.preflightBlocked);
         const batches = buildCalibrationBatches(pool, args.batchSize, context, target.model);
         return {
           targetModel: target,
           repeat: repeatIndex + 1,
           seed: repeatSeed,
           poolSize: pool.length,
+          judgeablePoolSize: judgeablePool.length,
+          preflightBlockedCount: pool.length - judgeablePool.length,
           diagnosticsTriggered: pool.filter((item) => item.diagnosticCodes.length > 0).length,
+          softDiagnosticsTriggered: judgeablePool.filter((item) => item.softDiagnosticCodes.length > 0).length,
           cohortCounts: {
             native: pool.filter((item) => item.cohort === 'native').length,
             known_bad: pool.filter((item) => item.cohort === 'known_bad').length,
@@ -570,6 +618,7 @@ export async function runCalibrateCriticCli(
       criticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION,
       threshold: ORIGINAL_EDITORIAL_QUALITY_THRESHOLD,
       fixtureHash,
+      rubricHash,
       scenario: args.scenario,
       preserveCase: args.preserveCase,
       saturatedShapes: context.saturatedShapes || [],
@@ -582,10 +631,10 @@ export async function runCalibrateCriticCli(
     if (args.json) {
       stdout(JSON.stringify(dryRunReport, null, 2));
     } else {
-      stdout(`\n=== Critic v3 Calibration DRY RUN (${ORIGINAL_EDITORIAL_CRITIC_VERSION} | fixture=${fixtureHash} | scenario=${args.scenario} | lowercase=${!args.preserveCase}) ===`);
+      stdout(`\n=== Critic v3 Calibration DRY RUN (${ORIGINAL_EDITORIAL_CRITIC_VERSION} | fixture=${fixtureHash} | rubric=${rubricHash} | scenario=${args.scenario} | lowercase=${!args.preserveCase}) ===`);
       stdout(`Anchors: ${voiceExamples.length} URL-free human examples | Flops: ${calibrationFlops.length} | SaturatedShapes: [${(context.saturatedShapes || []).join(',')}] | Targets: ${targets.map((t) => `${t.provider}:${t.model}`).join(', ')} | Repeats: ${args.repeats}`);
       for (const run of runs) {
-        stdout(`  Target ${run.targetModel.provider}:${run.targetModel.model} (repeat=${run.repeat}, seed=${run.seed}, diagTriggered=${run.diagnosticsTriggered}/${run.poolSize}):`);
+        stdout(`  Target ${run.targetModel.provider}:${run.targetModel.model} (repeat=${run.repeat}, seed=${run.seed}, preflightBlk=${run.preflightBlockedCount}, softDiag=${run.softDiagnosticsTriggered}/${run.judgeablePoolSize}):`);
         for (const b of run.batches) {
           stdout(`  - batch ${b.batchIndex}: items=[${b.itemIds.join(',')}] cohorts=[${b.cohorts.join(',')}] reqKey=${b.requestKey.slice(0, 12)}`);
         }
@@ -611,7 +660,12 @@ export async function runCalibrateCriticCli(
   const runId = `critic-v3-cal-${Date.now()}`;
   const providerResults: Array<{
     targetModel: { provider: 'anthropic' | 'openai' | 'google'; model: string };
+    repeatsRequested: number;
     repeatsCompleted: number;
+    batchesTotal: number;
+    batchesCompleted: number;
+    outcomeCount: number;
+    requestKeys: string[];
     tokens: { input: number; output: number };
     summaries: ReturnType<typeof summarizeCohort>[];
     misclassified: EvalOutcome[];
@@ -621,8 +675,17 @@ export async function runCalibrateCriticCli(
   for (const targetModel of targets) {
     const outcomes: EvalOutcome[] = [];
     const batchErrors: string[] = [];
+    const requestKeys: string[] = [];
+    let repeatsCompleted = 0;
+    let batchesTotal = 0;
+    let batchesCompleted = 0;
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
+    const preflightBlockedByCohort: Record<EvalCohort, number> = {
+      native: 0,
+      known_bad: 0,
+      near_miss: 0,
+    };
 
     for (let repeatIndex = 0; repeatIndex < args.repeats; repeatIndex += 1) {
       const repeatSeed = args.repeats === 1 ? args.seed : `${args.seed}:r${repeatIndex + 1}`;
@@ -631,9 +694,16 @@ export async function runCalibrateCriticCli(
         preserveCase: args.preserveCase,
         scenario: args.scenario,
       });
+      for (const item of pool) {
+        if (item.preflightBlocked) preflightBlockedByCohort[item.cohort] += 1;
+      }
       const batches = buildCalibrationBatches(pool, args.batchSize, context, targetModel.model);
+      batchesTotal += batches.length;
+      let repeatBatchErrors = 0;
 
       for (const { batchIndex, batch, system, prompt, requestKey, jsonSchema } of batches) {
+        const repeatRequestKey = `${requestKey}:r${repeatIndex + 1}`;
+        requestKeys.push(repeatRequestKey);
         try {
           const result = await generateText({
             task: 'copy_judgment',
@@ -648,7 +718,7 @@ export async function runCalibrateCriticCli(
               runId,
               operation: 'critic_v3_calibration',
               task: 'copy_judgment',
-              requestKey: `${requestKey}:r${repeatIndex + 1}`,
+              requestKey: repeatRequestKey,
             },
             jsonSchema,
           });
@@ -689,14 +759,19 @@ export async function runCalibrateCriticCli(
               explanation: assessment.explanation,
             });
           }
+          batchesCompleted += 1;
         } catch (error) {
+          repeatBatchErrors += 1;
           batchErrors.push(`repeat=${repeatIndex + 1} batch=${batchIndex}: ${error instanceof Error ? error.message : String(error)}`);
         }
+      }
+      if (repeatBatchErrors === 0) {
+        repeatsCompleted += 1;
       }
     }
 
     const summaries = (['native', 'known_bad', 'near_miss'] as EvalCohort[]).map((cohort) =>
-      summarizeCohort(cohort, outcomes.filter((o) => o.cohort === cohort)),
+      summarizeCohort(cohort, outcomes.filter((o) => o.cohort === cohort), preflightBlockedByCohort[cohort]),
     );
     const misclassified = outcomes.filter((o) =>
       (o.cohort === 'native' && !o.accepted)
@@ -706,7 +781,12 @@ export async function runCalibrateCriticCli(
 
     providerResults.push({
       targetModel,
-      repeatsCompleted: args.repeats,
+      repeatsRequested: args.repeats,
+      repeatsCompleted,
+      batchesTotal,
+      batchesCompleted,
+      outcomeCount: outcomes.length,
+      requestKeys,
       tokens: { input: totalInputTokens, output: totalOutputTokens },
       summaries,
       misclassified,
@@ -718,6 +798,7 @@ export async function runCalibrateCriticCli(
     criticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION,
     threshold: ORIGINAL_EDITORIAL_QUALITY_THRESHOLD,
     fixtureHash,
+    rubricHash,
     scenario: args.scenario,
     preserveCase: args.preserveCase,
     seed: args.seed,
@@ -733,14 +814,14 @@ export async function runCalibrateCriticCli(
   }
 
   for (const res of providerResults) {
-    stdout(`\n=== Critic v3 Calibration Benchmark (${ORIGINAL_EDITORIAL_CRITIC_VERSION} | ${res.targetModel.provider}:${res.targetModel.model} | fixture=${fixtureHash} | scenario=${args.scenario} | lowercase=${!args.preserveCase}) ===`);
-    stdout(`Anchors: ${voiceExamples.length} human examples | Flops: ${calibrationFlops.length} | Repeats: ${res.repeatsCompleted} | Tokens: in=${res.tokens.input} out=${res.tokens.output}\n`);
-    stdout('Cohort     |  N | Min   | Med   | Mean  | Max   | >=0.85     | Accepted   | FloorRej | Rank  | Voice | Subst | Conv  | Inter | Orig');
-    stdout('-----------|----|-------|-------|-------|-------|------------|------------|----------|-------|-------|-------|-------|-------|------');
+    stdout(`\n=== Critic v3 Calibration Benchmark (${ORIGINAL_EDITORIAL_CRITIC_VERSION} | ${res.targetModel.provider}:${res.targetModel.model} | fixture=${fixtureHash} | rubric=${rubricHash} | scenario=${args.scenario} | lowercase=${!args.preserveCase}) ===`);
+    stdout(`Anchors: ${voiceExamples.length} human examples | Flops: ${calibrationFlops.length} | Repeats: ${res.repeatsCompleted}/${res.repeatsRequested} | Batches: ${res.batchesCompleted}/${res.batchesTotal} | Tokens: in=${res.tokens.input} out=${res.tokens.output}\n`);
+    stdout('Cohort     |  N | PreBlk | Min   | Med   | Mean  | Max   | >=0.85     | Accepted   | FloorRej | Rank  | Voice | Subst | Conv  | Inter | Orig');
+    stdout('-----------|----|--------|-------|-------|-------|-------|------------|------------|----------|-------|-------|-------|-------|-------|------');
     for (const s of res.summaries) {
       const rankStr = s.meanBreakoutRank !== null && Number.isFinite(s.meanBreakoutRank) ? s.meanBreakoutRank.toFixed(3) : '  -  ';
       stdout(
-        `${s.cohort.padEnd(10)} | ${String(s.n).padStart(2)} | ${s.min.toFixed(3)} | ${s.median.toFixed(3)} | ${s.mean.toFixed(3)} | ${s.max.toFixed(3)} | ${String(s.ge085Count).padStart(2)}/${String(s.n).padEnd(2)} (${(s.ge085Rate * 100).toFixed(0).padStart(3)}%) | ${String(s.acceptedCount).padStart(2)}/${String(s.n).padEnd(2)} (${(s.acceptedRate * 100).toFixed(0).padStart(3)}%) | ${String(s.rejectedByFloorCount).padStart(8)} | ${rankStr} | ${s.meanVoice.toFixed(3)} | ${s.meanSubstance.toFixed(3)} | ${s.meanConviction.toFixed(3)} | ${s.meanInterest.toFixed(3)} | ${s.meanOriginality.toFixed(3)}`,
+        `${s.cohort.padEnd(10)} | ${String(s.n).padStart(2)} | ${String(s.preflightBlockedCount).padStart(6)} | ${s.min.toFixed(3)} | ${s.median.toFixed(3)} | ${s.mean.toFixed(3)} | ${s.max.toFixed(3)} | ${String(s.ge085Count).padStart(2)}/${String(s.n).padEnd(2)} (${(s.ge085Rate * 100).toFixed(0).padStart(3)}%) | ${String(s.acceptedCount).padStart(2)}/${String(s.n).padEnd(2)} (${(s.acceptedRate * 100).toFixed(0).padStart(3)}%) | ${String(s.rejectedByFloorCount).padStart(8)} | ${rankStr} | ${s.meanVoice.toFixed(3)} | ${s.meanSubstance.toFixed(3)} | ${s.meanConviction.toFixed(3)} | ${s.meanInterest.toFixed(3)} | ${s.meanOriginality.toFixed(3)}`,
       );
     }
 
@@ -749,19 +830,20 @@ export async function runCalibrateCriticCli(
       for (const err of res.batchErrors) stdout(`- ${err}`);
     }
 
-    if (res.misclassified.length === 0) {
-      stdout('\nMisclassified / Edge items: NONE (clean separation!)');
-    } else {
-      stdout(`\nMisclassified / Edge items (${res.misclassified.length}):`);
-      for (const item of res.misclassified) {
-        const rank = Number.isFinite(item.breakoutRank) ? item.breakoutRank.toFixed(3) : '-Inf';
-        const blockers = [...new Set([...item.hardBlockers, ...item.deterministicBlockers])];
-        stdout(
-          `- [${item.cohort}] ${item.id} | ed=${item.editorialScore.toFixed(3)} rank=${rank} v=${item.voice.toFixed(2)} s=${item.substance.toFixed(2)} c=${item.conviction.toFixed(2)} acc=${item.accepted} blockers=[${blockers.join(',')}] diag=[${item.diagnosticCodes.join(',')}]`,
-        );
-        stdout(`    text: ${JSON.stringify(item.content)}`);
-        stdout(`    note: ${item.explanation}`);
-      }
+    const header = formatMisclassifiedHeader({
+      outcomeCount: res.outcomeCount,
+      misclassifiedCount: res.misclassified.length,
+      batchErrorsCount: res.batchErrors.length,
+    });
+    stdout(`\n${header}`);
+    for (const item of res.misclassified) {
+      const rank = Number.isFinite(item.breakoutRank) ? item.breakoutRank.toFixed(3) : '-Inf';
+      const blockers = [...new Set([...item.hardBlockers, ...item.deterministicBlockers])];
+      stdout(
+        `- [${item.cohort}] ${item.id} | ed=${item.editorialScore.toFixed(3)} rank=${rank} v=${item.voice.toFixed(2)} s=${item.substance.toFixed(2)} c=${item.conviction.toFixed(2)} acc=${item.accepted} blockers=[${blockers.join(',')}] diag=[${item.diagnosticCodes.join(',')}]`,
+      );
+      stdout(`    text: ${JSON.stringify(item.content)}`);
+      stdout(`    note: ${item.explanation}`);
     }
   }
   return report;
