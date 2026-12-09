@@ -249,6 +249,29 @@ describe('full retained public-history retrieval', () => {
     expect(slim.comparators.length).toBeLessThanOrEqual(8);
     expect(slim.comparators.filter(p => p.reuseEligible).every(p => p.content === context.comparators.find(c => c.tweetId === p.tweetId)!.content)).toBe(true);
     expect(slim.comparators.filter(p => !p.reuseEligible).every(p => p.content.length <= 140)).toBe(true);
+    const queuedTweet = tweet('queued-nuclear-take', 1, {
+      status: 'queued',
+      postedAt: null,
+      xTweetId: null,
+      content: 'build nuclear plants directly beside clusters.',
+    });
+    const nuclearTopicOld = tweet('old-nuclear-take', 14, {
+      content: 'nuclear power interconnection queues bottleneck sovereign training.',
+    });
+    const fillerRecent = Array.from({ length: 12 }, (_, idx) => tweet(`recent-filler-${idx}`, idx, {
+      postedAt: new Date(now - (idx + 1) * 3_600_000).toISOString(),
+      content: `unrelated startup hiring note number ${idx} on software.`,
+    }));
+    const relCtx = buildOriginalRepetitionContext({
+      tweets: [queuedTweet, nuclearTopicOld, ...fillerRecent],
+      performance: [],
+      query: 'nuclear interconnection clusters',
+      now,
+    });
+    const relSlim = slimWriterRepetitionContext(relCtx, { query: 'nuclear interconnection clusters' });
+    expect(relSlim.comparators.length).toBeLessThanOrEqual(8);
+    expect(relSlim.comparators.map(p => p.tweetId)).toContain('queued-nuclear-take');
+    expect(relSlim.comparators.map(p => p.tweetId)).toContain('old-nuclear-take');
     const { proof, issue } = assessOriginalRepetition({ context, content: 'A separate fresh thought for proof binding.',
       assessment: { verdict: 'fresh', matchedTweetIds: [], explanation: 'A different judgment.' } });
     expect(issue).toBeNull();

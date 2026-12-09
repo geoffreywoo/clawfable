@@ -331,6 +331,15 @@ export function buildOriginalEditorialContext(input: {
     ...(input.contrastiveRegister && (context.acceptedEdits || []).filter(edit => edit.topic?.toLowerCase() === topic).length < 2
       ? { contrastiveRegister: input.contrastiveRegister } : {}),
   };
+  const popUnpinnedComparator = (target: OriginalRepetitionContext) => {
+    for (let index = target.comparators.length - 1; index >= 0; index -= 1) {
+      if (target.comparators[index].tweetId === input.priorWinningPostId) continue;
+      target.comparators.splice(index, 1);
+      target.history.omittedComparatorCount += 1;
+      return true;
+    }
+    return false;
+  };
   if (input.repetitionHistory) {
     // Owner guidance and facts keep their existing budget priority. Trim whole
     // history rows rather than lose explicit coaching or stop generation. The
@@ -338,13 +347,11 @@ export function buildOriginalEditorialContext(input: {
     const history = structuredClone(input.repetitionHistory);
     const protectedCount = Math.min(4, history.comparators.filter(post => post.reuseEligible).length);
     while (history.comparators.length > protectedCount && modelCharacters({ ...context, repetitionHistory: history }) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) {
-      history.comparators.pop();
-      history.history.omittedComparatorCount += 1;
+      if (!popUnpinnedComparator(history)) break;
     }
     // Never evict owner voice examples to fit repetition history; trim excess comparators instead.
     while (history.comparators.length > 0 && modelCharacters({ ...context, repetitionHistory: history }) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) {
-      history.comparators.pop();
-      history.history.omittedComparatorCount += 1;
+      if (!popUnpinnedComparator(history)) break;
     }
     if (modelCharacters({ ...context, repetitionHistory: history }) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
       context.repetitionHistory = history;
@@ -356,7 +363,7 @@ export function buildOriginalEditorialContext(input: {
     if (next.repetitionHistory) {
       next.repetitionHistory = structuredClone(next.repetitionHistory);
       while (next.repetitionHistory.comparators.length > 4 && modelCharacters(next) > ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) {
-        next.repetitionHistory.comparators.pop(); next.repetitionHistory.history.omittedComparatorCount++;
+        if (!popUnpinnedComparator(next.repetitionHistory)) break;
       }
     }
     if (modelCharacters(next) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) Object.assign(context, next);

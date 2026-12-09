@@ -306,8 +306,8 @@ describe('continuous original editorial decision', () => {
       expect(check(draft, [], steering).draft.rejectionCodes).toContain('generic_product_wishlist');
     }
     expect(check(draft, [], 'give me more wishlist posts').draft.rejectionCodes).not.toContain('generic_product_wishlist');
-    expect(check('cheap tokens tax attention.', ['rent is due.', 'walk home together.']).draft.diagnosticCodes).not.toContain('shape_repeat');
-    const repeated = check('cheap tokens tax attention.', ['rent is due.', 'walk home together.', 'winter is early.', 'sell the desk.']);
+    expect(check('cheap tokens tax attention.', ['rent is due.', 'walk home together.', 'winter is early.', 'sell the desk.']).draft.diagnosticCodes).not.toContain('shape_repeat');
+    const repeated = check('who pays the rent?', ['who owns the rack?', 'who sets the price?']);
     expect(repeated.draft.diagnosticCodes).toContain('shape_repeat');
     expect(repeated.draft.rejectionCodes).not.toContain('shape_repeat');
     expect(originalEditorialPreflightBlockers(['shape_repeat', 'generic_product_wishlist'])).toEqual(['owner_restriction']);
@@ -537,9 +537,9 @@ it('persists fitted probabilities on the winning draft while leaving the voice, 
   expect(winner.scoreProvenance).toEqual(evaluations[0].draft.scoreProvenance);
   const { calibration, judge, localPrior, globalPrior } = winner.scoreProvenance!;
   expect(calibration!.calibrationWeight).toBe(CALIBRATED_OUTCOME_WEIGHT);
-  const judgeWeight = 1 - CALIBRATED_OUTCOME_WEIGHT - winner.localPriorWeight! - winner.globalPriorWeight!;
+  const judgeWeight = 1 - CALIBRATED_OUTCOME_WEIGHT - winner.globalPriorWeight!;
   expect(winner.rewardPrediction).toBeCloseTo(calibration!.calibratedScore * CALIBRATED_OUTCOME_WEIGHT
-    + judge * judgeWeight + localPrior * winner.localPriorWeight! + globalPrior * winner.globalPriorWeight!);
+    + judge * judgeWeight + globalPrior * winner.globalPriorWeight! + (localPrior - .5) * winner.localPriorWeight!);
   expect(winner.rewardPrediction).toBe(winner.predictedEngagementScore);
   expect(evaluations.slice(1).map(r => r.draft.status)).toEqual(['rejected', 'rejected']);
 });
@@ -604,4 +604,84 @@ it('accepts google gemini-4-carbon as tournament writer and critic on editorial 
     await expect(qualifyContinuousOriginalDrafts({ input: selfJudge.input, evaluations: selfJudge.evaluations, calls: [] }))
       .rejects.toThrow('copy_judgment_failed');
   } finally { vi.unstubAllEnvs(); }
+});
+
+it('applies localPrior as additive lift around judge and keeps tournament rawBreakout aligned with penalized judge', async () => {
+  const runWith = async (overrides: {
+    topicOutcomeLearning?: any;
+    banditPolicy?: any;
+    multiProvider?: boolean;
+  } = {}) => {
+    const f = fixture([.86, .86, .86]);
+    f.evaluations[0].draft.takeMode = 'named_conviction';
+    f.evaluations[0].idea.takeMode = 'named_conviction';
+    f.evaluations[1].draft.content = 'put a meter on the quiet dinner.\nevery bill shrinks after that.';
+    f.evaluations[1].draft.generationProvider = overrides.multiProvider ? 'anthropic' : 'openai';
+    f.evaluations[1].draft.generationModel = overrides.multiProvider ? 'claude-fable-5' : 'gpt-6-astra';
+    if (overrides.topicOutcomeLearning !== undefined) {
+      f.evaluations.forEach(ev => {
+        ev.brief = { ...ev.brief, topicOutcomeLearning: overrides.topicOutcomeLearning };
+      });
+    }
+    if (overrides.banditPolicy !== undefined) {
+      f.input.style = { ...f.input.style, banditPolicy: overrides.banditPolicy } as any;
+    }
+    if (overrides.multiProvider) {
+      vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+      vi.stubEnv('OPENAI_API_KEY', 'oai');
+      vi.stubEnv('ANTHROPIC_API_KEY', 'ant');
+      vi.stubEnv('GEMINI_API_KEY', 'gem');
+      f.input.originalModelCall = async (_stage, options) => {
+        const ids = JSON.parse(options.prompt!).candidates.map((row: { id: string }) => row.id);
+        return {
+          provider: 'google',
+          model: 'gemini-4-carbon',
+          stopReason: 'stop',
+          text: JSON.stringify({ assessments: ids.map((id: string) => ({ id, assessment: f.assessments[Number(id.slice(-1))] })) }),
+        };
+      };
+    }
+    try {
+      return await qualifyContinuousOriginalDrafts({ input: { ...f.input, includeTournamentReserves: true }, evaluations: f.evaluations, calls: [] });
+    } finally {
+      if (overrides.multiProvider) vi.unstubAllEnvs();
+    }
+  };
+
+  const cold = await runWith();
+  const coldTop = cold.find(r => r.draftCandidateId === 'draft-0')!;
+  const winningTopic = {
+    version: 'editorial-topic-outcome-1', id: 'topic-win', topic: 'health', topicKey: 'health',
+    sampleCount: 6, baselinePostCount: 30, baselineEngagement: 1, observedEngagement: 2.2,
+    breakoutRate: .35, humanPosts: 2, smoothedEngagement: 1.6, confidence: .85, adjustment: .22,
+    evidenceIds: ['e1'], xTweetIds: ['x1'], latestMeasuredAt: '2026-12-08T00:00:00Z',
+  };
+  const winningBandit = {
+    formatArms: [{ arm: 'short_punch', outcomePulls: 8, meanReward: .80 }],
+    postureArms: [{ arm: 'named_conviction', outcomePulls: 8, meanReward: .80 }],
+    hookArms: [], toneArms: [], structureArms: [],
+  };
+  const [provenWinner] = await runWith({ topicOutcomeLearning: winningTopic, banditPolicy: winningBandit });
+  expect(provenWinner.draftCandidateId).toBe('draft-0');
+  expect(provenWinner.rewardPrediction).toBeGreaterThan(coldTop.rewardPrediction);
+
+  const suppressed = await runWith({
+    topicOutcomeLearning: { ...winningTopic, adjustment: 0, positiveBoostSuppressed: 'recently_committed' },
+  });
+  const suppressedTop = suppressed.find(r => r.draftCandidateId === 'draft-0')!;
+  expect(suppressedTop.scoreProvenance.localPrior).toBe(.5);
+  expect(suppressedTop.rewardPrediction).toBeCloseTo(coldTop.rewardPrediction, 10);
+
+  const losing = await runWith({
+    topicOutcomeLearning: { ...winningTopic, adjustment: -.20, breakoutRate: 0 },
+  });
+  const losingTop = losing.find(r => r.draftCandidateId === 'draft-0')!;
+  expect(losingTop.rewardPrediction).toBeLessThan(coldTop.rewardPrediction);
+
+  const blindPool = await runWith({ multiProvider: true });
+  const prescriptiveEntry = blindPool.find(r => r.draftCandidateId === 'draft-1')!;
+  const winner = selectContinuousTournamentWinner(blindPool)!;
+  const contenders = winner.assessmentReceipt!.tournamentComparison!.contenders;
+  const prescriptiveContender = contenders.find(c => c.draftId === 'draft-1')!;
+  expect(prescriptiveContender.rawBreakout).toBeCloseTo(prescriptiveEntry.scoreProvenance.judge, 10);
 });

@@ -524,6 +524,10 @@ describe('manual style mirroring & geoffreywoo.com blog writing guide', () => {
     const styleRuleEmDashesOnly = emDashesOnly.find((rule) => rule.id === 'learned:manual-style-fingerprint')?.text || '';
     expect(styleRuleEmDashesOnly).toContain('avoid em-dashes');
     expect(styleRuleEmDashesOnly).not.toContain('avoid hashtags');
+    expect(styleRuleEmDashesOnly).toContain('under 200 chars');
+    expect(styleRuleEmDashesOnly).not.toContain('—');
+    expect(styleRuleHashtagsOnly).toContain('under 200 chars');
+    expect(styleRuleHashtagsOnly).not.toContain('—');
 
     const guideRule = hashtagsOnly.find((rule) => rule.id === 'learned:blog-writing-guide')?.text || '';
     expect(guideRule).toContain('7 essays');

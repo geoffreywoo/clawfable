@@ -40,8 +40,6 @@ it('recognizes saturation in five originals and tests each boilerplate flag inde
 });
 
 it.each([
-  ['cheap tokens tax attention.', 4],
-  ['the transformer costs more to move across the street than it does to run.', 4],
   ["i'd pay for a quieter pager.", 2], ['i bet the doors stay open.', 2],
   ['the paper reports a difference.', 2], ['power: pipes and pumps.', 2],
   ['unless the buyer walks away.', 2], ['who pays the rent?', 2],
@@ -51,6 +49,15 @@ it.each([
   const history = Array(Number(limit)).fill(previous);
   expect(assessRollingShapeDiversity(String(draft), history.slice(1)).diagnosticCodes).toEqual([]);
   expect(assessRollingShapeDiversity(String(draft), history).diagnosticCodes).toEqual(['shape_repeat']);
+});
+
+it('never marks declarative_thesis or short_punch as saturated or shape_repeat', () => {
+  const shortHistory = Array(5).fill('cheap tokens tax attention.');
+  const declHistory = Array(5).fill('the transformer costs more to move across the street than it does to run.');
+  expect(assessRollingShapeDiversity('cheap tokens tax attention.', shortHistory).diagnosticCodes).toEqual([]);
+  expect(assessRollingShapeDiversity('the transformer costs more to move across the street than it does to run.', declHistory).diagnosticCodes).toEqual([]);
+  expect(getSaturatedShapes(shortHistory)).toEqual([]);
+  expect(getSaturatedShapes(declHistory)).toEqual([]);
 });
 
 it.each(['the united states has tariffs.', 'insurance claims take time.', 'earnings reports are due.',
@@ -75,6 +82,13 @@ it('identifies prescriptive drafts, line shapes, two-beat saturation, and satura
   expect(isPrescriptiveDraft('i want an ai pager.\nmostly so meetings end on time.')).toBe(true);
   expect(isPrescriptiveDraft('put the meter on the desk.\nevery bill shrinks after that.')).toBe(true);
   expect(isPrescriptiveDraft('labs hate the benchmark. i want to see the real invoice.')).toBe(true);
+  expect(isPrescriptiveDraft('ai founders: build for someone doing the job for the first time.')).toBe(true);
+  expect(isPrescriptiveDraft('mineral startups: show me the customer.')).toBe(true);
+  expect(isPrescriptiveDraft('cheaper homework help is too small a goal.\n\nbuild a whole curriculum.')).toBe(true);
+  expect(isPrescriptiveDraft('labs hate the benchmark, i want to see the invoice.')).toBe(true);
+  expect(isPrescriptiveDraft("don't bet against the power grid.")).toBe(false);
+  expect(isPrescriptiveDraft('ship the robot, then raise.')).toBe(false);
+  expect(isPrescriptiveDraft("i'd rather pay for power capacity now.")).toBe(false);
   expect(isPrescriptiveDraft('cheap tokens tax attention.')).toBe(false);
   expect(classifyDraftShapeSignature('cheap tokens tax attention.').lineShape).toBe('one_liner');
   expect(classifyDraftShapeSignature('line one.\nline two.').lineShape).toBe('two_beat');

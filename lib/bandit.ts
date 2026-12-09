@@ -154,9 +154,9 @@ const POSTURES = ['civilizational_bet', 'status_takedown', 'one_liner', 'dinner_
 function observedPosture(row: { posture?: string; styleMode?: string; content?: string; format?: string } | undefined) {
   if (!row) return undefined;
   if (row.styleMode === 'shitpoast') return 'high_voltage_shitpoast';
-  if (row.posture && POSTURES.includes(row.posture)) return row.posture;
   const text = row.content?.trim() || '';
   if (text && isPrescriptiveDraft(text)) return 'personal_wishlist';
+  if (row.posture && POSTURES.includes(row.posture)) return row.posture;
   if (row.format === 'question' || text.endsWith('?')) return 'question';
   if (text && text.length < 140 && !text.includes('\n')) return 'one_liner';
   return undefined;

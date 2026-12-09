@@ -6,9 +6,11 @@ export type DraftOpeningClass = 'first_person_wishlist' | 'first_person_bet' | '
 export type DraftLineShape = 'one_liner' | 'single_paragraph' | 'two_beat' | 'multi_beat';
 
 export const PRODUCT_WISHLIST_TEMPLATE = /\b(?:product idea\s*:|product i(?:['’]d| would) like\s*:|my dream product\s*:|feature request for\b|i want an? ai\b|i(?:['’]d|\s+would)\s+(?:(?:happily\s+|gladly\s+|easily\s+)?pay\s+(?:[^.!?\n]{0,28}?\s+)?for\s+(?:[\w-]+\s+){0,5}(?:agent|app|product|tool|platform|bot|queue|pager|desk|feature|dashboard|software|subscription|api|model|assistant|service|workflow|alarm|clipboard|tracker|copilot)s?\b|include\s+(?:an?\s+(?:manual|override|feature|mode|button|dashboard|toggle)|[^.!?\n]{0,40}\s+(?:feature|mode|override|dashboard|widget|in\s+(?:an?|the|my)\s+(?:ai\s+)?(?:app|product|tool|agent|platform|stack|build|roadmap))))\b|i wish someone would build\b|someone (?:should|needs to) build\b)/i;
-const preferenceOpening = /^(?:i\s+(?:want|wish|don['’]t\s+want|just\s+want)|i(?:['’]d| would)\s+(?:like|love|give|rather|prefer))\b/i;
-const midPrescriptiveClause = /(?:^|\n|[.!?]\s+)(?:i\s+(?:want|wish|don['’]t\s+want)|i(?:['’]d| would)\s+(?:like|give|prefer))\b/i;
+const preferenceOpening = /^(?:i\s+(?:want|wish|don['’]t\s+want|just\s+want)|i(?:['’]d| would)\s+(?:like|love|give|prefer))\b/i;
+const midPrescriptiveClause = /(?:^|\n|[.!?,]\s+)(?:i\s+(?:want|wish|don['’]t\s+want|just\s+want)|i(?:['’]d| would)\s+(?:like|love|give|prefer))\b/i;
 const imperativePrescriptionOpening = /^(?:put|build|give|make|add|ship|stop|start|don['’]t|let['’]s|show|keep|charge|force|require|ban)\b/i;
+const imperativeLineStart = /(?:^|\n)\s*(?:put|build|give|make|add|ship|stop|start|don['’]t|let['’]s|show|keep|charge|force|require|ban)\b/i;
+const vocativeColonImperative = /(?:^|\n)[^\S\n]*[^.!?\n:]{1,60}:\s*(?:put|build|give|make|add|ship|stop|start|don['’]t|let['’]s|show|keep|charge|force|require|ban)\b/i;
 const attributedSays = /(?:@\w{1,15}|\b(?:the\s+)?(?:company|report|filing|paper|openai|anthropic|nvidia|google|meta|apple|microsoft|amazon|aws|tesla))\s+(?:says|claims|reports|states)\b/i;
 function openingClass(text: string): DraftOpeningClass {
   if (PRODUCT_WISHLIST_TEMPLATE.exec(text)?.index === 0
@@ -33,11 +35,16 @@ function classifyLineShape(text: string): DraftLineShape {
 export function isPrescriptiveDraft(content: string): boolean {
   const text = content.trim();
   const opening = openingClass(text);
-  return opening === 'first_person_wishlist'
+  if (opening === 'first_person_wishlist'
     || opening === 'first_person_preference'
-    || opening === 'imperative_prescription'
     || PRODUCT_WISHLIST_TEMPLATE.test(text)
-    || midPrescriptiveClause.test(text);
+    || midPrescriptiveClause.test(text)
+    || vocativeColonImperative.test(text)) {
+    return true;
+  }
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const multiBeat = lines.length >= 2 || /[.!?]\s+\S/.test(text);
+  return multiBeat && (opening === 'imperative_prescription' || imperativeLineStart.test(text));
 }
 
 export function classifyDraftShapeSignature(content: string) {
@@ -66,8 +73,8 @@ export function getSaturatedShapes(recentContents: string[]): string[] {
     openingCounts.set(shape.openingClass, (openingCounts.get(shape.openingClass) || 0) + 1);
   }
   for (const [opening, count] of openingCounts) {
-    const saturationFloor = opening === 'first_person_wishlist' ? 1
-      : opening === 'declarative_thesis' || opening === 'short_punch' ? 3 : 2;
+    if (opening === 'declarative_thesis' || opening === 'short_punch') continue;
+    const saturationFloor = opening === 'first_person_wishlist' ? 1 : 2;
     if (count >= saturationFloor) saturated.add(opening);
   }
   if (recentShapes.filter(shape => shape.lineShape === 'two_beat').length >= 3) saturated.add('two_beat');
@@ -79,7 +86,6 @@ export function getSaturatedShapes(recentContents: string[]): string[] {
 export function assessRollingShapeDiversity(content: string, recentContents: string[]) {
   const shape = classifyDraftShapeSignature(content);
   const recentShapes = recentContents.slice(0, 5).map(classifyDraftShapeSignature);
-  const openingLimit = shape.openingClass === 'declarative_thesis' || shape.openingClass === 'short_punch' ? 4 : 2;
   const diagnosticCodes: string[] = [];
   if (shape.hasNotXPivot && recentShapes.some(prior => prior.hasNotXPivot)) {
     diagnosticCodes.push('shape_repeat_not_x_pivot');
@@ -87,7 +93,9 @@ export function assessRollingShapeDiversity(content: string, recentContents: str
   if (shape.hasAttributedSaysBoilerplate && recentShapes.some(prior => prior.hasAttributedSaysBoilerplate)) {
     diagnosticCodes.push('shape_repeat_attributed_says');
   }
-  const openingRepeated = recentShapes.filter(prior => prior.openingClass === shape.openingClass).length >= openingLimit;
+  const openingRepeated = shape.openingClass !== 'declarative_thesis'
+    && shape.openingClass !== 'short_punch'
+    && recentShapes.filter(prior => prior.openingClass === shape.openingClass).length >= 2;
   const twoBeatRepeated = shape.lineShape === 'two_beat'
     && recentShapes.filter(prior => prior.lineShape === 'two_beat').length >= 3;
   if (openingRepeated || twoBeatRepeated) {

@@ -127,12 +127,57 @@ export function compactOriginalRepetitionContext(context: OriginalRepetitionCont
   };
 }
 
-/** Slimmed writer/ideation projection: preserves up to 4 reuseEligible winners and truncates other priors to 8 total. */
-export function slimWriterRepetitionContext(context: OriginalRepetitionContext) {
-  const winners = context.comparators.filter(post => post.reuseEligible).slice(0, 4);
-  const winnerIds = new Set(winners.map(post => post.tweetId));
-  const others = context.comparators.filter(post => !winnerIds.has(post.tweetId)).slice(0, Math.max(0, 8 - winners.length));
-  const selected = [...winners, ...others];
+/** Slimmed writer/ideation projection: preserves pinned winner, queued takes, up to 2 reuseEligible winners, and topic-relevant priors up to 8 total. */
+export function slimWriterRepetitionContext(
+  context: OriginalRepetitionContext,
+  options: { query?: string; priorWinningPostId?: string | null } = {},
+) {
+  const comparators = context.comparators;
+  const selected: OriginalRepetitionComparator[] = [];
+  const seen = new Set<string>();
+  const add = (post: OriginalRepetitionComparator | undefined) => {
+    if (!post || seen.has(post.tweetId) || selected.length >= 8) return false;
+    seen.add(post.tweetId);
+    selected.push(post);
+    return true;
+  };
+  if (options.priorWinningPostId) {
+    add(comparators.find(post => post.tweetId === options.priorWinningPostId));
+  }
+  let addedQueued = 0;
+  for (const post of comparators) {
+    if (addedQueued >= 2) break;
+    if (post.status === 'queued' && add(post)) addedQueued += 1;
+  }
+  for (const post of comparators) {
+    if (selected.filter(item => item.reuseEligible).length >= 4) break;
+    if (post.reuseEligible) add(post);
+  }
+  const queryTerms = new Set(options.query?.trim() ? significantResearchTokens(options.query) : []);
+  let relevantAdded = 0;
+  if (queryTerms.size > 0) {
+    const scored = comparators
+      .map((post, index) => {
+        const docTerms = new Set(significantResearchTokens(post.content));
+        let overlap = 0;
+        for (const term of queryTerms) if (docTerms.has(term)) overlap += 1;
+        return { post, overlap, index };
+      })
+      .filter(item => !seen.has(item.post.tweetId) && item.overlap > 0)
+      .sort((a, b) => b.overlap - a.overlap || a.index - b.index);
+    for (const item of scored) {
+      if (relevantAdded >= 4 || !add(item.post)) continue;
+      relevantAdded += 1;
+    }
+  } else {
+    for (const post of comparators.slice(RECENT_PUBLISHED_COMPARATOR_LIMIT)) {
+      if (relevantAdded >= 4) break;
+      if (add(post)) relevantAdded += 1;
+    }
+  }
+  for (const post of comparators) {
+    add(post);
+  }
   const truncateSnippet = (content: string) => content.length > 140 ? `${content.slice(0, 137)}...` : content;
   return {
     version: context.version,
@@ -141,7 +186,7 @@ export function slimWriterRepetitionContext(context: OriginalRepetitionContext) 
     history: { viralLikesThreshold: context.history.viralLikesThreshold, originalCount: context.history.originalCount,
       queuedCount: context.history.queuedCount, deletedCount: context.history.deletedCount,
       omittedOversizePosts: context.history.omittedOversizePosts,
-      omittedComparatorCount: context.history.omittedComparatorCount + Math.max(0, context.comparators.length - selected.length) },
+      omittedComparatorCount: context.history.omittedComparatorCount + Math.max(0, comparators.length - selected.length) },
     comparators: selected.map(post => ({ tweetId: post.tweetId,
       content: post.reuseEligible ? post.content : truncateSnippet(post.content),
       status: post.status, postedAt: post.postedAt,

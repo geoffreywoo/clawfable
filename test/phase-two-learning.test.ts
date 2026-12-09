@@ -81,6 +81,46 @@ describe('human-relative spread and breakout learning', () => {
       expect(policy(13)).toEqual(arms);
       expect(policy(14).map(a => a.thompsonScore)).not.toEqual(arms.map(a => a.thompsonScore));
       expect(policy(13, [history[29].xTweetId]).find(a => a.arm === breakout.arm)!.meanReward).toBeLessThan(breakout.meanReward);
+
+      const cleanConvictionHistory = [
+        ...history,
+        ...Array.from({ length: 4 }, (_, i) => bot(500 + i, 120, {
+          posture: 'named_conviction',
+          content: 'inference costs will squeeze seat-based software.',
+        })),
+      ];
+      const pollutedHistory = [
+        ...cleanConvictionHistory,
+        ...Array.from({ length: 4 }, (_, i) => bot(400 + i, 5, {
+          posture: 'named_conviction',
+          content: 'i want an ai that schedules my dentist appointments.',
+        })),
+      ];
+      const cleanArms = buildBanditPolicy({
+        performanceHistory: cleanConvictionHistory,
+        allTweets: [],
+        feedback: [],
+        signals: [],
+        allowedFormats: [],
+        candidateTopics: [],
+        seed: 13,
+      }).postureArms!;
+      const routedArms = buildBanditPolicy({
+        performanceHistory: pollutedHistory,
+        allTweets: [],
+        feedback: [],
+        signals: [],
+        allowedFormats: [],
+        candidateTopics: [],
+        seed: 13,
+      }).postureArms!;
+      const wishlistArm = routedArms.find(a => a.arm === 'personal_wishlist')!;
+      const convictionArm = routedArms.find(a => a.arm === 'named_conviction')!;
+      const cleanConvictionArm = cleanArms.find(a => a.arm === 'named_conviction')!;
+      expect(wishlistArm.outcomePulls).toBeGreaterThan(3);
+      expect(convictionArm.outcomePulls).toBeCloseTo(cleanConvictionArm.outcomePulls, 10);
+      expect(convictionArm.meanReward).toBeCloseTo(cleanConvictionArm.meanReward, 10);
+      expect(convictionArm.meanReward).toBeGreaterThan(wishlistArm.meanReward);
     } finally { vi.useRealTimers(); }
   });
 

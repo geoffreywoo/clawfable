@@ -22,8 +22,8 @@ export function textCalibratorSignals(content: string, posture?: string | null) 
   const text = content.trim();
   const shape = classifyDraftShapeSignature(text);
   const hedgedOpener = isPrescriptiveDraft(text);
-  const boldPosture = posture ? boldPostures.has(posture)
-    : ['short_punch', 'first_person_bet', 'conditional_either'].includes(shape.openingClass);
+  const boldPosture = !hedgedOpener && (posture ? boldPostures.has(posture)
+    : ['short_punch', 'first_person_bet', 'conditional_either'].includes(shape.openingClass));
   return { boldPosture, hedgedOpener, hasConcreteStake: stake.test(text) };
 }
 

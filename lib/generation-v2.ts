@@ -1,7 +1,7 @@
 import { effectiveExplorationRate } from './content-style';
 import { seededBanditRandom } from './bandit-sampling';
 import type { EditorialSteeringGuidance } from './editorial-steering';
-import { assessRollingShapeDiversity, PRODUCT_WISHLIST_TEMPLATE, recentOriginalShapeContents } from './shape-signature';
+import { assessRollingShapeDiversity, isPrescriptiveDraft, PRODUCT_WISHLIST_TEMPLATE, recentOriginalShapeContents } from './shape-signature';
 import { contextForOriginalMode, originalAuthorIdentity, MIN_ORIGINAL_VOICE_EXAMPLES, ORIGINAL_EDITORIAL_CONTEXT_VERSION, type OriginalEditorialContext } from './original-editorial-context';
 import { ORIGINAL_PROMPT_VERSION, originalModelContext, originalTakeMode } from './original-prompts';
 import { authoredVoiceInstruction } from './authored-voice-policy';
@@ -7339,7 +7339,11 @@ export async function qualifyOriginalDrafts(options: { evaluations: DraftEvaluat
 function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleConfig, assessment: EditorialAssessment, model?: OutcomeCalibrator) {
   const policy = style.banditPolicy;
   const tags = extractCandidateFeatureTags(entry.draft.content, { topic: entry.idea.topic });
-  const posture = entry.brief.styleMode === 'shitpoast' ? 'high_voltage_shitpoast' : entry.draft.takeMode || entry.idea.takeMode;
+  const posture = entry.brief.styleMode === 'shitpoast'
+    ? 'high_voltage_shitpoast'
+    : isPrescriptiveDraft(entry.draft.content)
+      ? 'personal_wishlist'
+      : (entry.draft.takeMode || entry.idea.takeMode);
   const arms = scoreLearnedArmPrior(policy, { ...tags, format: entry.draft.format, topic: entry.idea.topic, posture });
   const topic = entry.brief.topicOutcomeLearning;
   const localPrior = clampResearchScore(.5 + .4 * arms.prior + (topic?.adjustment || 0) * .4);
@@ -7359,7 +7363,11 @@ function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleCon
   const features = extractCalibratorFeatures({ content: entry.draft.content, posture, assessment,
     topicP90Prior: topic?.breakoutRate, armBreakoutPrior: measuredArm ? measuredArm.alpha / (measuredArm.alpha + measuredArm.beta) : undefined });
   const calibration = predictOutcomeCalibrator(model, features);
-  const empirical = clampResearchScore(judge * (1 - localPriorWeight - globalPriorWeight) + localPrior * localPriorWeight + globalPrior * globalPriorWeight);
+  const empirical = clampResearchScore(
+    judge * (1 - globalPriorWeight)
+    + globalPrior * globalPriorWeight
+    + localPriorWeight * (localPrior - .5),
+  );
   const predicted = blendCalibratedOutcome(empirical, calibration);
   const empiricalWeight = 1 - calibration.calibratedWeight;
   return { rewardPrediction: predicted, predictedEngagementScore: predicted,
@@ -7386,7 +7394,10 @@ function compareApprovedContenders<T>(entries: T[], describe: (entry: T) => Appr
   const contenders = entries.map(entry => {
     const draft = describe(entry), decision = draft.editorialDecision!;
     const critic = JSON.stringify([decision.provider, decision.model]);
-    const measures = [...criticCalibratorFeatures(decision.assessment), breakoutTakeRankScore(decision.assessment)];
+    const breakout = typeof draft.scoreProvenance?.judge === 'number' && Number.isFinite(draft.scoreProvenance.judge)
+      ? draft.scoreProvenance.judge
+      : breakoutTakeRankScore(decision.assessment);
+    const measures = [...criticCalibratorFeatures(decision.assessment), breakout];
     return { entry, draft, decision, critic, measures, editorial: decision.assessment.editorialScore, outcome: draft.rewardPrediction! };
   });
   const groups = new Map<string, typeof contenders>();
@@ -7431,7 +7442,7 @@ function compareApprovedContenders<T>(entries: T[], describe: (entry: T) => Appr
         const provenance = row.draft.scoreProvenance;
         const calibration = provenance?.calibration;
         const empiricalShare = 1 - (calibration?.calibrationWeight ?? 0);
-        const judgeShare = 1 - ((row.draft.localPriorWeight || 0) + (row.draft.globalPriorWeight || 0)) / empiricalShare;
+        const judgeShare = 1 - (row.draft.globalPriorWeight || 0) / empiricalShare;
         const empirical = (calibration?.empiricalScore ?? row.outcome) + judgeShare * (adjustedBreakout - rawBreakout);
         const features = [...adjusted.map(v => Math.max(0, Math.min(1, v))), ...(provenance?.calibratorFeatures || []).slice(adjusted.length)];
         const outcome = calibration ? blendCalibratedOutcome(empirical, predictOutcomeCalibrator(model, features)) : empirical;

@@ -116,8 +116,17 @@ describe('weekly outcome calibration', () => {
     const withinDay = vi.fn(() => uncalTrain(now + 12 * 3_600_000));
     expect(await weeklyOutcomeCalibrator(uncalibratedId, now + 12 * 3_600_000, withinDay)).toEqual(firstUncal);
     expect(withinDay).not.toHaveBeenCalled();
-    const afterDay = await weeklyOutcomeCalibrator(uncalibratedId, now + 25 * 3_600_000, () => uncalTrain(now + 25 * 3_600_000));
-    expect(afterDay.fittedAt).toBe(new Date(now + 25 * 3_600_000).toISOString());
+    expect(await weeklyOutcomeCalibrator(uncalibratedId, now + 25 * 3_600_000, () => uncalTrain(now + 25 * 3_600_000))).toMatchObject({ fittedAt: new Date(now + 25 * 3_600_000).toISOString() });
+
+    const p50OnlyId = 'p50-only-' + crypto.randomUUID();
+    const p50OnlyTrain = (time: number) => fitOutcomeCalibrator(
+      samples.slice(0, 30).map((row, idx) => ({ ...row, hitHumanP90: idx >= 26 })),
+      { fittedAt: new Date(time).toISOString() },
+    );
+    const firstP50Only = await weeklyOutcomeCalibrator(p50OnlyId, now, () => p50OnlyTrain(now));
+    expect(firstP50Only).toMatchObject({ calibrated: true, p50: { active: true }, p90: { active: false } });
+    const afterDayP50Only = await weeklyOutcomeCalibrator(p50OnlyId, now + 25 * 3_600_000, () => p50OnlyTrain(now + 25 * 3_600_000));
+    expect(afterDayP50Only.fittedAt).toBe(new Date(now + 25 * 3_600_000).toISOString());
   });
 
   it('matches mature spread to prepublication predictions, deduplicates X IDs, includes holdouts, and excludes evaluationOnly', () => {
@@ -146,9 +155,13 @@ describe('weekly outcome calibration', () => {
     expect(buildCalibratorSamples(history, tweets.map(t => ({ ...t, assessmentReceipt: { ...t.assessmentReceipt!, evaluationOnly: true } })), now)).toHaveLength(0);
     expect(buildCalibratorSamples(history, tweets.map(t => ({ ...t, assessmentReceipt: { ...t.assessmentReceipt!, contentHash: 'obsolete-copy' } })), now)).toEqual([]);
     expect(buildCalibratorSamples(history, tweets.map(t => ({ ...t, assessmentReceipt: { ...t.assessmentReceipt!, assessedAt: ago(.5) } })), now)).toEqual([]);
-    const imputed = [...saved]; imputed[0] = .5;
-    const [corrected] = buildCalibratorSamples([...base, bots[0]], [{ ...tweets[0], scoreProvenance: { calibratorFeatures: imputed } as Tweet['scoreProvenance'] }], now);
-    expect(corrected.features).toEqual(saved);
+    const staleV2 = [...saved];
+    staleV2[7] = 1; // stale v2 boldPosture
+    staleV2[9] = 0; // stale v2 hedgedOpener for "i want an ai that checks my lease."
+    const [recomputed] = buildCalibratorSamples([...base, bots[0]], [{ ...tweets[0], scoreProvenance: { calibratorFeatures: staleV2 } as Tweet['scoreProvenance'] }], now);
+    expect(recomputed.features[5]).toBeCloseTo(.73);
+    expect(recomputed.features[7]).toBe(0);
+    expect(recomputed.features[9]).toBe(1);
     const medianTie = { ...bots[2], likes: 50 };
     expect(buildCalibratorSamples([...base, medianTie], tweets, now)).toMatchObject([{ beatHumanP50: true, hitHumanP90: false }]);
     expect(buildCalibratorSamples([...base, medianTie, { ...medianTie, checkedAt: ago(2.8), experimentHoldout: true }], tweets, now)).toHaveLength(1);

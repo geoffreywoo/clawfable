@@ -2439,7 +2439,7 @@ export async function weeklyOutcomeCalibrator(agentId: string, now: number, fit:
   const key = KEYS.agentOutcomeCalibrator(agentId);
   const fresh = (model: OutcomeCalibrator | null) => {
     if (model?.version !== OUTCOME_CALIBRATOR_VERSION || !model.fittedAt) return false;
-    const ttlMs = model.calibrated ? 7 * 86_400_000 : 86_400_000;
+    const ttlMs = (model.p50.active && model.p90.active) ? 7 * 86_400_000 : 86_400_000;
     return Date.parse(model.fittedAt) > now - ttlMs;
   };
   const previous = await kvGet<OutcomeCalibrator>(key);

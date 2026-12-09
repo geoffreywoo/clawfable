@@ -2,7 +2,7 @@ import { buildHumanBaseline, latestMatureMeasurements, reachesBreakoutPercentile
 import { editorialHash, parseEditorialAssessment } from './editorial-contract';
 import { endorsementGatedSpreadEngagement, isMaturePerformance, median, spreadPercentile } from './performance-signals';
 import { classifyDraftShapeSignature } from './shape-signature';
-import { criticCalibratorFeatures, extractCalibratorFeatures, textCalibratorSignals, validCalibratorFeatures, type CalibratorSample } from './outcome-calibrator';
+import { extractCalibratorFeatures, textCalibratorSignals, validCalibratorFeatures, type CalibratorSample } from './outcome-calibrator';
 import type { Tweet, TweetPerformance, VoiceCorpusEntry } from './types';
 
 const DAY = 86_400_000;
@@ -54,10 +54,13 @@ export function buildCalibratorSamples(history: TweetPerformance[], tweets: Twee
     if (!assessment || receipt.evaluationOnly || (receipt.contentHash && receipt.contentHash !== editorialHash(row.content))
       || (receipt.assessedAt && !(Date.parse(receipt.assessedAt) <= Date.parse(row.postedAt)))) return [];
     const saved = tweet.scoreProvenance?.calibratorFeatures;
-    const critic = criticCalibratorFeatures(assessment);
-    // The receipt is authoritative for critic scores. Keep the topic and arm inputs seen by the writer.
-    return [{ features: validCalibratorFeatures(saved) ? [...critic, ...saved.slice(critic.length)] : extractCalibratorFeatures({
-      content: row.content, posture: tweet.posture || row.posture, assessment,
+    const hasSaved = validCalibratorFeatures(saved);
+    // Keep only pre-publication topic and arm priors seen by the writer; recompute critic and text features under active v3 definitions.
+    return [{ features: extractCalibratorFeatures({
+      content: row.content,
+      posture: tweet.styleMode === 'shitpoast' ? 'high_voltage_shitpoast' : (tweet.posture || row.posture),
+      assessment,
+      ...(hasSaved ? { topicP90Prior: saved[5], armBreakoutPrior: saved[6] } : {}),
     }), beatHumanP50: spread >= baseline.p50, hitHumanP90: reachesBreakoutPercentile(spread, baseline.p90) }];
   });
 }
