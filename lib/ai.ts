@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { getAiOperationalState } from './kv-storage';
 import type { AiSpendLedger } from './ai-budget';
 import Anthropic from '@anthropic-ai/sdk';
@@ -10,7 +11,7 @@ import { AiBudgetError, reserveAiAttempt, updateAiAttempt, type AiSpendContext }
 
 export { estimateAiUsageCostUsd } from './ai-pricing';
 
-export type AiProvider = 'openai' | 'anthropic';
+export type AiProvider = 'openai' | 'anthropic' | 'google';
 export type OpenAiReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type AiTask =
   | 'source_enrichment'
@@ -132,12 +133,17 @@ const OPENAI_GPT6_CAPABILITIES = new Map<string, { reasoningEfforts: readonly Op
 const OPENAI_QUALITY_MODEL = 'gpt-5.5';
 const ANTHROPIC_FABLE_MODEL = 'claude-fable-5';
 const ANTHROPIC_QUALITY_MODEL = 'claude-sonnet-4-6';
+export const GEMINI_CARBON_MODEL = 'gemini-4-carbon';
+// Carbon consumes reasoning tokens inside maxOutputTokens, so short copy
+// budgets must leave room for thinking before writing visible output.
+const GEMINI_CARBON_MIN_OUTPUT_TOKENS = 4096;
 // Fable thinks before every answer and that thinking is billed against
 // max_tokens without being returned, so the short copy budgets callers pass
 // (600-1400) can be consumed entirely by reasoning and yield no text block.
 const ANTHROPIC_FABLE_MIN_MAX_TOKENS = 4000;
 const OPENAI_REASONING_EFFORTS = new Set<OpenAiReasoningEffort>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const OAI_ASTRA: AiModelTarget = { provider: 'openai', model: OPENAI_ASTRA_MODEL };
+const GOOGLE_CARBON: AiModelTarget = { provider: 'google', model: GEMINI_CARBON_MODEL };
 const ASTRA_UTILITY_TASKS = new Set<AiTask>(['classification', 'source_enrichment', 'default_quality']);
 const originalRouting = new AsyncLocalStorage<string>();
 export function activeAiModelPolicy(): string {
@@ -174,10 +180,30 @@ const TOURNAMENT_CHAINS: Partial<Record<AiTask, AiModelTarget[]>> = {
   default_quality: [OAI_LUNA, OAI_QUALITY, CLAUDE_QUALITY],
 };
 
-/** Capacity for distinct writer slots. A missing key never creates a phantom entrant. */
-export function resolveTournamentWriterTargets(): AiModelTarget[] {
-  return usesTournamentRouting() ? [OAI_ASTRA, CLAUDE_FABLE].filter(target =>
-    Boolean(target.provider === 'openai' ? process.env.OPENAI_API_KEY : process.env.ANTHROPIC_API_KEY)) : [];
+const TOURNAMENT_CHAINS_WITH_GOOGLE: Partial<Record<AiTask, AiModelTarget[]>> = {
+  idea_generation: [OAI_ASTRA, CLAUDE_FABLE, GOOGLE_CARBON],
+  idea_judgment: [OAI_SOL, GOOGLE_CARBON, OAI_ASTRA, CLAUDE_FABLE],
+  tweet_writing: [OAI_ASTRA, CLAUDE_FABLE, GOOGLE_CARBON],
+  copy_judgment: [CLAUDE_FABLE, GOOGLE_CARBON, OAI_ASTRA],
+  final_judgment: [CLAUDE_FABLE, GOOGLE_CARBON, OAI_ASTRA],
+};
+
+function getGeminiApiKey(): string | null {
+  return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null;
+}
+
+/** Capacity for distinct writer slots. Rotates pairs deterministically when 3 providers are configured. */
+export function resolveTournamentWriterTargets(seed?: string): AiModelTarget[] {
+  if (!usesTournamentRouting()) return [];
+  const configured = [OAI_ASTRA, CLAUDE_FABLE, GOOGLE_CARBON].filter(target => isProviderConfigured(target.provider));
+  if (configured.length <= 2) return configured;
+  const pairs: AiModelTarget[][] = [
+    [OAI_ASTRA, GOOGLE_CARBON],
+    [CLAUDE_FABLE, GOOGLE_CARBON],
+    [OAI_ASTRA, CLAUDE_FABLE],
+  ];
+  const index = seed ? createHash('sha256').update(seed).digest()[0] % pairs.length : 0;
+  return pairs[index];
 }
 
 const DEFAULT_TASK_TIMEOUT_MS: Record<AiTask, number> = {
@@ -413,6 +439,7 @@ function getOpenAiOutputTokenLimit(options: GenerateTextOptions, model: string):
 
 function isProviderConfigured(provider: AiProvider): boolean {
   if (provider === 'openai') return Boolean(process.env.OPENAI_API_KEY);
+  if (provider === 'google') return Boolean(getGeminiApiKey());
   return Boolean(process.env.ANTHROPIC_API_KEY || (IS_TEST_ENV && !usesTournamentRouting()));
 }
 
@@ -433,7 +460,12 @@ export function getModelChainForTask(
   modelStack: GenerationModelStackId = 'standard',
 ): AiModelTarget[] {
   if (usesAstraForAllTasks()) return [OAI_ASTRA];
-  if (usesTournamentRouting() && TOURNAMENT_CHAINS[task]) return [...TOURNAMENT_CHAINS[task]!];
+  if (usesTournamentRouting() && TOURNAMENT_CHAINS[task]) {
+    const chain = isProviderConfigured('google') && TOURNAMENT_CHAINS_WITH_GOOGLE[task]
+      ? TOURNAMENT_CHAINS_WITH_GOOGLE[task]!
+      : TOURNAMENT_CHAINS[task]!;
+    return [...chain];
+  }
   if (modelStack === PUBLISHING_V2_ASTRA_MODEL_STACK) {
     const utilityTask = task === 'classification' || task === 'source_enrichment' || task === 'default_quality';
     if (!utilityTask) {
@@ -642,13 +674,126 @@ async function generateWithAnthropic(
   };
 }
 
+type GeminiThinkingLevel = 'LOW' | 'MEDIUM' | 'HIGH';
+const GOOGLE_LOW_THINKING_TASKS = new Set<AiTask>([
+  'idea_generation', 'idea_judgment', 'classification', 'source_enrichment', 'default_quality',
+]);
+
+function getGeminiThinkingLevel(options: GenerateTextOptions): GeminiThinkingLevel {
+  const configured = process.env.GEMINI_THINKING_LEVEL?.trim().toUpperCase();
+  if (configured === 'LOW' || configured === 'MEDIUM' || configured === 'HIGH') return configured;
+  return options.task && GOOGLE_LOW_THINKING_TASKS.has(options.task) ? 'LOW' : 'MEDIUM';
+}
+
+async function generateWithGoogle(
+  options: GenerateTextOptions,
+  model: string,
+  signal?: AbortSignal,
+): Promise<GenerateTextResult> {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) throw new Error('GEMINI_API_KEY is not configured');
+
+  const thinkingLevel = getGeminiThinkingLevel(options);
+  const maxOutputTokens = model === GEMINI_CARBON_MODEL
+    ? Math.max(options.maxTokens, GEMINI_CARBON_MIN_OUTPUT_TOKENS)
+    : options.maxTokens;
+  const generationConfig: Record<string, unknown> = {
+    maxOutputTokens,
+    thinkingConfig: { thinkingLevel },
+  };
+  if (options.jsonSchema) {
+    generationConfig.responseMimeType = 'application/json';
+    generationConfig.responseJsonSchema = options.jsonSchema;
+  }
+
+  const request = {
+    ...(options.system?.trim() ? { systemInstruction: { parts: [{ text: options.system }] } } : {}),
+    contents: getInputMessages(options).map((message) => ({
+      role: message.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: message.content }],
+    })),
+    generationConfig,
+  };
+
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify(request),
+      ...(signal ? { signal } : {}),
+    },
+  );
+  const rawBody = await response.text();
+  let data: any = null;
+  try {
+    data = rawBody ? JSON.parse(rawBody) : null;
+  } catch {
+    data = null;
+  }
+  if (!response.ok) {
+    const message = typeof data?.error?.message === 'string' && data.error.message.trim()
+      ? data.error.message
+      : `Google Gemini API request failed with status ${response.status}`;
+    throw Object.assign(new Error(message), {
+      status: response.status,
+      error: { type: typeof data?.error?.status === 'string' ? data.error.status : `http_${response.status}` },
+    });
+  }
+
+  const candidate = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+  const parts: any[] = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+  const text = parts
+    .filter((part) => typeof part?.text === 'string' && !part.thought)
+    .map((part) => part.text)
+    .join('')
+    .trim();
+  const rawFinish = typeof candidate?.finishReason === 'string' ? candidate.finishReason.toUpperCase() : null;
+  const stopReason = rawFinish === 'STOP'
+    ? 'stop'
+    : rawFinish === 'MAX_TOKENS'
+      ? 'max_tokens'
+      : rawFinish && ['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII'].includes(rawFinish)
+        ? 'content_filter'
+        : rawFinish
+          ? rawFinish.toLowerCase()
+          : null;
+  const usage = data?.usageMetadata;
+  const inputTokens = typeof usage?.promptTokenCount === 'number' ? usage.promptTokenCount : null;
+  const candidatesTokens = typeof usage?.candidatesTokenCount === 'number' ? usage.candidatesTokenCount : null;
+  const thoughtsTokens = typeof usage?.thoughtsTokenCount === 'number' ? usage.thoughtsTokenCount : null;
+  const cachedInputTokens = typeof usage?.cachedContentTokenCount === 'number' ? usage.cachedContentTokenCount : null;
+  // Verified live: Gemini usageMetadata.candidatesTokenCount excludes thoughtsTokenCount,
+  // while both candidate and thinking tokens are billed at the output rate.
+  const outputTokens = candidatesTokens !== null
+    ? candidatesTokens + (thoughtsTokens ?? 0)
+    : null;
+
+  return {
+    text,
+    stopReason,
+    provider: 'google',
+    model,
+    providerModel: typeof data?.modelVersion === 'string' ? data.modelVersion : null,
+    reasoningEffort: thinkingLevel.toLowerCase() as OpenAiReasoningEffort,
+    cachedInputTokens,
+    reasoningTokens: thoughtsTokens,
+    inputTokens,
+    outputTokens,
+  };
+}
+
 export function hasTextGenerationProvider(): boolean {
-  return Boolean(process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY || IS_TEST_ENV);
+  return Boolean(process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY || getGeminiApiKey() || IS_TEST_ENV);
 }
 
 export function getPrimaryAiProvider(): AiProvider | null {
   if (process.env.OPENAI_API_KEY) return 'openai';
   if (process.env.ANTHROPIC_API_KEY || IS_TEST_ENV) return 'anthropic';
+  if (getGeminiApiKey()) return 'google';
   return null;
 }
 
@@ -751,7 +896,9 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
         reservation = await reserveAiAttempt({ ...options.spendContext, task: options.task }, target,
           Buffer.byteLength(JSON.stringify({ system: options.system, messages: getInputMessages(options), schema: options.jsonSchema }), 'utf8'),
           target.provider === 'openai' ? getOpenAiOutputTokenLimit(options, target.model)
-            : target.model === ANTHROPIC_FABLE_MODEL ? Math.max(options.maxTokens, ANTHROPIC_FABLE_MIN_MAX_TOKENS) : options.maxTokens);
+            : target.provider === 'google'
+              ? (target.model === GEMINI_CARBON_MODEL ? Math.max(options.maxTokens, GEMINI_CARBON_MIN_OUTPUT_TOKENS) : options.maxTokens)
+              : target.model === ANTHROPIC_FABLE_MODEL ? Math.max(options.maxTokens, ANTHROPIC_FABLE_MIN_MAX_TOKENS) : options.maxTokens);
       } catch (error) {
         // Admission failed before dispatch. A cheaper configured fallback may still fit.
         if (!usesTournamentRouting() || !(error instanceof AiBudgetError) || error.code !== 'budget_exhausted'
@@ -775,7 +922,9 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
     try {
       const generation = target.provider === 'openai'
         ? generateWithOpenAi({...options,onResponseId: async id=>{ await updateAiAttempt(reservation,{responseId:id}); await options.onResponseId?.(id); }}, target.model, abortController?.signal, responseProgress, attemptStartedAt)
-        : generateWithAnthropic(options, target.model, abortController?.signal);
+        : target.provider === 'google'
+          ? generateWithGoogle(options, target.model, abortController?.signal)
+          : generateWithAnthropic(options, target.model, abortController?.signal);
       const result = attemptTimeoutMs === null
         ? await generation
         : await withTimeout(
@@ -819,6 +968,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
         reason: error instanceof AiGenerationTimeoutError ? 'timeout' : 'provider_error',
         latencyMs: Date.now() - attemptStartedAt,
       });
+      if (definiteUnbilledRejection) paidAttempts = Math.max(0, paidAttempts - 1);
       lastError = error;
       fallbackAttempts.push({
         provider: target.provider,

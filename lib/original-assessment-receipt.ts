@@ -57,7 +57,7 @@ export function createOriginalAssessmentReceipt(candidate: ReceiptCandidate, bas
   if (!assessment && !editorialDecision) return base;
   const receipt: Receipt = {
     ...base,
-    ...(editorialDecision && (candidate.generationProvider === 'openai' || candidate.generationProvider === 'anthropic') && candidate.generationModel ? {
+    ...(editorialDecision && (candidate.generationProvider === 'openai' || candidate.generationProvider === 'anthropic' || candidate.generationProvider === 'google') && candidate.generationModel ? {
       generationProvider: candidate.generationProvider, generationModel: candidate.generationModel,
       judgeProvider: editorialDecision.provider, judgeModel: editorialDecision.model,
     } : {}),

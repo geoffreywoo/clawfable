@@ -35,7 +35,7 @@ export interface OriginalEditorialDecision {
   contextHash: string;
   assessmentHash: string;
   requestKey: string;
-  provider: 'openai' | 'anthropic';
+  provider: 'openai' | 'anthropic' | 'google';
   model: string;
   policyVersion: string;
   criticVersion: string;
@@ -51,7 +51,7 @@ export function isCurrentOriginalEditorialDecision(value: unknown): value is Ori
     && decision.threshold === ORIGINAL_EDITORIAL_QUALITY_THRESHOLD
     && /^[a-f0-9]{64}$/.test(decision.contextHash || '')
     && /^[a-f0-9]{64}$/.test(decision.requestKey || '')
-    && ['openai', 'anthropic'].includes(decision.provider) && typeof decision.model === 'string' && decision.model.trim()
+    && ['openai', 'anthropic', 'google'].includes(decision.provider) && typeof decision.model === 'string' && decision.model.trim()
     && parseEditorialAssessment(decision.assessment)
     && Number.isFinite(breakoutTakeRankScore(decision.assessment))
     && (!decision.repetition || isValidOriginalRepetitionProof(decision.repetition))

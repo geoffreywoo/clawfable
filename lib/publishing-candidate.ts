@@ -29,13 +29,13 @@ export interface PublishingCandidate {
   rationale: string;
   generationModelStack?: GenerationModelStackId | null;
   generationSelection?: GenerationSelectionTrace | null;
-  generationProvider?: 'openai' | 'anthropic' | 'local' | null;
+  generationProvider?: 'openai' | 'anthropic' | 'google' | 'local' | null;
   generationModel?: string | null;
-  judgeProvider?: 'openai' | 'anthropic' | null;
+  judgeProvider?: 'openai' | 'anthropic' | 'google' | null;
   judgeModel?: string | null;
   qualityPolicyVersion?: string | null;
   voiceCorpusVersion?: string | null;
-  finalCriticProvider?: 'openai' | 'anthropic' | null;
+  finalCriticProvider?: 'openai' | 'anthropic' | 'google' | null;
   finalCriticModel?: string | null;
   finalCriticVerdict?: 'allow' | 'review' | 'block' | null;
   finalCriticScores?: CandidateJudgeBreakdown | null;

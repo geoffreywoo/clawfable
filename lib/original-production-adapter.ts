@@ -63,7 +63,7 @@ const bounded = (v: number | undefined, fallback = .5) => Number.isFinite(v) ? M
 
 /** Preserve the generator's vote and the independent allocation evidence on each idea. */
 export function rankOriginalPremises(ideas: IdeaCandidate[], subjects: Subject[], learning?: EditorialTopicOutcomeLearning | null,
-  preferredTopic?: string | null, comparison?: { scores: Map<string, number>; provider: 'openai' | 'anthropic'; model: string }) {
+  preferredTopic?: string | null, comparison?: { scores: Map<string, number>; provider: 'openai' | 'anthropic' | 'google'; model: string }) {
   const topicKey = (s: string) => s.trim().toLowerCase();
   return ideas.map(idea => {
     const brief = subjects.find(row => row.id === idea.briefId);
@@ -287,7 +287,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         ideas_ready: recoveredIdeas, ...paidDrafts, paidRecoveryIdeaIds: recoveryIds, paidRecoveryPolicy: job.policy,
         [ORIGINAL_PAID_RECOVERY_KEY]: { ...recovery, excludedIdeaIds: [...excluded] } } }));
     }
-    const writers = tournament ? await session.checkpoint('tournament_writer_targets', async () => resolveTournamentWriterTargets()) : [];
+    const writers = tournament ? await session.checkpoint('tournament_writer_targets', async () => resolveTournamentWriterTargets(runId)) : [];
     const result = await runOriginalProduction<Subject, DraftEvaluation>({ session, deps: {
       tournamentWriters: writers,
       loadSubjects: async () => {

@@ -6453,7 +6453,7 @@ interface CopyJudgeScore {
 interface CopyJudgeResult {
   ranking: string[];
   scores: Map<string, CopyJudgeScore>;
-  provider: 'openai' | 'anthropic' | null;
+  provider: 'openai' | 'anthropic' | 'google' | null;
   model: string | null;
   failureCode: 'copy_judge_unavailable' | 'malformed_copy_judgment' | null;
 }

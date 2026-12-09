@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { normalizeIdeaCandidatesV2, preflightDraft, qualifyContinuousOriginalDrafts, originalReturnComparisonTexts, selectContinuousTournamentWinner, type GenerateTweetBatchV2Input } from '@/lib/generation-v2';
 import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, breakoutTakeRankScore, isCurrentOriginalEditorialDecision, originalEditorialPreflightBlockers } from '@/lib/original-editorial-policy';
+import { createOriginalAssessmentReceipt, getOriginalAssessmentReceiptIssue } from '@/lib/original-assessment-receipt';
 import { EDITORIAL_DIMENSIONS, EDITORIAL_HARD_BLOCKERS, type EditorialAssessment } from '@/lib/editorial-contract';
 import { GROUNDED_TAKE_POLICY_VERSION } from '@/lib/grounded-take-policy';
 import { buildSubjectPacket } from '@/lib/subject-packet';
@@ -502,4 +503,30 @@ it('persists fitted probabilities on the winning draft while leaving the voice, 
     + judge * judgeWeight + localPrior * winner.localPriorWeight! + globalPrior * winner.globalPriorWeight!);
   expect(winner.rewardPrediction).toBe(winner.predictedEngagementScore);
   expect(evaluations.slice(1).map(r => r.draft.status)).toEqual(['rejected', 'rejected']);
+});
+
+it('accepts google gemini-4-carbon as tournament writer and critic on editorial receipts', async () => {
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  try {
+    const { input, evaluations, assessments } = fixture([.84, .88, .82]);
+    for (const row of evaluations) {
+      row.draft.generationProvider = 'google';
+      row.draft.generationModel = 'gemini-4-carbon';
+    }
+    input.originalModelCall = async (_stage, options) => {
+      const ids = JSON.parse(options.prompt!).candidates.map((row: { id: string }) => row.id);
+      return {
+        provider: 'google',
+        model: 'gemini-4-carbon',
+        stopReason: 'stop',
+        text: JSON.stringify({ assessments: ids.map((id: string) => ({ id, assessment: assessments[Number(id.slice(-1))] })) }),
+      };
+    };
+    const [winner] = await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] });
+    expect(winner.generationProvider).toBe('google');
+    expect(winner.judgeProvider).toBe('google');
+    expect(isCurrentOriginalEditorialDecision(winner.assessmentReceipt!.editorialDecision)).toBe(true);
+    const rebuilt = createOriginalAssessmentReceipt({ ...winner, agentId: '13' }, winner.assessmentReceipt!);
+    expect(getOriginalAssessmentReceiptIssue({ ...winner, agentId: '13', assessmentReceipt: rebuilt })).toBeNull();
+  } finally { vi.unstubAllEnvs(); }
 });

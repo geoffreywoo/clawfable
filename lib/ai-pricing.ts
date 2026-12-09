@@ -24,6 +24,8 @@ const DEFAULT_AI_MODEL_COSTS_USD_PER_MILLION: Record<string, AiModelTokenRates> 
   'gpt-5.5': { input: 5, output: 30 },
   'claude-fable-5': { input: 10, output: 50 },
   'claude-sonnet-4-6': { input: 3, output: 15 },
+  'gemini-4-carbon': { input: 4, output: 20 },
+  'gemini-4-neon': { input: 3, output: 15 },
 };
 
 function configuredRates(): Record<string, AiModelTokenRates> {

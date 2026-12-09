@@ -34,7 +34,7 @@ function stageReceipts(job: GenerationJob) {
       // A dispatched response ID, stage name or callHistory entry alone is not a completed paid call.
       if (artifact?.requestKey !== key || call?.requestKey !== key || call?.stage !== stage || call?.succeeded !== true
         || typeof result?.text !== 'string' || !result.text.trim() || typeof result.model !== 'string'
-        || !['openai', 'anthropic'].includes(result.provider)
+        || !['openai', 'anthropic', 'google'].includes(result.provider)
         || call.model !== result.model || call.provider !== result.provider) return [];
       return [{ requestKey: key, model: result.model, provider: result.provider,
         reasoningEffort: typeof call.reasoningEffort === 'string' ? call.reasoningEffort : null }];

@@ -433,9 +433,9 @@ export interface TournamentComparison {
 }
 
 export interface OriginalAssessmentReceipt {
-  generationProvider?: 'openai' | 'anthropic';
+  generationProvider?: 'openai' | 'anthropic' | 'google';
   generationModel?: string;
-  judgeProvider?: 'openai' | 'anthropic';
+  judgeProvider?: 'openai' | 'anthropic' | 'google';
   judgeModel?: string;
   agentId?: string;
   editorialDecision?: import('./original-editorial-policy').OriginalEditorialDecision;
@@ -482,13 +482,13 @@ export interface Tweet {
   postedAt?: string | null;
   rationale?: string | null;
   generationModelStack?: GenerationModelStackId | null;
-  generationProvider?: 'openai' | 'anthropic' | 'local' | null;
+  generationProvider?: 'openai' | 'anthropic' | 'google' | 'local' | null;
   generationModel?: string | null;
-  judgeProvider?: 'openai' | 'anthropic' | null;
+  judgeProvider?: 'openai' | 'anthropic' | 'google' | null;
   judgeModel?: string | null;
   qualityPolicyVersion?: string | null;
   voiceCorpusVersion?: string | null;
-  finalCriticProvider?: 'openai' | 'anthropic' | null;
+  finalCriticProvider?: 'openai' | 'anthropic' | 'google' | null;
   finalCriticModel?: string | null;
   finalCriticVerdict?: 'allow' | 'review' | 'block' | null;
   finalCriticScores?: CandidateJudgeBreakdown | null;
@@ -851,7 +851,7 @@ export interface IdeaCandidate {
   /** Writer's own ranking estimate, never a final editorial approval. */
   generatorRankScore?: number;
   premiseRanking?: { generator: number; novelty: number; consequence: number; steering: number; topicP90: number;
-    comparison?: number; comparisonProvider?: 'openai' | 'anthropic'; comparisonModel?: string; score: number };
+    comparison?: number; comparisonProvider?: 'openai' | 'anthropic' | 'google'; comparisonModel?: string; score: number };
   /** Optional private explanation of the proposed thought, not additional evidence. */
   supportingReasoning?: string | null;
   claim: string;
@@ -907,9 +907,9 @@ export interface DraftCandidate {
   voiceAnchorIds: string[];
   evidenceIds: string[];
   generationModelStack?: GenerationModelStackId | null;
-  generationProvider: 'openai' | 'anthropic' | null;
+  generationProvider: 'openai' | 'anthropic' | 'google' | null;
   generationModel: string | null;
-  judgeProvider: 'openai' | 'anthropic' | null;
+  judgeProvider: 'openai' | 'anthropic' | 'google' | null;
   judgeModel: string | null;
   judgeScore: number | null;
   judgeBreakdown?: CandidateJudgeBreakdown | null;
@@ -1016,9 +1016,9 @@ export interface GenerationResponseProgress {
 
 export interface GenerationModelCallTrace {
   stage: 'source_enrichment' | 'idea_generation' | 'idea_judgment' | 'tweet_writing' | 'copy_judgment';
-  provider: 'openai' | 'anthropic' | null;
+  provider: 'openai' | 'anthropic' | 'google' | null;
   model: string | null;
-  requestedProvider?: 'openai' | 'anthropic' | null;
+  requestedProvider?: 'openai' | 'anthropic' | 'google' | null;
   requestedModel?: string | null;
   /** Stack selected by the generation branch before provider routing or fallback. */
   plannedModelStack?: GenerationModelStackId;
@@ -1037,7 +1037,7 @@ export interface GenerationModelCallTrace {
   error: string | null;
   stopReason?: string | null;
   fallbackAttempts?: Array<{
-    provider: 'openai' | 'anthropic';
+    provider: 'openai' | 'anthropic' | 'google';
     model: string;
     reason: 'empty_text' | 'provider_error' | 'provider_unconfigured' | 'budget_exhausted' | 'timeout' | 'incomplete';
     stopReason: string | null;

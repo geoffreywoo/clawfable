@@ -7,6 +7,9 @@ const ENV_KEYS = [
   'OPENAI_REASONING_EFFORT_IDEA_GENERATION',
   'OPENAI_REASONING_EFFORT_TWEET_WRITING',
   'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GEMINI_THINKING_LEVEL',
   'ASTRA_CREATIVE_ROLLOUT',
   'ASTRA_LEARNING_ROLLOUT',
 ] as const;
@@ -21,6 +24,8 @@ function restoreEnv() {
 }
 
 afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.doUnmock('openai');
   vi.doUnmock('@anthropic-ai/sdk');
   vi.resetModules();
@@ -59,6 +64,8 @@ async function loadGeneratorWithOpenAiMock(create: TextCreateMock) {
   }));
   process.env.OPENAI_API_KEY = 'test-key';
   delete process.env.ANTHROPIC_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.GOOGLE_API_KEY;
   return import('@/lib/ai');
 }
 
@@ -83,6 +90,8 @@ async function loadGeneratorWithAiMocks(
   }));
   process.env.OPENAI_API_KEY = 'openai-test-key';
   process.env.ANTHROPIC_API_KEY = 'anthropic-test-key';
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.GOOGLE_API_KEY;
   return import('@/lib/ai');
 }
 
@@ -1306,4 +1315,169 @@ it('tries a budget-admitted tournament fallback before dispatch and preserves ex
     expect(openai).not.toHaveBeenCalled();
     expect(anthropic).toHaveBeenCalledOnce();
   } finally { admission.mockRestore(); vi.unstubAllEnvs(); }
+});
+
+describe('Google Gemini 4 Carbon third tournament arm', () => {
+  it('routes generateWithGoogle via x-goog-api-key, enforces 4096 output floor, filters thought parts, and includes thinking in outputTokens', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+      modelVersion: 'gemini-4-carbon',
+      candidates: [{
+        finishReason: 'STOP',
+        content: {
+          parts: [
+            { text: 'internal reasoning', thought: true },
+            { text: '{"items":[{"id":"a"}]}' },
+          ],
+        },
+      }],
+      usageMetadata: {
+        promptTokenCount: 120,
+        candidatesTokenCount: 40,
+        thoughtsTokenCount: 60,
+        cachedContentTokenCount: 15,
+        totalTokenCount: 220,
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { generateText, GEMINI_CARBON_MODEL } = await loadDefaultRouter();
+    process.env.GEMINI_API_KEY = 'gemini-test-key';
+    const schema = { type: 'object', additionalProperties: false, required: ['items'], properties: { items: { type: 'array' } } };
+    const result = await generateText({
+      task: 'tweet_writing',
+      modelChain: [{ provider: 'google', model: GEMINI_CARBON_MODEL }],
+      system: 'Write crisp prose.',
+      prompt: 'Draft a post.',
+      maxTokens: 1200,
+      jsonSchema: schema,
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent');
+    expect(init.headers['x-goog-api-key']).toBe('gemini-test-key');
+    const body = JSON.parse(init.body);
+    expect(body.systemInstruction).toEqual({ parts: [{ text: 'Write crisp prose.' }] });
+    expect(body.generationConfig).toMatchObject({
+      maxOutputTokens: 4096,
+      thinkingConfig: { thinkingLevel: 'MEDIUM' },
+      responseMimeType: 'application/json',
+      responseJsonSchema: schema,
+    });
+    expect(result).toMatchObject({
+      provider: 'google',
+      model: 'gemini-4-carbon',
+      providerModel: 'gemini-4-carbon',
+      stopReason: 'stop',
+      text: '{"items":[{"id":"a"}]}',
+      inputTokens: 120,
+      outputTokens: 100,
+      reasoningTokens: 60,
+      cachedInputTokens: 15,
+      reasoningEffort: 'medium',
+    });
+
+    const openai = vi.fn()
+      .mockResolvedValueOnce({ status: 'completed', output_text: '{"ok":"after_max"}' })
+      .mockResolvedValueOnce({ status: 'completed', output_text: '{"ok":"after_safety"}' });
+    const anthropic = vi.fn();
+    const aiWithFallback = await loadGeneratorWithAiMocks(openai, anthropic);
+    process.env.GEMINI_API_KEY = 'gemini-test-key';
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: 'truncated' }] } }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 },
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        candidates: [{ finishReason: 'SAFETY', content: { parts: [] } }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 0 },
+      }), { status: 200 }));
+    const res1 = await aiWithFallback.generateText({
+      task: 'idea_generation',
+      modelChain: [{ provider: 'google', model: GEMINI_CARBON_MODEL }, { provider: 'openai', model: 'gpt-6-astra' }],
+      system: 'Ideate.',
+      prompt: 'Topic.',
+      maxTokens: 2200,
+    });
+    expect(res1.text).toBe('{"ok":"after_max"}');
+    expect(res1.fallbackAttempts?.[0]).toMatchObject({ provider: 'google', reason: 'incomplete', stopReason: 'max_tokens' });
+    const res2 = await aiWithFallback.generateText({
+      task: 'idea_generation',
+      modelChain: [{ provider: 'google', model: GEMINI_CARBON_MODEL }, { provider: 'openai', model: 'gpt-6-astra' }],
+      system: 'Ideate.',
+      prompt: 'Topic.',
+      maxTokens: 2200,
+    });
+    expect(res2.text).toBe('{"ok":"after_safety"}');
+    expect(res2.fallbackAttempts?.[0]).toMatchObject({ provider: 'google', reason: 'empty_text', stopReason: 'content_filter' });
+    const ideaBody = JSON.parse(fetchMock.mock.calls[1][1].body);
+    expect(ideaBody.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'LOW' });
+  });
+
+  it('releases unbilled 400 from Google without consuming paidAttempts and falls back across 3 providers', async () => {
+    const openai = vi.fn().mockResolvedValue({ status: 'completed', output_text: 'openai rescue', usage: { input_tokens: 10, output_tokens: 5 } });
+    const anthropic = vi.fn().mockRejectedValue(Object.assign(new Error('Anthropic 400'), { status: 400, error: { error: { type: 'invalid_request_error' } } }));
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+      error: { status: 'FAILED_PRECONDITION', message: 'Quota disabled' },
+    }), { status: 400 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { generateText, GEMINI_CARBON_MODEL } = await loadGeneratorWithAiMocks(openai, anthropic);
+    process.env.GEMINI_API_KEY = 'gemini-test-key';
+    process.env.AI_MODEL_POLICY = 'tournament_v1';
+    const budget = await import('@/lib/ai-budget');
+    vi.stubEnv('AI_BUDGET_TEST_ENFORCE', 'true');
+    const updates: Array<Record<string, unknown>> = [];
+    const reserve = vi.spyOn(budget, 'reserveAiAttempt').mockImplementation(async (ctx, target) => ({ context: ctx, id: `att-${target.provider}`, day: '2026-12-08' }));
+    const update = vi.spyOn(budget, 'updateAiAttempt').mockImplementation(async (_res, patch) => { updates.push(patch as Record<string, unknown>); });
+    try {
+      const result = await generateText({
+        task: 'copy_judgment',
+        modelChain: [
+          { provider: 'anthropic', model: 'claude-fable-5' },
+          { provider: 'google', model: GEMINI_CARBON_MODEL },
+          { provider: 'openai', model: 'gpt-6-astra' },
+        ],
+        system: 'Judge.',
+        prompt: 'Draft.',
+        maxTokens: 1000,
+        spendContext: budget.aiSpendContext('13', 'generation', 'three-provider-fallback', 3),
+      });
+      expect(result).toMatchObject({ provider: 'openai', model: 'gpt-6-astra', text: 'openai rescue' });
+      expect(updates.filter(u => u.state === 'released' && u.observedUsd === 0)).toHaveLength(2);
+    } finally {
+      reserve.mockRestore();
+      update.mockRestore();
+    }
+  });
+
+  it('rotates deterministic writer pairs when all 3 providers are configured and includes Gemini in tournament chains', async () => {
+    const { getModelChainForTask, resolveTournamentWriterTargets, TOURNAMENT_ROUTING_POLICY } = await loadDefaultRouter();
+    process.env.AI_MODEL_POLICY = TOURNAMENT_ROUTING_POLICY;
+    process.env.OPENAI_API_KEY = 'oai';
+    process.env.ANTHROPIC_API_KEY = 'ant';
+    process.env.GEMINI_API_KEY = 'gem';
+
+    expect(getModelChainForTask('tweet_writing').map(t => t.model)).toEqual(['gpt-6-astra', 'claude-fable-5', 'gemini-4-carbon']);
+    expect(getModelChainForTask('copy_judgment').map(t => t.model)).toEqual(['claude-fable-5', 'gemini-4-carbon', 'gpt-6-astra']);
+    expect(getModelChainForTask('idea_judgment').map(t => t.model)).toEqual(['gpt-6.1-sol', 'gemini-4-carbon', 'gpt-6-astra', 'claude-fable-5']);
+
+    const seenPairs = new Set<string>();
+    for (let i = 0; i < 30; i++) {
+      const targets = resolveTournamentWriterTargets(`run-${i}`);
+      expect(targets).toHaveLength(2);
+      seenPairs.add(targets.map(t => t.model).join(','));
+    }
+    expect(seenPairs).toEqual(new Set([
+      'gpt-6-astra,gemini-4-carbon',
+      'claude-fable-5,gemini-4-carbon',
+      'gpt-6-astra,claude-fable-5',
+    ]));
+    expect(resolveTournamentWriterTargets('run-stable')).toEqual(resolveTournamentWriterTargets('run-stable'));
+
+    delete process.env.ANTHROPIC_API_KEY;
+    expect(resolveTournamentWriterTargets('any').map(t => t.model)).toEqual(['gpt-6-astra', 'gemini-4-carbon']);
+
+    const { estimateAiUsageCostUsd } = await import('@/lib/ai-pricing');
+    expect(estimateAiUsageCostUsd('gemini-4-carbon', 1_000_000, 1_000_000)).toBe(24);
+    expect(estimateAiUsageCostUsd('gemini-4-carbon', 300_000, 0)).toBe(1.2);
+    expect(estimateAiUsageCostUsd('gemini-4-neon', 1_000_000, 1_000_000)).toBe(18);
+  });
 });
