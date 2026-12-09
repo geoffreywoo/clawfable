@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => ({
   acquireTopicIntelligenceLock: vi.fn(),
   releaseTopicIntelligenceLock: vi.fn(),
   getPerformanceHistory: vi.fn(),
+  getVoiceCorpusSnapshot: vi.fn(),
   getGenerationRuns: vi.fn(),
   getSourceDocuments: vi.fn(),
   getStoryClusters: vi.fn(),
@@ -117,6 +118,7 @@ vi.mock('@/lib/kv-storage', () => ({
   acquireTopicIntelligenceLock: mocks.acquireTopicIntelligenceLock,
   releaseTopicIntelligenceLock: mocks.releaseTopicIntelligenceLock,
   getPerformanceHistory: mocks.getPerformanceHistory,
+  getVoiceCorpusSnapshot: mocks.getVoiceCorpusSnapshot,
   getGenerationRuns: mocks.getGenerationRuns,
   getDraftCandidates: mocks.getDraftCandidates,
   getSourceDocuments: mocks.getSourceDocuments,
@@ -453,7 +455,7 @@ function spacedReturnFixture(exactCopy = false, externalWinner = false) {
   candidate.assessmentReceipt = createOriginalAssessmentReceipt(candidate, {
     ...candidate.assessmentReceipt!, editorialDecision: { ...candidate.assessmentReceipt!.editorialDecision!, repetition: proof! },
   });
-  return { candidate, history, winner };
+  return { candidate, history, winner, performance };
 }
 
 beforeEach(() => {
@@ -500,6 +502,7 @@ beforeEach(() => {
   mocks.getAnalysis.mockResolvedValue(null);
   mocks.getPostLog.mockResolvedValue([]);
   mocks.getPerformanceHistory.mockResolvedValue([]);
+  mocks.getVoiceCorpusSnapshot.mockResolvedValue(null);
   mocks.getGenerationRuns.mockResolvedValue([]);
   mocks.getSourceDocuments.mockResolvedValue([]);
   mocks.getStoryClusters.mockResolvedValue([]);
@@ -1261,6 +1264,19 @@ describe('autopilot remote debug logging', () => {
     expect(mocks.postTweet).toHaveBeenCalledExactlyOnceWith(expect.anything(), candidate.content, expect.anything());
     expect(mocks.generateTweetBatchV2).toHaveBeenCalledTimes(1);
     expect(mocks.generateText).not.toHaveBeenCalled();
+  });
+
+  it('includes external-timeline spaced returns in inspectPublishableOriginalQueue', async () => {
+    const { candidate, history, performance } = spacedReturnFixture(false, true);
+    const agent = { ...baseAgent, id: '13', handle: 'geoffwoo' };
+    process.env.CLAWFABLE_PRIMARY_AGENT_ID = agent.id;
+    mocks.getOriginalRepetitionPublishIssue.mockImplementation(actualRepetition.getOriginalRepetitionPublishIssue);
+    mocks.getRecentPostDuplicateIssue.mockImplementation(actualSurvivability.getRecentPostDuplicateIssue);
+    mocks.getPerformanceHistory.mockResolvedValue(performance);
+    mocks.buildGenerationContext.mockResolvedValue({ ...refillReadyContext, allTweets: [candidate, ...history] });
+
+    expect((await inspectPublishableOriginalQueue(agent)).map(tweet => tweet.id)).toEqual([candidate.id]);
+    expect(mocks.getPerformanceHistory).toHaveBeenCalledWith(agent.id, expect.any(Number));
   });
 
   it.each(['spacing changed', 'proof changed', 'exact copy', 'unmatched queued copy', 'legacy proof missing'] as const)(

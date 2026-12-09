@@ -685,14 +685,22 @@ async function rescoreQueuedTweetsForCurrentPolicy(
 export async function inspectPublishableOriginalQueue(agent: Agent): Promise<Tweet[]> {
   const context = await buildGenerationContext(agent, {negativeLimit:10,directiveLimit:10});
   const queue = context.allTweets.filter(tweet => tweet.status === 'queued' && isAutopostableQueuedTweet(tweet));
-  const {valid} = await rescoreQueuedTweetsForCurrentPolicy(agent,queue,context,{readOnly:true});
+  const repetitionHistory = await liveRepetitionHistory(agent.id, context.allTweets, queue);
+  const nativeContext = { ...context, repetitionHistory };
+  const {valid} = await rescoreQueuedTweetsForCurrentPolicy(agent,queue,nativeContext,{readOnly:true});
   const history = context.allTweets.filter(tweet => tweet.xTweetId && ['posted','deleted_from_x'].includes(tweet.status)).slice(0,50).map(tweet => tweet.content);
   // Rescoring already assigned the company slot. Deferred queued rivals cannot
   // reserve it again during inspection; retain every published history row.
   const validIds = new Set(valid.map(tweet => tweet.id));
-  const postableContext = { ...context, allTweets: context.allTweets.filter(tweet => (
-    tweet.status !== 'queued' || validIds.has(tweet.id)
-  )) };
+  const postableContext = {
+    ...nativeContext,
+    allTweets: context.allTweets.filter(tweet => (
+      tweet.status !== 'queued' || validIds.has(tweet.id)
+    )),
+    repetitionHistory: repetitionHistory.filter(tweet => (
+      tweet.status !== 'queued' || validIds.has(tweet.id)
+    )),
+  };
   return valid.filter(tweet => clearsQueuedPostPreflight(agent,tweet,history,postableContext));
 }
 
