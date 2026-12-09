@@ -3,10 +3,11 @@ import { seededBanditRandom } from './bandit-sampling';
 import type { EditorialAssessment } from './editorial-contract';
 
 export const CALIBRATED_OUTCOME_WEIGHT = 0.30;
-export const OUTCOME_CALIBRATOR_VERSION = 'ridge-logistic-spread-3';
+export const OUTCOME_CALIBRATOR_VERSION = 'ridge-logistic-spread-4';
 export const CALIBRATOR_FEATURE_NAMES = ['editorialScore', 'interest', 'originality', 'conviction', 'substance',
   'topicP90Prior', 'armBreakoutPrior', 'boldPosture', 'hasConcreteStake', 'hedgedOpener', 'charLenBucket'] as const;
 const boldPostures = new Set(['civilizational_bet', 'status_takedown', 'dinner_provocation', 'high_voltage_shitpoast', 'short_punch']);
+const KNOWN_POSTURES = new Set(['civilizational_bet', 'status_takedown', 'one_liner', 'dinner_provocation', 'named_conviction', 'question', 'high_voltage_shitpoast', 'short_punch', 'personal_wishlist']);
 const stake = /\b(?:dollars?|price[sd]?|costs?|rent|budget|bill|seats?|capital|money|equity|revenue|ownership|scarce|scarcity|land|labor|customers?|buyers?|jobs?|energy|power|currency|hegemony|deadline|20\d{2})\b/i;
 const unit = (value: number | undefined, fallback: number) => Number.isFinite(value) ? Math.max(0, Math.min(1, value!)) : fallback;
 
@@ -23,9 +24,11 @@ export function textCalibratorSignals(content: string, posture?: string | null) 
   const shape = classifyDraftShapeSignature(text);
   const hedgedOpener = isPrescriptiveDraft(text);
   const shapeBold = ['short_punch', 'first_person_bet', 'conditional_either'].includes(shape.openingClass);
+  const knownExplicitPosture = posture && KNOWN_POSTURES.has(posture)
+    && posture !== 'named_conviction' && posture !== 'one_liner';
   const boldPosture = !hedgedOpener && (
-    posture && posture !== 'named_conviction' && posture !== 'one_liner'
-      ? boldPostures.has(posture)
+    knownExplicitPosture
+      ? boldPostures.has(posture!)
       : shapeBold
   );
   return { boldPosture, hedgedOpener, hasConcreteStake: stake.test(text) };
@@ -69,6 +72,8 @@ const FOLDS = 5;
 const CRITIC_AXIS_COUNT = 5;
 const EDITORIAL_SCORE = CALIBRATOR_FEATURE_NAMES.indexOf('editorialScore');
 const MIN_EDITORIAL_WEIGHT = -.05;
+const MAX_NEGATIVE_PRIMARY_WEIGHT = -.20;
+const MIN_RAW_CRITIC_SLOPE = -.35;
 const sigmoid = (value: number) => 1 / (1 + Math.exp(-value));
 
 export function minimumQualifiedCvAuroc(n: number, positives: number): number {
@@ -77,10 +82,15 @@ export function minimumQualifiedCvAuroc(n: number, positives: number): number {
   return Math.max(.60, .50 + 3 * Math.sqrt((n + 1) / (12 * positives * negatives)));
 }
 
-function isCriticInverted(head: LogisticHead): boolean {
+function isCriticInverted(head: LogisticHead, scales: number[]): boolean {
   const axisSum = head.weights.slice(0, CRITIC_AXIS_COUNT).reduce((sum, w) => sum + w, 0);
+  const rawAxisSum = head.weights.slice(0, CRITIC_AXIS_COUNT)
+    .reduce((sum, w, j) => sum + w / Math.max(1e-6, scales[j] || .15), 0);
   const primary = head.weights[EDITORIAL_SCORE];
-  return axisSum < MIN_EDITORIAL_WEIGHT || (primary < MIN_EDITORIAL_WEIGHT && axisSum < .05);
+  if (axisSum < MIN_EDITORIAL_WEIGHT || rawAxisSum < MIN_RAW_CRITIC_SLOPE) return true;
+  if (primary < MAX_NEGATIVE_PRIMARY_WEIGHT) return true;
+  if (primary < MIN_EDITORIAL_WEIGHT && (axisSum < .05 || rawAxisSum < .25)) return true;
+  return false;
 }
 const validVector = (x: unknown): x is number[] =>
   Array.isArray(x) && x.length === CALIBRATOR_FEATURE_NAMES.length && CALIBRATOR_FEATURE_NAMES.every((_, j) => Number.isFinite(x[j]));
@@ -173,9 +183,9 @@ function outOfFoldAuroc(rows: CalibratorSample[], target: Target, positives: num
   return auroc(scores, labels, positives);
 }
 
-function qualifies(head: LogisticHead, n: number, positives: number, cv: number | null): boolean {
+function qualifies(head: LogisticHead, scales: number[], n: number, positives: number, cv: number | null): boolean {
   return Number.isInteger(n) && n >= 24 && Number.isInteger(positives) && positives >= 6 && positives < n
-    && Number.isFinite(cv) && cv >= minimumQualifiedCvAuroc(n, positives) && cv <= 1 && !isCriticInverted(head);
+    && Number.isFinite(cv) && cv >= minimumQualifiedCvAuroc(n, positives) && cv <= 1 && !isCriticInverted(head, scales);
 }
 
 export function fitOutcomeCalibrator(samples: CalibratorSample[], options: { ridge?: number; fittedAt?: string } = {}): OutcomeCalibrator {
@@ -189,7 +199,7 @@ export function fitOutcomeCalibrator(samples: CalibratorSample[], options: { rid
     const positives = labels.filter(Boolean).length;
     const head = fitHead(x, labels, ridge);
     const cv = outOfFoldAuroc(rows, target, positives, ridge);
-    return { positives, cv, head: { ...head, active: qualifies(head, n, positives, cv) } };
+    return { positives, cv, head: { ...head, active: qualifies(head, scales, n, positives, cv) } };
   }
   const p50 = fit('beatHumanP50'), p90 = fit('hitHumanP90');
   const share = percentileOutcomeScore(Number(p50.head.active), Number(p90.head.active));
@@ -197,7 +207,7 @@ export function fitOutcomeCalibrator(samples: CalibratorSample[], options: { rid
     version: OUTCOME_CALIBRATOR_VERSION, sampleCount: n, fittedAt: options.fittedAt ?? null,
     centers, scales, p50: p50.head, p90: p90.head, positivesP50: p50.positives, positivesP90: p90.positives,
     cvAurocP50: p50.cv, cvAurocP90: p90.cv, calibrated: share > 0, calibratedWeight: CALIBRATED_OUTCOME_WEIGHT * share,
-    inversionGuarded: [p50, p90].some(result => isCriticInverted(result.head)),
+    inversionGuarded: [p50, p90].some(result => isCriticInverted(result.head, scales)),
     nestedTargets: rows.every(row => !row.hitHumanP90 || row.beatHumanP50),
   };
 }
@@ -212,8 +222,8 @@ export function predictOutcomeCalibrator(model: OutcomeCalibrator | null | undef
     && [model.p50, model.p90].every(h => h && Number.isFinite(h.intercept) && validVector(h.weights));
   const x = valid ? standardize(features, model.centers, model.scales) : [];
   const probability = (head: LogisticHead) => sigmoid(head.intercept + dot(head.weights, x));
-  const p50Active = Boolean(valid && model.calibrated && model.p50.active && qualifies(model.p50, model.sampleCount, model.positivesP50, model.cvAurocP50));
-  const p90Active = Boolean(valid && model.calibrated && model.p90.active && qualifies(model.p90, model.sampleCount, model.positivesP90, model.cvAurocP90));
+  const p50Active = Boolean(valid && model.calibrated && model.p50.active && qualifies(model.p50, model.scales, model.sampleCount, model.positivesP50, model.cvAurocP50));
+  const p90Active = Boolean(valid && model.calibrated && model.p90.active && qualifies(model.p90, model.scales, model.sampleCount, model.positivesP90, model.cvAurocP90));
   const pBeatHumanP50 = valid ? probability(model.p50) : .5;
   const p90 = valid ? probability(model.p90) : .1;
   // A shadow P50 must never cap a validated P90 used for ranking.

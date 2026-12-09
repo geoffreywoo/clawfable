@@ -104,7 +104,7 @@ describe('weekly outcome calibration', () => {
     })[7]).toBe(1);
     const collinear = Array.from({ length: 40 }, (_, i) => {
       const f = [...neutral];
-      f[0] = i >= 20 ? .76 : .80;
+      f[0] = i >= 20 ? .79 : .80;
       f[1] = .50 + i / 80;
       f[2] = .50 + i / 100;
       return { features: f, beatHumanP50: i >= 20, hitHumanP90: false };
@@ -113,6 +113,27 @@ describe('weekly outcome calibration', () => {
     expect(collinearFit.p50.weights[0]).toBeLessThan(-.05);
     expect(collinearFit.p50.weights.slice(0, 5).reduce((s, w) => s + w, 0)).toBeGreaterThan(.05);
     expect(collinearFit).toMatchObject({ inversionGuarded: false, p50: { active: true } });
+
+    // Strongly negative editorialScore (w[0] < -0.20) or negative raw critic gradient must trip isCriticInverted.
+    const rawInverted = Array.from({ length: 40 }, (_, i) => {
+      const f = [...neutral];
+      f[0] = i >= 20 ? .75 : .95;
+      f[1] = .10 + i / 40;
+      f[2] = .55;
+      return { features: f, beatHumanP50: i >= 20, hitHumanP90: false };
+    });
+    const rawInvertedFit = fitOutcomeCalibrator(rawInverted);
+    expect(rawInvertedFit).toMatchObject({ inversionGuarded: true, calibrated: false, p50: { active: false } });
+
+    // Unrecognized legacy posture strings fall back to shapeBold rather than forcing non-bold.
+    expect(extractCalibratorFeatures({
+      content: 'software margins compress.',
+      posture: 'Variant 1',
+    })[7]).toBe(1);
+    expect(extractCalibratorFeatures({
+      content: 'large enterprise software procurement cycles take eighteen months because risk officers control the budget.',
+      posture: 'opinion',
+    })[7]).toBe(0);
   });
 
   it('can learn either sign for a hedge and bold posture from observed labels', () => {

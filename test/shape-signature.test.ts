@@ -107,6 +107,7 @@ it('avoids false positives on non-pivot phrases and non-wishlist i-would-include
   expect(classifyDraftShapeSignature("you're late, not sure why anyone assumed otherwise.").hasNotXPivot).toBe(false);
   expect(classifyDraftShapeSignature('no, not really.').hasNotXPivot).toBe(false);
   expect(classifyDraftShapeSignature("i'd include china in that list.").openingClass).toBe('short_punch');
+  expect(classifyDraftShapeSignature('i am short consumer wearables at 10x revenue.').openingClass).toBe('first_person_bet');
 });
 
 it('selects posted and queued originals by recency and excludes replies, followups and quarantines', () => {

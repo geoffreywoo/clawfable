@@ -16,6 +16,7 @@ import {
   parseCliArgs,
   runCalibrateCriticCli,
   stripKvEnv,
+  summarizeCohort,
 } from '@/scripts/calibrate-critic-v3';
 
 function norm(value: string): string {
@@ -23,82 +24,95 @@ function norm(value: string): string {
 }
 
 describe('calibrate-critic-v3 harness', () => {
-  it('loads 6 non-overlapping human voice anchors (top 2 breakout) and 2 measured calibrationFlops', () => {
-    const { voiceExamples, calibrationFlops } = loadVoiceAnchorsAndFlops(process.cwd());
-    expect(voiceExamples).toHaveLength(6);
+  it('loads 6 URL-free non-overlapping human voice anchors, 2 measured calibrationFlops, and stable fixtureHash', () => {
+    const first = loadVoiceAnchorsAndFlops(process.cwd());
+    const second = loadVoiceAnchorsAndFlops(process.cwd());
+    expect(first.fixtureHash).toMatch(/^[a-f0-9]{16}$/);
+    expect(first.fixtureHash).toBe(second.fixtureHash);
+    expect(first.voiceExamples).toHaveLength(6);
+
     const nativeEvalSet = new Set(GEOFFREY_NATIVE_EVAL.map(norm));
-    for (const example of voiceExamples) {
+    for (const example of first.voiceExamples) {
       expect(example.provenance).toBe('operator_composed');
+      expect(example.content).not.toMatch(/https?:\/\//i);
       expect(nativeEvalSet.has(norm(example.content))).toBe(false);
     }
-    expect(voiceExamples.slice(0, 2).every((ex) => ex.selectionReason === 'breakout')).toBe(true);
-    expect(voiceExamples.slice(2).every((ex) => ex.selectionReason === 'authored_range')).toBe(true);
+    expect(first.voiceExamples.slice(0, 2).every((ex) => ex.selectionReason === 'breakout')).toBe(true);
+    expect(first.voiceExamples.slice(2).every((ex) => ex.selectionReason === 'authored_range')).toBe(true);
 
-    expect(calibrationFlops).toHaveLength(2);
-    for (const flop of calibrationFlops) {
+    expect(first.calibrationFlops).toHaveLength(2);
+    for (const flop of first.calibrationFlops) {
       expect(flop.id.startsWith('flop:')).toBe(true);
       expect(flop.text.length).toBeGreaterThan(10);
       expect(flop.likes).toBeGreaterThanOrEqual(0);
     }
   });
 
-  it('interleaves native, known_bad, and dual-half near_miss items with anonymized IDs', () => {
-    const pool = buildInterleavedPool(15);
-    expect(pool).toHaveLength(GEOFFREY_NATIVE_EVAL.length + GEOFFREY_KNOWN_BAD_EVAL.length + 15);
-    expect(pool[0].id).toBe('c01');
-    expect(pool[pool.length - 1].id).toBe('c36');
-    expect(pool[0].cohort).toBe('native');
-    expect(pool[1].cohort).toBe('known_bad');
-    expect(pool[2].cohort).toBe('near_miss');
+  it('lowercases all cohorts by default and decorrelates cohort order with deterministic seeded Fisher-Yates shuffle', () => {
+    const poolA1 = buildInterleavedPool(15, { seed: 'seed-a', scenario: 'saturated' });
+    const poolA2 = buildInterleavedPool(15, { seed: 'seed-a', scenario: 'saturated' });
+    const poolB = buildInterleavedPool(15, { seed: 'seed-b', scenario: 'saturated' });
 
-    const nearMissContents = new Set(pool.filter((item) => item.cohort === 'near_miss').map((item) => item.content));
-    const hasClassicHalf = GEOFFREY_NEAR_MISS_EVAL.slice(0, 20).some((text) => nearMissContents.has(text));
-    const hasWordyHalf = GEOFFREY_NEAR_MISS_EVAL.slice(20).some((text) => nearMissContents.has(text));
+    expect(poolA1).toHaveLength(GEOFFREY_NATIVE_EVAL.length + GEOFFREY_KNOWN_BAD_EVAL.length + 15);
+    expect(poolA1[0].id).toBe('c01');
+    expect(poolA1[poolA1.length - 1].id).toBe('c36');
+    expect(poolA1).toEqual(poolA2);
+    expect(poolA1.map((x) => x.cohort)).not.toEqual(poolB.map((x) => x.cohort));
+    expect(poolA1.some((x) => x.cohort !== ['native', 'known_bad', 'near_miss'][poolA1.indexOf(x) % 3])).toBe(true);
+
+    // Every candidate is normalized to lowercase by default so capitalization cannot leak cohort identity.
+    for (const item of poolA1) {
+      expect(item.content).toBe(item.content.toLowerCase());
+    }
+
+    const nearMissContents = new Set(poolA1.filter((item) => item.cohort === 'near_miss').map((item) => item.content));
+    const hasClassicHalf = GEOFFREY_NEAR_MISS_EVAL.slice(0, 20).some((text) => nearMissContents.has(text.toLowerCase()));
+    const hasWordyHalf = GEOFFREY_NEAR_MISS_EVAL.slice(20).some((text) => nearMissContents.has(text.toLowerCase()));
     expect(hasClassicHalf).toBe(true);
     expect(hasWordyHalf).toBe(true);
   });
 
-  it('builds Geoffrey editorial context and assessment payloads with groundedTakePolicy, authoredVoicePolicy, and calibrationFlops', () => {
+  it('uses production buildOriginalEditorialContext without spoiler hints and exercises shape saturation diagnostics', () => {
     const { voiceExamples, calibrationFlops } = loadVoiceAnchorsAndFlops(process.cwd());
-    const context = buildGeoffreyEvalContext(voiceExamples, calibrationFlops);
+    const context = buildGeoffreyEvalContext(voiceExamples, calibrationFlops, 'saturated');
     expect(context.groundedTakePolicy).toBe(GROUNDED_TAKE_POLICY_VERSION);
     expect(context.authoredVoicePolicy).toBe(AUTHORED_VOICE_POLICY_VERSION);
     expect(context.calibrationFlops).toHaveLength(2);
+    expect(context.saturatedShapes).toEqual(expect.arrayContaining(['imperative_prescription', 'first_person_wishlist', 'two_beat']));
+    const joinedStyle = context.stylePreferences.map((p) => p.text).join(' ').toLowerCase();
+    expect(joinedStyle).not.toContain('antithesis');
+    expect(joinedStyle).not.toContain('lowercase');
+    expect(joinedStyle).not.toContain('wishlists');
 
-    const request = editorialAssessmentRequest({
-      stage: 'final',
-      context,
-      variants: [{ id: 'c01', content: GEOFFREY_NATIVE_EVAL[0] }],
-      model: 'claude-fable-5',
-      assessmentContext: {
-        originalEditorialContext: {
-          ...context,
-          ownerRestrictions: context.ownerRestrictions.map((r) => r.text),
-          stylePreferences: context.stylePreferences.map((p) => p.text),
-          breakoutExampleIndices: [0, 1],
-        } as unknown as Parameters<typeof editorialAssessmentRequest>[0]['assessmentContext'] extends infer T ? T extends { originalEditorialContext: infer O } ? O : never : never,
-        calibrationFlops: context.calibrationFlops,
-        selectedThought: {
-          id: 'eval-1',
-          takeMode: 'one_liner',
-          publicMove: 'Standalone calibration item.',
-          contentMode: 'opinion',
-          evidenceIds: [],
-          evidenceMode: 'operator_opinion',
-        },
-        sourceComparators: [],
-      } as Parameters<typeof editorialAssessmentRequest>[0]['assessmentContext'],
-    });
+    const pool = buildInterleavedPool(15, { seed: 'seed-sat', scenario: 'saturated' });
+    const withDiagnostics = pool.filter((item) => item.diagnosticCodes.length > 0);
+    expect(withDiagnostics.length).toBeGreaterThan(0);
 
-    expect(request.system).toContain(GROUNDED_TAKE_ASSESSMENT);
-    expect(request.system).toContain(AUTHORED_VOICE_POLICY_VERSION);
-    expect(request.prompt).toContain('calibrationFlops');
+    const batches1 = buildCalibrationBatches(pool, 6, context, 'gemini-4-carbon');
+    const batches2 = buildCalibrationBatches(pool, 6, context, 'gemini-4-carbon');
+    expect(batches1).toHaveLength(6);
+    expect(batches1.map((b) => b.requestKey)).toEqual(batches2.map((b) => b.requestKey));
 
-    const pool = buildInterleavedPool(15);
-    const batches = buildCalibrationBatches(pool, 6, context, 'gemini-4-carbon');
-    expect(batches).toHaveLength(6);
-    expect(batches.every((b) => b.batch.length === 6 && b.system.includes(GROUNDED_TAKE_ASSESSMENT))).toBe(true);
-    expect(batches[0].prompt).toContain('calibrationFlops');
+    expect(batches1[0].system).toContain(GROUNDED_TAKE_ASSESSMENT);
+    expect(batches1[0].system).toContain('Topic overlap with a calibrationFlop alone is not a flop signal.');
+    expect(batches1[0].prompt).toContain('calibrationFlops');
+  });
+
+  it('tracks rejectedByFloorCount in summarizeCohort instead of silently dropping -Infinity rows', () => {
+    const summary = summarizeCohort('native', [
+      {
+        id: 'c01', cohort: 'native', content: 'good punch', editorialScore: 0.9, breakoutRank: 0.85,
+        voice: 0.9, substance: 0.85, conviction: 0.88, interest: 0.86, originality: 0.85, shapeNovelty: 0.85,
+        hardBlockers: [], deterministicBlockers: [], prescriptive: false, diagnosticCodes: [], accepted: true, explanation: 'ok',
+      },
+      {
+        id: 'c02', cohort: 'native', content: 'floor failed', editorialScore: 0.78, breakoutRank: -Infinity,
+        voice: 0.70, substance: 0.75, conviction: 0.75, interest: 0.75, originality: 0.75, shapeNovelty: 0.75,
+        hardBlockers: [], deterministicBlockers: [], prescriptive: false, diagnosticCodes: [], accepted: false, explanation: 'voice floor',
+      },
+    ]);
+    expect(summary.rejectedByFloorCount).toBe(1);
+    expect(summary.meanBreakoutRank).toBeCloseTo(0.85, 6);
   });
 
   it('strips all KV and Redis env keys without touching provider keys', () => {
@@ -123,38 +137,42 @@ describe('calibrate-critic-v3 harness', () => {
     expect(target.OPENAI_API_KEY).toBe('sk-openai-keep');
   });
 
-  it('parses valid CLI args and rejects invalid provider or batch size values', async () => {
-    const parsed = parseCliArgs(['--provider', 'google', '--dry-run', '--json', '--near-miss-limit', '12', '--batch-size', '9']);
+  it('supports --provider all, --repeats, --scenario, and runs --dry-run across all 3 critics', async () => {
+    const parsed = parseCliArgs(['--provider', 'all', '--scenario', 'saturated', '--repeats', '2', '--seed', 'custom', '--dry-run', '--json']);
     expect(parsed).toEqual({
-      provider: 'google',
+      provider: 'all',
+      scenario: 'saturated',
+      repeats: 2,
+      seed: 'custom',
+      preserveCase: false,
       dryRun: true,
       json: true,
-      nearMissLimit: 12,
-      batchSize: 9,
+      nearMissLimit: 15,
+      batchSize: 6,
       envFile: undefined,
     });
 
     expect(() => parseCliArgs(['--provider', 'cohere'])).toThrow(/--provider/);
+    expect(() => parseCliArgs(['--repeats', '0'])).toThrow(/--repeats/);
     expect(() => parseCliArgs(['--batch-size', '0'])).toThrow(/--batch-size/);
-    expect(() => parseCliArgs(['--batch-size', '20'])).toThrow(/--batch-size/);
 
     const lines: string[] = [];
     const result = await runCalibrateCriticCli(
-      ['--dry-run', '--provider', 'google', '--json'],
+      ['--dry-run', '--provider', 'all', '--repeats', '2', '--json'],
       process.cwd(),
       (line) => lines.push(line),
     );
     expect(result).toMatchObject({
       dryRun: true,
-      targetModel: { provider: 'google', model: 'gemini-4-carbon' },
-      poolSize: 36,
-      batchCount: 6,
+      scenario: 'saturated',
+      preserveCase: false,
+      repeats: 2,
       voiceExampleCount: 6,
       calibrationFlopsCount: 2,
     });
-    expect(lines).toHaveLength(1);
     const jsonOut = JSON.parse(lines[0]);
-    expect(jsonOut.dryRun).toBe(true);
-    expect(jsonOut.batches).toHaveLength(6);
+    expect(jsonOut.targets).toHaveLength(3);
+    expect(jsonOut.runs).toHaveLength(6);
+    expect(jsonOut.runs[0].diagnosticsTriggered).toBeGreaterThan(0);
   });
 });

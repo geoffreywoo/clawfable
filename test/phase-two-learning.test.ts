@@ -160,6 +160,9 @@ describe('human-relative spread and breakout learning', () => {
     const observedWithFlops = observedEditorialExamples([...rows, globalBad, zeroImpressions, topicFlop], now);
     const energyFlops = buildCriticCalibrationFlops(observedWithFlops, 'energy');
     expect(energyFlops.map(f => f.id)).toEqual([topicFlop.xTweetId, globalBad.xTweetId]);
+    const vcFlop = bot(304, 8, { topic: 'investing', impressions: 1000, content: 'put fee structure in a deck.' });
+    const observedVc = observedEditorialExamples([...rows, globalBad, vcFlop], now);
+    expect(buildCriticCalibrationFlops(observedVc, 'vc').map(f => f.id)[0]).toBe(vcFlop.xTweetId);
   });
 
   it('does not calibrate legacy zero placeholders or editorial confidence as outcome predictions', () => {

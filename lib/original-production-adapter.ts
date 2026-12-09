@@ -123,6 +123,13 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
   const runId = session.job.id;
   const continuous = input.agentId === '13' && input.durableGeneration === true;
   const tournament = continuous && usesTournamentRouting();
+  let writers: AiModelTarget[] = [];
+  const hasBlindCriticForRun = () => Boolean(
+    tournament
+    && resolveTournamentBlindCriticTarget(
+      (writers.length ? writers : resolveTournamentWriterTargets(runId)).map(writer => writer.provider),
+    ),
+  );
   const previousSelectedIdea = (session.job.checkpoints.selectedIdeas as string[] | undefined)?.[0];
   // An old dispatched judgment may have an unresolved provider commitment or a
   // saved raw response. Its request must replay exactly, without added history.
@@ -160,7 +167,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
     spendContext: { ...aiSpendContext(input.agentId, 'generation', runId, GENERATION_RUN_LIMIT_USD), ...input.spendContext,
       ...(tournament ? { dailyLimitUsd: Math.min(input.spendContext?.dailyLimitUsd ?? GEOFFREY_DAILY_AI_LIMIT_USD, GEOFFREY_DAILY_AI_LIMIT_USD) } : {}),
       downstreamReserveUsd: stage === 'idea_generation' || stage === 'idea_judgment' ? (tournament ? 1.65 : 1.1)
-        : stage === 'tweet_writing' ? (tournament ? .9 : .3) : 0 },
+        : stage === 'tweet_writing' ? (hasBlindCriticForRun() ? 1.2 : tournament ? .9 : .3) : 0 },
   });
   // Isolate the unchanged production decision policy behind one adapter. It
   // cannot retry, purchase rewrites, or silently switch to the candidate policy.
@@ -309,7 +316,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
     const ideationTargets = tournament
       ? await session.checkpoint('tournament_ideation_targets', async () => resolveTournamentIdeationTargets(runId))
       : [];
-    const writers = tournament ? await session.checkpoint('tournament_writer_targets', async () => resolveTournamentWriterTargets(runId)) : [];
+    writers = tournament ? await session.checkpoint('tournament_writer_targets', async () => resolveTournamentWriterTargets(runId)) : [];
     const loadRepetitionContextForAssessment = async (
       ideasForContext: IdeaCandidate[],
       subjectsForContext: Subject[],
@@ -325,9 +332,10 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         const [tweets, performance] = await Promise.all([
           getTweets(input.agentId), loadEditorialPerformance(input.agentId),
         ]);
-        const priorWinningPostId = subjectsForContext.find(subject => subject.priorWinningPostId)?.priorWinningPostId ?? null;
+        const priorWinningPostIds = [...new Set(subjectsForContext.map(subject => subject.priorWinningPostId).filter((id): id is string => Boolean(id)))];
+        const priorWinningPostId = priorWinningPostIds[0] ?? null;
         return buildOriginalRepetitionContext({
-          tweets, performance, agentId: input.agentId, priorWinningPostId,
+          tweets, performance, agentId: input.agentId, priorWinningPostId, priorWinningPostIds,
           query: [...ideasForContext.map(item => item.publicMove || item.claim), ...evaluations.map(entry => entry.draft.content)].join('\n'),
           now: Date.now(), viralLikesThreshold: input.analysis?.engagementPatterns?.viralThreshold,
         });
@@ -458,7 +466,15 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
           checkpoints: { ...job.checkpoints, experimentHoldout: source.experimentHoldout === true, styleMode: source.styleMode || 'standard' } }));
         const prompt = buildOriginalWritingPrompt({ idea: { ...idea, contentMode: idea.contentMode || source.editorialContext.contentMode, publicMove: idea.publicMove || idea.claim }, context: contextForOriginalMode(source.editorialContext, idea.contentMode || source.editorialContext.contentMode) });
         const writer: AiModelTarget | undefined = writers[slot] || writers[0];
-        const response = await call('tweet_writing', { ...prompt, ...(writer ? { modelChain: [writer] } : {}), modelStack: input.modelStack, timeoutMs: 120_000, maxTokens: 2400, temperature: .8 });
+        const slot1Exclusion = Boolean(
+          hasBlindCriticForRun() && slot === 1 && writers[0] && writer && writers[0].provider !== writer.provider,
+        );
+        const response = await call('tweet_writing', {
+          ...prompt,
+          ...(writer ? { modelChain: [writer] } : {}),
+          ...(slot1Exclusion ? { excludeProviders: [writers[0].provider] } : {}),
+          modelStack: input.modelStack, timeoutMs: 120_000, maxTokens: 2400, temperature: .8,
+        });
         const raw = parseArray(response.text, 'drafts');
         if (!Array.isArray(raw) || raw.length !== 3 || raw.some(draft => draft.ideaId !== idea.id || typeof draft.content !== 'string' || draft.content.trim().length < 12)) throw new Error('malformed_output');
         return raw.map((entry, index) => {
@@ -498,11 +514,14 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
             .map(row => [row.id, row]),
         ).values()];
         const originalEditorialContext = contextForOriginalMode(primarySubject.editorialContext, primaryIdea.contentMode || primarySubject.editorialContext.contentMode);
+        const repetitionKey = activeIdeas.length > 1
+          ? `repetition_context:${activeIdeas.map(item => item.id).join('+')}`
+          : `repetition_context:${primaryIdea.id}`;
         const originalRepetitionContext = await loadRepetitionContextForAssessment(
           activeIdeas,
           activeSubjects.length ? activeSubjects : [primarySubject],
           evaluations,
-          `repetition_context:${primaryIdea.id}`,
+          repetitionKey,
         );
         const selected = await qualifyOriginalDrafts({
           evaluations,

@@ -112,7 +112,8 @@ import { getAutonomyConfidenceThreshold } from './autonomy-policy';
 import { isUnderTestedBanditArm, scoreLearnedArmPrior, scoreTopicBanditSignal, type TopicBanditSignal } from './bandit';
 import { DYNAMIC_SEED_TTL_DAYS, pruneExpiredDynamicSeeds, type DynamicIdeaSeed } from './seed-synthesis';
 import { selectApprovedEditExamples, type ApprovedEditExample } from './learning-loop';
-import { editorialTopicOutcomePriorFor, type EditorialTopicOutcomeLearning, type EditorialTopicOutcomePrior } from './editorial-topic-learning';
+import { editorialTopicKey, editorialTopicOutcomePriorFor, type EditorialTopicOutcomeLearning, type EditorialTopicOutcomePrior } from './editorial-topic-learning';
+import { canonicalizeLearningTopic } from './learning-topic';
 import { getAuthorityProofIssue } from './virality-signals';
 import {
   inferAudienceSegment,
@@ -2429,7 +2430,13 @@ export function buildGenerationBriefsV2({
     return true;
   };
 
-  const recentTopicKeys = new Set(committedTweets.slice(0, 4).map((tweet) => topicKey(tweet.topic || '')));
+  const recentTopicKeys = new Set<string>();
+  for (const tweet of committedTweets.slice(0, 4)) {
+    const raw = tweet.topic || '';
+    if (raw.trim()) recentTopicKeys.add(topicKey(raw));
+    const canon = editorialTopicKey(canonicalizeLearningTopic({ topic: raw, content: '' }));
+    if (canon && canon !== 'general') recentTopicKeys.add(`canonical:${canon}`);
+  }
   const operatorCandidates = operatorTopicCandidates({ voiceProfile, analysis, learnings, style })
     .filter((candidate) => !geoffreyPortfolio || operatorCandidateDomain(candidate) !== 'crypto')
     .filter((candidate) => !isGenerationSubjectBlocked(
@@ -2438,8 +2445,10 @@ export function buildGenerationBriefsV2({
     )).map(candidate => {
       // Outcomes can adjust an already-qualified subject's allocation, never
       // create owner interest or outrank explicit requests/current sources.
-      const prior = durable ? editorialTopicOutcomePriorFor(topicOutcomeLearning, candidate.topic,
-        recentTopicKeys.has(topicKey(candidate.topic))) : undefined;
+      const candCanon = editorialTopicKey(canonicalizeLearningTopic({ topic: candidate.topic, content: '' }));
+      const recentlyCommitted = recentTopicKeys.has(topicKey(candidate.topic))
+        || Boolean(candCanon && candCanon !== 'general' && recentTopicKeys.has(`canonical:${candCanon}`));
+      const prior = durable ? editorialTopicOutcomePriorFor(topicOutcomeLearning, candidate.topic, recentlyCommitted) : undefined;
       return prior ? { ...candidate, topicOutcomeLearning: prior } : candidate;
     });
 
@@ -6594,7 +6603,7 @@ export function draftSourceCopyInputs(evaluation: Pick<DraftEvaluation, 'sourceD
 const NOISY_REGISTER_FLOOR_DIAGNOSTICS = new Set([
   'final_native_voice_below_floor',
   'final_casual_startup_below_floor',
-  'final_voice_drift_risk',
+  'final_voice_drift',
   'final_stiffness_risk',
 ]);
 
@@ -6633,6 +6642,7 @@ export function originalMultiPremiseAssessmentContext(
   repetitionContext?: OriginalRepetitionContext,
   fallbackEditorialContext?: OriginalEditorialContext,
 ) {
+  if (!entries.length) throw new Error('original_editorial_context_required');
   const perIdea: Array<{
     idea: IdeaCandidate;
     brief: GenerationBriefV2;
@@ -6640,12 +6650,13 @@ export function originalMultiPremiseAssessmentContext(
     sourceComparators: ReturnType<typeof draftSourceCopyInputs>;
     calibrationFlops: NonNullable<OriginalEditorialContext['calibrationFlops']>;
   }> = [];
+  const multiPremise = new Set(entries.map(entry => entry.idea.id)).size > 1;
   const seenIdeas = new Set<string>();
   for (const entry of entries) {
     if (seenIdeas.has(entry.idea.id)) continue;
     seenIdeas.add(entry.idea.id);
-    const supplied = (entry.brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext
-      ?? fallbackEditorialContext;
+    const briefContext = (entry.brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext;
+    const supplied = multiPremise ? briefContext : (briefContext ?? fallbackEditorialContext);
     if (!supplied) throw new Error('original_editorial_context_required');
     const context = entry.idea.contentMode && entry.idea.contentMode !== supplied.contentMode
       ? contextForOriginalMode(supplied, entry.idea.contentMode) : supplied;
@@ -6662,7 +6673,8 @@ export function originalMultiPremiseAssessmentContext(
   const sharedKeys = [
     'author', 'voiceExamples', 'breakoutExampleIndices', 'stylePreferences',
     'recentShapes', 'saturatedShapes', 'authoredVoicePolicy', 'groundedTakePolicy',
-    'viralityLessons', 'frontierForecastProfile', 'contrastiveRegister', 'acceptedEdits', 'editorialSteering',
+    'viralityLessons', 'frontierForecastProfile', 'contrastiveRegister', 'acceptedEdits',
+    'editorialSteering', 'spreadEvidence', 'previousPremises',
   ] as const;
   const sharedContext: Partial<ReturnType<typeof originalModelContext>> = {};
   const firstCtx = perIdea[0].modelContext;
@@ -6709,9 +6721,10 @@ export function originalMultiPremiseAssessmentContext(
     (entry.draft.diagnosticCodes || []).filter(code => !NOISY_REGISTER_FLOOR_DIAGNOSTICS.has(code)),
   ] as const);
   const flopsMap = new Map<string, NonNullable<OriginalEditorialContext['calibrationFlops']>[number]>();
-  for (const item of perIdea) {
-    for (const flop of item.calibrationFlops) {
-      if (!flopsMap.has(flop.id) && flopsMap.size < 2) flopsMap.set(flop.id, flop);
+  for (let slot = 0; slot < 2 && flopsMap.size < 2; slot += 1) {
+    for (const item of perIdea) {
+      const flop = item.calibrationFlops[slot];
+      if (flop && !flopsMap.has(flop.id) && flopsMap.size < 2) flopsMap.set(flop.id, flop);
     }
   }
   const calibrationFlops = [...flopsMap.values()];
@@ -7484,7 +7497,7 @@ function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleCon
 }
 
 type ApprovedContender = Pick<DraftCandidate, 'id' | 'editorialDecision' | 'rewardPrediction' | 'scoreProvenance' | 'localPriorWeight' | 'globalPriorWeight'>
-  & { generationProvider?: string | null };
+  & { generationProvider?: string | null; ideaId?: string | null };
 
 /** Rank critic-accepted contenders by predicted spread outcome, breaking exact ties on editorial score. */
 export function rankContinuousContenders<T>(entries: T[], editorial: (entry: T) => number, outcome: (entry: T) => number): T[] {
@@ -7508,10 +7521,15 @@ function compareApprovedContenders<T>(entries: T[], describe: (entry: T) => Appr
     groups.get(row.critic)!.push(row);
   }
   const writerProviders = new Set(contenders.map(row => row.draft.generationProvider).filter(Boolean));
+  const distinctPremises = new Set(contenders.map(row => row.draft.ideaId).filter(Boolean));
+  const premiseCount = distinctPremises.size > 0 ? distinctPremises.size : 1;
+  const sharedRequestKey = contenders.length > 0
+    && new Set(contenders.map(row => row.decision.requestKey)).size === 1;
   let comparison: TournamentComparison | undefined;
-  if (tournament && groups.size === 1 && writerProviders.size > 1) {
+  if (tournament && groups.size === 1 && (writerProviders.size > 1 || distinctPremises.size > 1) && sharedRequestKey) {
     comparison = {
       method: 'blind_third_party_critic',
+      premiseCount,
       contenders: contenders.map(row => {
         const breakout = row.measures[row.measures.length - 1];
         return {
@@ -7529,7 +7547,7 @@ function compareApprovedContenders<T>(entries: T[], describe: (entry: T) => Appr
       }),
     };
   } else if (tournament && groups.size > 1 && [...groups.values()].every(group => group.length >= 2)) {
-    comparison = { method: 'critic_mean_centering', contenders: [] };
+    comparison = { method: 'critic_mean_centering', premiseCount, contenders: [] };
     const means = (rows: typeof contenders) =>
       rows[0].measures.map((_, i) => rows.reduce((sum, row) => sum + row.measures[i], 0) / rows.length);
     const common = means(contenders);
@@ -7575,7 +7593,8 @@ export function selectContinuousTournamentWinner(pool: RankedProtocolTweet[], mo
     const empiricalWeight = calibration.calibrationWeight >= 0 && calibration.calibrationWeight < 1 ? 1 - calibration.calibrationWeight : 1;
     return { ...candidate, rewardPrediction: empirical, predictedEngagementScore: empirical, actionRewardPrediction: zeroActionReward(empirical),
       globalPriorWeight: candidate.globalPriorWeight / empiricalWeight, localPriorWeight: candidate.localPriorWeight / empiricalWeight,
-      scoreProvenance: { ...provenance, predictedReward: empirical, predictionVersion: 'human-spread-2' as const } };
+      scoreProvenance: { ...provenance, predictedReward: empirical,
+        predictionVersion: (provenance.rawJudge === undefined ? 'human-spread-1' : 'human-spread-2') as 'human-spread-1' | 'human-spread-2' } };
   });
   const { ranked: [winner], comparison } = compareApprovedContenders(eligible, row => ({
     ...row, id: row.draftCandidateId!, editorialDecision: row.assessmentReceipt!.editorialDecision,
@@ -7589,7 +7608,9 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
   const writerProviders = [...new Set(
     eligible.map(entry => entry.draft.generationProvider).filter((provider): provider is AiProvider => Boolean(provider)),
   )];
-  const orderedEligible = usesTournamentRouting() && writerProviders.length > 1
+  const distinctIdeas = new Set(eligible.map(entry => entry.idea.id));
+  const multiPremise = distinctIdeas.size > 1;
+  const orderedEligible = usesTournamentRouting() && (writerProviders.length > 1 || multiPremise)
     ? [...eligible].sort((left, right) => (
       createHash('sha256').update(`${left.draft.generationRunId}:${left.draft.id}`).digest('hex')
         .localeCompare(createHash('sha256').update(`${right.draft.generationRunId}:${right.draft.id}`).digest('hex'))
@@ -7611,8 +7632,6 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
   const model = (critic || chain[0])?.model;
   if (!model) throw new Error('copy_judgment_failed');
   const repetitionContext = input.originalRepetitionContext;
-  const distinctIdeas = new Set(orderedEligible.map(entry => entry.idea.id));
-  const multiPremise = distinctIdeas.size > 1;
   const assessmentContext = multiPremise
     ? originalMultiPremiseAssessmentContext(orderedEligible, repetitionContext, input.originalEditorialContext)
     : originalAssessmentContext(context, first, repetitionContext, orderedEligible.map(entry => entry.draft));
@@ -7699,7 +7718,7 @@ export async function qualifyContinuousOriginalDrafts({ evaluations, input, call
   const writerProviders = [...new Set(
     active.map(row => row.draft.generationProvider).filter((provider): provider is AiProvider => Boolean(provider)),
   )];
-  const blindCritic = usesTournamentRouting() && distinctIdeas.size >= 1 && distinctIdeas.size <= 2 && writerProviders.length > 1
+  const blindCritic = usesTournamentRouting() && distinctIdeas.size >= 1 && distinctIdeas.size <= 2 && (writerProviders.length > 1 || distinctIdeas.size > 1)
     ? resolveTournamentBlindCriticTarget(writerProviders)
     : null;
   const groups = new Map<string, DraftEvaluation[]>();

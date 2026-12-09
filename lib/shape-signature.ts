@@ -16,7 +16,7 @@ function openingClass(text: string): DraftOpeningClass {
   if (PRODUCT_WISHLIST_TEMPLATE.exec(text)?.index === 0
     || /^(?:[\w-]+\s+){0,2}product (?:idea|i['’]d like)\s*:/i.test(text)) return 'first_person_wishlist';
   if (preferenceOpening.test(text)) return 'first_person_preference';
-  if (/^(?:i(?:['’]d|['’]ll| would| will)? (?:bet|buy|sell|take|back|expect)|i['’]m (?:betting|long|short)|my bet)\b/i.test(text)) return 'first_person_bet';
+  if (/^(?:i(?:['’]d|['’]ll| would| will)? (?:bet|buy|sell|take|back|expect)|i(?:'m|’m| am) (?:betting|long|short)|my bet)\b/i.test(text)) return 'first_person_bet';
   if (imperativePrescriptionOpening.test(text)) return 'imperative_prescription';
   if (/^(?:either|if|unless|suppose|assuming)\b/i.test(text)) return 'conditional_either';
   if (attributedSays.exec(text)?.index === 0 || /^(?:per @|from @|@\w{1,15}(?:['’]s\s+|\s+just\s+))/i.test(text)) return 'attributed_news';

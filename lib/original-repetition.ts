@@ -441,6 +441,7 @@ function validPerformance(row: TweetPerformance, now: number): boolean {
 export function buildOriginalRepetitionContext(input: {
   tweets: Tweet[]; performance: TweetPerformance[]; query: string; now?: number; agentId?: string; viralLikesThreshold?: number;
   priorWinningPostId?: string | null;
+  priorWinningPostIds?: string[];
   preferReturn?: (comparator: OriginalRepetitionComparator) => boolean;
 }): OriginalRepetitionContext {
   const now = input.now ?? Date.now();
@@ -548,8 +549,12 @@ export function buildOriginalRepetitionContext(input: {
   const balanced = [...positive].sort((a, b) => retrievalScore(b) - retrievalScore(a) || lexicalRank.get(a.tweetId)! - lexicalRank.get(b.tweetId)!);
   const reusable = relevant.filter(row => row.reuseEligible);
   const preferred = new Set(input.preferReturn ? reusable.filter(input.preferReturn) : []);
+  const pinnedWinners = new Set([
+    ...(input.priorWinningPostId ? [input.priorWinningPostId] : []),
+    ...(input.priorWinningPostIds || []),
+  ]);
   const winners = reusable.sort((a, b) =>
-    Number(b.tweetId === input.priorWinningPostId) - Number(a.tweetId === input.priorWinningPostId)
+    Number(pinnedWinners.has(b.tweetId)) - Number(pinnedWinners.has(a.tweetId))
     || Number(preferred.has(b)) - Number(preferred.has(a))
     || Number(b.viralEvidence?.criterion !== 'mature_relative_spread') - Number(a.viralEvidence?.criterion !== 'mature_relative_spread')
     || (b.viralEvidence?.amplification || 0) - (a.viralEvidence?.amplification || 0)).slice(0, 4);

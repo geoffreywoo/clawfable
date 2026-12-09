@@ -2,6 +2,7 @@ import { getPerformanceHistory, getVoiceCorpusSnapshot } from './kv-storage';
 import { buildHumanBaseline, latestMatureMeasurements, reachesBreakoutPercentile, verifiedHumanOriginal } from './human-spread';
 import { endorsementGatedSpreadEngagement } from './performance-signals';
 import { buildFrontierForecastLearningProfile } from './frontier-forecast-learning';
+import { canonicalizeLearningTopic } from './learning-topic';
 import { classifyGeoffreyTopicDomain } from './source-planner';
 import type { TweetPerformance, VoiceCorpusSnapshot } from './types';
 
@@ -48,11 +49,13 @@ export function observedEditorialExamples(history: TweetPerformance[], now: numb
 export function buildCriticCalibrationFlops(evidence: ReturnType<typeof observedEditorialExamples>, topic?: string) {
   const normalizedTopic = topic?.trim().toLowerCase() || '';
   const domain = normalizedTopic ? classifyGeoffreyTopicDomain(normalizedTopic) : 'other';
+  const canonical = normalizedTopic ? canonicalizeLearningTopic({ topic: normalizedTopic, content: '' }) : 'general';
   const topicMatched = normalizedTopic
     ? evidence.flops.filter(row =>
       row.content && row.content.length <= 400
       && (row.topic?.trim().toLowerCase() === normalizedTopic
-        || (domain !== 'other' && classifyGeoffreyTopicDomain(row.topic || '') === domain)),
+        || (domain !== 'other' && classifyGeoffreyTopicDomain(row.topic || '') === domain)
+        || (canonical !== 'general' && canonicalizeLearningTopic({ topic: row.topic || '', content: '' }) === canonical)),
     )
     : [];
   const pool = [
@@ -66,8 +69,10 @@ export function buildCriticCalibrationFlops(evidence: ReturnType<typeof observed
 
 export function editorialExamplesForTopic(evidence: ReturnType<typeof observedEditorialExamples>, topic: string) {
   const domain = classifyGeoffreyTopicDomain(topic);
+  const canonical = canonicalizeLearningTopic({ topic, content: '' });
   const affinity = (row: TweetPerformance) => row.topic?.trim().toLowerCase() === topic.trim().toLowerCase()
-    || domain !== 'other' && classifyGeoffreyTopicDomain(row.topic || '') === domain;
+    || domain !== 'other' && classifyGeoffreyTopicDomain(row.topic || '') === domain
+    || canonical !== 'general' && canonicalizeLearningTopic({ topic: row.topic || '', content: '' }) === canonical;
   const hit = evidence.winners.find(row => affinity(row) && row.content.length <= 600);
   const flop = evidence.flops.find(row => affinity(row) && row.content.length <= 600);
   const viralityLessons = evidence.winners.filter(affinity).slice(0, 3).map(row => ({

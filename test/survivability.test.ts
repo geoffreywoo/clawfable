@@ -387,6 +387,24 @@ describe('pickDiverseTweet', () => {
     expect(pickDiverseTweet(queue, recent)?.id).toBe('diverse-opener');
   });
 
+  it('does not penalize single back-to-back bold openers or demote expiring breaking news', () => {
+    const queue = [
+      makeTweet({ id: 'bold-bet', format: 'hot_take', topic: 'Energy', content: 'i bet transformers gate AI capacity.' }),
+      makeTweet({ id: 'fallback', format: 'short_punch', topic: 'Startups', content: 'Founders skip boring logistics.' }),
+    ];
+    expect(pickDiverseTweet(queue, [{ format: 'short_punch', topic: 'Compute', content: 'i bet memory sets cost.' }])?.id).toBe('bold-bet');
+
+    const now = Date.parse('2026-12-09T00:00:00Z');
+    const breakingQueue = [
+      makeTweet({
+        id: 'expiring-news', format: 'question', topic: 'Silicon', content: 'why did foundry lead times jump?',
+        storyClusterId: 'story-1', expiresAt: new Date(now + 4 * 3600_000).toISOString(),
+      } as Partial<Tweet>),
+      makeTweet({ id: 'evergreen', format: 'short_punch', topic: 'Startups', content: 'Great founders ship faster.' }),
+    ];
+    expect(pickDiverseTweet(breakingQueue, [{ format: 'short_punch', topic: 'AI', content: 'why are labs hiring?' }], now)?.id).toBe('expiring-news');
+  });
+
   it('returns the top-ranked draft when there is no recent history', () => {
     // The caller passes the queue best-first; the first autopilot post after
     // launch has no history and must not fall to the worst-ranked draft.

@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { AUTHORED_VOICE_POLICY_VERSION } from '../lib/authored-voice-policy';
+import { seededBanditRandom } from '../lib/bandit-sampling';
 import {
   EDITORIAL_ASSESSMENT_SCHEMA,
   candidateEditorialDecision,
@@ -9,9 +10,8 @@ import {
   parseEditorialAssessment,
   type EditorialAssessment,
 } from '../lib/editorial-contract';
-import { GROUNDED_TAKE_POLICY_VERSION } from '../lib/grounded-take-policy';
 import {
-  ORIGINAL_EDITORIAL_CONTEXT_VERSION,
+  buildOriginalEditorialContext,
   eligibleOriginalVoiceExamples,
   type OriginalEditorialContext,
   type OriginalVoiceExample,
@@ -25,10 +25,11 @@ import {
 import { originalModelContext } from '../lib/original-prompts';
 import {
   assessRollingShapeDiversity,
-  classifyDraftShapeSignature,
-  getSaturatedShapes,
   isPrescriptiveDraft,
+  PRODUCT_WISHLIST_TEMPLATE,
 } from '../lib/shape-signature';
+import type { VoiceProfile } from '../lib/soul-parser';
+import type { SubjectPacket } from '../lib/subject-packet';
 import {
   GEOFFREY_KNOWN_BAD_EVAL,
   GEOFFREY_NATIVE_EVAL,
@@ -37,13 +38,18 @@ import {
 import { loadEnvFileIntoProcess } from './clawfable';
 
 export type EvalCohort = 'native' | 'known_bad' | 'near_miss';
-export type CalibrationProvider = 'anthropic' | 'openai' | 'google';
+export type CalibrationProvider = 'anthropic' | 'openai' | 'google' | 'all';
+export type CalibrationScenario = 'baseline' | 'saturated';
 
 export interface CliArgs {
   envFile?: string;
   provider: CalibrationProvider;
+  scenario: CalibrationScenario;
   nearMissLimit: number;
   batchSize: number;
+  repeats: number;
+  seed: string;
+  preserveCase: boolean;
   dryRun: boolean;
   json: boolean;
 }
@@ -95,19 +101,39 @@ export function stripKvEnv(targetEnv: Record<string, string | undefined> = proce
   return removed;
 }
 
-const RECENT_ORIGINALS_SAMPLE = [
+const FROZEN_OBSERVED_AT = '2026-12-01T00:00:00.000Z';
+const FROZEN_EXPIRES_AT = '2026-12-04T00:00:00.000Z';
+
+const BASELINE_ORIGINALS_SAMPLE = [
   'gpus are cheap until you try to wire a hundred megawatts to a substation.',
-  'build the boring battery supply chain first, worry about the humanoid demo later.',
-  'every hardware founder thinks speed is tapeout.\n\nthe actual bottleneck is six months of qualification.',
-  'nuclear timelines compress fast once utilities stop pretending software margins apply to concrete.',
   'why does every defense startup pitch software when the procurement bottleneck is forging capacity?',
+  'nuclear timelines compress fast once utilities stop pretending software margins apply to concrete.',
+  'if labs keep bidding up transformer lead times, power developers end up owning the margin.',
+  'defense procurement rewards whoever already survived a three-year qualification cycle.',
 ];
+
+// Exercises stacked two-beat saturation, 4-of-5 imperative streak, and wishlist saturation.
+const SATURATED_ORIGINALS_SAMPLE = [
+  'build the boring battery supplier first.\n\nworry about the demo later.',
+  'put telemetry on the factory crane before redesigning the workflow.\n\nthe log reveals the shift failure.',
+  'i want an ai agent that reads supplier certs before funding day.',
+  'keep the turbine supply contract simple.\n\nqualification takes longer than capital raises.',
+  'show the unit cost at volume before claiming deployment speed.',
+];
+
+export function getScenarioRecentOriginals(scenario: CalibrationScenario): string[] {
+  return scenario === 'saturated' ? [...SATURATED_ORIGINALS_SAMPLE] : [...BASELINE_ORIGINALS_SAMPLE];
+}
 
 export function parseCliArgs(argv: string[]): CliArgs {
   const args: CliArgs = {
-    provider: 'anthropic',
+    provider: 'all',
+    scenario: 'saturated',
     nearMissLimit: 15,
     batchSize: 6,
+    repeats: 1,
+    seed: 'critic-v3-bench-1',
+    preserveCase: false,
     dryRun: false,
     json: false,
   };
@@ -117,15 +143,33 @@ export function parseCliArgs(argv: string[]): CliArgs {
       args.json = true;
     } else if (token === '--dry-run') {
       args.dryRun = true;
+    } else if (token === '--preserve-case') {
+      args.preserveCase = true;
     } else if (token === '--env-file') {
       args.envFile = argv[++i];
       if (!args.envFile) throw new Error('Missing value after --env-file');
     } else if (token === '--provider') {
       const value = argv[++i];
-      if (value !== 'anthropic' && value !== 'openai' && value !== 'google') {
-        throw new Error('--provider must be "anthropic", "openai", or "google"');
+      if (value !== 'anthropic' && value !== 'openai' && value !== 'google' && value !== 'all') {
+        throw new Error('--provider must be "anthropic", "openai", "google", or "all"');
       }
       args.provider = value;
+    } else if (token === '--scenario') {
+      const value = argv[++i];
+      if (value !== 'baseline' && value !== 'saturated') {
+        throw new Error('--scenario must be "baseline" or "saturated"');
+      }
+      args.scenario = value;
+    } else if (token === '--seed') {
+      const value = argv[++i];
+      if (!value) throw new Error('Missing value after --seed');
+      args.seed = value;
+    } else if (token === '--repeats') {
+      const raw = Number(argv[++i]);
+      if (!Number.isInteger(raw) || raw < 1 || raw > 10) {
+        throw new Error('--repeats must be an integer between 1 and 10');
+      }
+      args.repeats = raw;
     } else if (token === '--near-miss-limit') {
       const raw = Number(argv[++i]);
       if (!Number.isInteger(raw) || raw < 0 || raw > GEOFFREY_NEAR_MISS_EVAL.length) {
@@ -139,7 +183,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
       }
       args.batchSize = raw;
     } else if (token === '--help' || token === '-h') {
-      console.log('Usage: tsx scripts/calibrate-critic-v3.ts [--env-file .env.astra-audit.local] [--provider anthropic|openai|google] [--near-miss-limit 15] [--batch-size 6] [--dry-run] [--json]');
+      console.log('Usage: tsx scripts/calibrate-critic-v3.ts [--env-file .env.astra-audit.local] [--provider anthropic|openai|google|all] [--scenario baseline|saturated] [--repeats 1] [--seed critic-v3-bench-1] [--preserve-case] [--near-miss-limit 15] [--batch-size 6] [--dry-run] [--json]');
       process.exit(0);
     } else {
       throw new Error(`Unknown flag: ${token}`);
@@ -179,9 +223,11 @@ function parseJsonRoot(text: string): Record<string, unknown> | null {
 export function loadVoiceAnchorsAndFlops(cwd: string = process.cwd()): {
   voiceExamples: OriginalVoiceExample[];
   calibrationFlops: Array<{ id: string; text: string; likes: number; reposts: number }>;
+  fixtureHash: string;
 } {
   const fixturePath = path.resolve(cwd, 'test/fixtures/virality-measurements.json');
-  const parsed = JSON.parse(readFileSync(fixturePath, 'utf8')) as {
+  const rawFixture = readFileSync(fixturePath, 'utf8');
+  const parsed = JSON.parse(rawFixture) as {
     nativeCandidates: Array<[string, string, string, string, string, string, number, number, number, number, number, number, unknown, boolean]>;
     decemberLowSpread: Array<[string, string, string, string, string, string, number, number, number, number, number, number, unknown, boolean]>;
   };
@@ -189,9 +235,9 @@ export function loadVoiceAnchorsAndFlops(cwd: string = process.cwd()): {
   const nativeEvalNormalized = new Set(GEOFFREY_NATIVE_EVAL.map(normalizeText));
   const candidateAnchors = parsed.nativeCandidates
     .filter((row) => typeof row[2] === 'string' && row[2].trim().length > 0 && row[2].length <= 800)
+    .filter((row) => !/https?:\/\/\S+/i.test(row[2]))
     .filter((row) => !nativeEvalNormalized.has(normalizeText(row[2])));
 
-  // Pick 6 diverse non-overlapping @geoffwoo voice anchors; top 2 by likes get breakout reason.
   const rankedByLikes = [...candidateAnchors].sort((a, b) => Number(b[6] || 0) - Number(a[6] || 0));
   const chosenRows = rankedByLikes.slice(0, 6);
   const voiceExamples: OriginalVoiceExample[] = eligibleOriginalVoiceExamples(
@@ -216,7 +262,19 @@ export function loadVoiceAnchorsAndFlops(cwd: string = process.cwd()): {
       reposts: Number(row[7] || 0),
     }));
 
-  return { voiceExamples, calibrationFlops };
+  const fixtureHash = createHash('sha256')
+    .update(JSON.stringify({
+      measurements: createHash('sha256').update(rawFixture).digest('hex'),
+      nativeEval: GEOFFREY_NATIVE_EVAL,
+      knownBadEval: GEOFFREY_KNOWN_BAD_EVAL,
+      nearMissEval: GEOFFREY_NEAR_MISS_EVAL,
+      anchors: voiceExamples.map((e) => e.id),
+      flops: calibrationFlops.map((f) => f.id),
+    }))
+    .digest('hex')
+    .slice(0, 16);
+
+  return { voiceExamples, calibrationFlops, fixtureHash };
 }
 
 export function sampleNearMisses(limit: number): string[] {
@@ -243,29 +301,43 @@ export function sampleNearMisses(limit: number): string[] {
   ];
 }
 
-export function buildInterleavedPool(nearMissLimit: number): EvalItem[] {
-  const rawByCohort: Array<{ cohort: EvalCohort; items: string[] }> = [
-    { cohort: 'native', items: [...GEOFFREY_NATIVE_EVAL] },
-    { cohort: 'known_bad', items: [...GEOFFREY_KNOWN_BAD_EVAL] },
-    { cohort: 'near_miss', items: sampleNearMisses(nearMissLimit) },
+export interface PoolOptions {
+  seed?: string;
+  preserveCase?: boolean;
+  scenario?: CalibrationScenario;
+}
+
+export function buildInterleavedPool(nearMissLimit: number, options: PoolOptions = {}): EvalItem[] {
+  const preserveCase = options.preserveCase ?? false;
+  const scenario = options.scenario ?? 'saturated';
+  const seed = options.seed ?? 'critic-v3-bench-1';
+  const recentOriginals = getScenarioRecentOriginals(scenario);
+
+  const rawPool: Array<{ cohort: EvalCohort; content: string }> = [
+    ...GEOFFREY_NATIVE_EVAL.map((text) => ({ cohort: 'native' as const, content: preserveCase ? text : text.toLowerCase() })),
+    ...GEOFFREY_KNOWN_BAD_EVAL.map((text) => ({ cohort: 'known_bad' as const, content: preserveCase ? text : text.toLowerCase() })),
+    ...sampleNearMisses(nearMissLimit).map((text) => ({ cohort: 'near_miss' as const, content: preserveCase ? text : text.toLowerCase() })),
   ];
-  const interleaved: Array<{ cohort: EvalCohort; content: string }> = [];
-  const maxLen = Math.max(...rawByCohort.map((c) => c.items.length));
-  for (let i = 0; i < maxLen; i += 1) {
-    for (const bucket of rawByCohort) {
-      if (i < bucket.items.length) {
-        interleaved.push({ cohort: bucket.cohort, content: bucket.items[i] });
-      }
-    }
+
+  // Seeded Fisher-Yates shuffle decorrelates cohort identity from batch index and slot position.
+  const rand = seededBanditRandom(`${seed}:${scenario}:${preserveCase ? 'raw' : 'lower'}`);
+  for (let i = rawPool.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(rand() * (i + 1));
+    [rawPool[i], rawPool[j]] = [rawPool[j], rawPool[i]];
   }
-  return interleaved.map((entry, idx) => {
+
+  return rawPool.map((entry, idx) => {
     const id = `c${String(idx + 1).padStart(2, '0')}`;
-    const shape = assessRollingShapeDiversity(entry.content, RECENT_ORIGINALS_SAMPLE);
+    const shape = assessRollingShapeDiversity(entry.content, recentOriginals);
+    const diagnosticCodes = [...shape.diagnosticCodes];
+    if (PRODUCT_WISHLIST_TEMPLATE.test(entry.content)) {
+      diagnosticCodes.push('generic_product_wishlist');
+    }
     return {
       id,
       cohort: entry.cohort,
       content: entry.content,
-      diagnosticCodes: shape.diagnosticCodes,
+      diagnosticCodes: [...new Set(diagnosticCodes)],
       prescriptive: isPrescriptiveDraft(entry.content),
     };
   });
@@ -274,75 +346,41 @@ export function buildInterleavedPool(nearMissLimit: number): EvalItem[] {
 export function buildGeoffreyEvalContext(
   voiceExamples: OriginalVoiceExample[],
   calibrationFlops: Array<{ id: string; text: string; likes: number; reposts: number }>,
+  scenario: CalibrationScenario = 'saturated',
 ): OriginalEditorialContext {
-  const observedAt = new Date().toISOString();
-  const expiresAt = new Date(Date.now() + 72 * 3600_000).toISOString();
-  const recentShapes = RECENT_ORIGINALS_SAMPLE.map(classifyDraftShapeSignature);
-  const saturatedShapes = getSaturatedShapes(RECENT_ORIGINALS_SAMPLE);
-
-  const ownerRestrictions: OriginalEditorialContext['ownerRestrictions'] = [
-    {
-      id: 'owner:factual-boundary',
-      text: 'Never invent personal encounters, private conversations, customer quotes, or unverified metrics.',
-      kind: 'restriction',
-      source: 'owner_directive',
-    },
-  ];
-  const stylePreferences: OriginalEditorialContext['stylePreferences'] = [
-    {
-      id: 'soul:style:0',
-      text: 'technical operator/investor; compressed, casual, high-signal lowercase register',
-      kind: 'preference',
-      source: 'owner_directive',
-    },
-    {
-      id: 'soul:style:1',
-      text: 'Prefer concrete market/technical stakes and asymmetric human punches; avoid generic AI consultant scaffolding, balanced antithesis clichés, and polite wishlists.',
-      kind: 'preference',
-      source: 'owner_directive',
-    },
-  ];
-
-  return {
-    contextVersion: ORIGINAL_EDITORIAL_CONTEXT_VERSION,
-    authoredVoicePolicy: AUTHORED_VOICE_POLICY_VERSION,
-    groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION,
-    author: {
-      accountHandle: 'geoffwoo',
-      summary: 'Founder and investor writing with sharp, casual, direct conviction on AI, silicon, hardware, robotics, energy, markets, and startup craft.',
-      topics: ['AI', 'hardware', 'silicon', 'robotics', 'energy', 'markets', 'startups'],
-    },
-    subject: {
-      subject: 'Standalone @geoffwoo post calibration across AI, hardware, silicon, robotics, energy, markets, and startups',
-      sourceIds: [],
-      observedAt,
-      expiresAt,
-      permittedModes: ['opinion', 'prediction'],
-    },
-    contentMode: 'opinion',
-    modeGuidance: 'Evaluate each standalone post independently on voice authenticity, crispness, conviction, and share-worthiness without demanding topic uniformity across candidates.',
-    forecastExpectations: [],
-    ownerRestrictions,
-    stylePreferences,
-    ownerGuidance: [
-      ...ownerRestrictions.map((r) => `Restriction: ${r.text}`),
-      ...stylePreferences.map((p) => `Style preference, assessed editorially: ${p.text}`),
+  // Neutral @geoffwoo VoiceProfile built via production builder with zero rubric-spoiler hints.
+  const voiceProfile: VoiceProfile = {
+    accountHandle: 'geoffwoo',
+    tone: 'technical operator/investor',
+    topics: ['AI', 'hardware', 'silicon', 'robotics', 'energy', 'markets', 'startups'],
+    antiGoals: [
+      'Never invent personal encounters, private conversations, customer quotes, or unverified metrics.',
     ],
-    supportedFacts: [],
-    unresolvedClaims: [],
-    previousPremises: [],
-    voiceExamples: voiceExamples.map((e) => e.content),
-    exampleRefs: voiceExamples.map((e) => ({
-      id: e.id,
-      provenance: e.provenance,
-      ...(e.selectionReason ? { selectionReason: e.selectionReason } : {}),
-    })),
-    exampleUse: 'Examples demonstrate diction, rhythm, compression and register only. Judge whether each candidate carries comparable bite and native register.',
-    recentShapes,
-    saturatedShapes,
-    calibrationFlops,
-    excludedApplicationSections: [],
+    communicationStyle: 'compressed, casual, direct voice on startups, hardware, frontier AI, capital allocation, and industrial bottlenecks.',
+    summary: 'Venture investor and founder writing direct, high-conviction observations on startups, AI, hardware, energy, and markets.',
   };
+
+  const subject: SubjectPacket = {
+    version: 'subject-packet-1',
+    clockKind: 'editorial_horizon',
+    subject: 'Standalone @geoffwoo post across AI, hardware, silicon, robotics, energy, markets, and startups',
+    sourceIds: [],
+    supportedFacts: [],
+    unverifiedContext: null,
+    permittedModes: ['opinion', 'prediction'],
+    observedAt: FROZEN_OBSERVED_AT,
+    expiresAt: FROZEN_EXPIRES_AT,
+    interest: { kind: 'durable_interest', relevance: 0.9 },
+  };
+
+  return buildOriginalEditorialContext({
+    voiceProfile,
+    subject,
+    contentMode: 'opinion',
+    voiceExamples,
+    recentOriginals: getScenarioRecentOriginals(scenario),
+    calibrationFlops,
+  });
 }
 
 function median(values: number[]): number {
@@ -360,6 +398,7 @@ function mean(values: number[]): number {
 export function summarizeCohort(cohort: EvalCohort, rows: EvalOutcome[]) {
   const scores = rows.map((r) => r.editorialScore);
   const finiteRanks = rows.map((r) => r.breakoutRank).filter((v) => Number.isFinite(v));
+  const rejectedByFloorCount = rows.length - finiteRanks.length;
   const highBarCount = rows.filter((r) => r.editorialScore >= 0.85).length;
   const acceptedCount = rows.filter((r) => r.accepted).length;
   return {
@@ -369,7 +408,8 @@ export function summarizeCohort(cohort: EvalCohort, rows: EvalOutcome[]) {
     median: median(scores),
     mean: mean(scores),
     max: rows.length ? Math.max(...scores) : 0,
-    meanBreakoutRank: mean(finiteRanks),
+    meanBreakoutRank: finiteRanks.length ? mean(finiteRanks) : null,
+    rejectedByFloorCount,
     ge085Count: highBarCount,
     ge085Rate: rows.length ? highBarCount / rows.length : 0,
     acceptedCount,
@@ -480,50 +520,75 @@ export async function runCalibrateCriticCli(
     import('../lib/kv-storage'),
   ]);
 
-  const targetModel = args.provider === 'openai'
-    ? { provider: 'openai' as const, model: OPENAI_ASTRA_MODEL }
-    : args.provider === 'google'
-      ? { provider: 'google' as const, model: GEMINI_CARBON_MODEL }
-      : { provider: 'anthropic' as const, model: 'claude-fable-5' };
-
-  const { voiceExamples, calibrationFlops } = loadVoiceAnchorsAndFlops(cwd);
-  const context = buildGeoffreyEvalContext(voiceExamples, calibrationFlops);
-  const pool = buildInterleavedPool(args.nearMissLimit);
-  const batches = buildCalibrationBatches(pool, args.batchSize, context, targetModel.model);
-
-  const cohortCounts = {
-    native: pool.filter((item) => item.cohort === 'native').length,
-    known_bad: pool.filter((item) => item.cohort === 'known_bad').length,
-    near_miss: pool.filter((item) => item.cohort === 'near_miss').length,
+  const targetByProvider = {
+    anthropic: { provider: 'anthropic' as const, model: 'claude-fable-5' },
+    openai: { provider: 'openai' as const, model: OPENAI_ASTRA_MODEL },
+    google: { provider: 'google' as const, model: GEMINI_CARBON_MODEL },
   };
+  const targets = args.provider === 'all'
+    ? [targetByProvider.anthropic, targetByProvider.openai, targetByProvider.google]
+    : [targetByProvider[args.provider]];
+
+  const { voiceExamples, calibrationFlops, fixtureHash } = loadVoiceAnchorsAndFlops(cwd);
+  const context = buildGeoffreyEvalContext(voiceExamples, calibrationFlops, args.scenario);
 
   if (args.dryRun) {
+    const runs = targets.flatMap((target) =>
+      Array.from({ length: args.repeats }, (_, repeatIndex) => {
+        const repeatSeed = args.repeats === 1 ? args.seed : `${args.seed}:r${repeatIndex + 1}`;
+        const pool = buildInterleavedPool(args.nearMissLimit, {
+          seed: repeatSeed,
+          preserveCase: args.preserveCase,
+          scenario: args.scenario,
+        });
+        const batches = buildCalibrationBatches(pool, args.batchSize, context, target.model);
+        return {
+          targetModel: target,
+          repeat: repeatIndex + 1,
+          seed: repeatSeed,
+          poolSize: pool.length,
+          diagnosticsTriggered: pool.filter((item) => item.diagnosticCodes.length > 0).length,
+          cohortCounts: {
+            native: pool.filter((item) => item.cohort === 'native').length,
+            known_bad: pool.filter((item) => item.cohort === 'known_bad').length,
+            near_miss: pool.filter((item) => item.cohort === 'near_miss').length,
+          },
+          batches: batches.map((b) => ({
+            batchIndex: b.batchIndex,
+            requestKey: b.requestKey,
+            itemIds: b.batch.map((item) => item.id),
+            cohorts: b.batch.map((item) => item.cohort),
+            systemChars: b.system.length,
+            promptChars: b.prompt.length,
+          })),
+        };
+      }),
+    );
+
     const dryRunReport = {
       dryRun: true,
       criticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION,
       threshold: ORIGINAL_EDITORIAL_QUALITY_THRESHOLD,
-      targetModel,
+      fixtureHash,
+      scenario: args.scenario,
+      preserveCase: args.preserveCase,
+      saturatedShapes: context.saturatedShapes || [],
       voiceExampleCount: voiceExamples.length,
       calibrationFlopsCount: calibrationFlops.length,
-      poolSize: pool.length,
-      cohortCounts,
-      batchCount: batches.length,
-      batches: batches.map((b) => ({
-        batchIndex: b.batchIndex,
-        requestKey: b.requestKey,
-        itemIds: b.batch.map((item) => item.id),
-        cohorts: b.batch.map((item) => item.cohort),
-        systemChars: b.system.length,
-        promptChars: b.prompt.length,
-      })),
+      targets,
+      repeats: args.repeats,
+      runs,
     };
     if (args.json) {
       stdout(JSON.stringify(dryRunReport, null, 2));
     } else {
-      stdout(`\n=== Critic v3 Calibration DRY RUN (${ORIGINAL_EDITORIAL_CRITIC_VERSION} | ${targetModel.provider}:${targetModel.model} | threshold=${ORIGINAL_EDITORIAL_QUALITY_THRESHOLD}) ===`);
-      stdout(`Anchors: ${voiceExamples.length} human examples | Flops: ${calibrationFlops.length} | Pool: ${pool.length} items (native=${cohortCounts.native}, known_bad=${cohortCounts.known_bad}, near_miss=${cohortCounts.near_miss}) | Batches: ${batches.length}`);
-      for (const b of dryRunReport.batches) {
-        stdout(`- batch ${b.batchIndex}: items=[${b.itemIds.join(',')}] cohorts=[${b.cohorts.join(',')}] sysChars=${b.systemChars} promptChars=${b.promptChars} reqKey=${b.requestKey.slice(0, 12)}`);
+      stdout(`\n=== Critic v3 Calibration DRY RUN (${ORIGINAL_EDITORIAL_CRITIC_VERSION} | fixture=${fixtureHash} | scenario=${args.scenario} | lowercase=${!args.preserveCase}) ===`);
+      stdout(`Anchors: ${voiceExamples.length} URL-free human examples | Flops: ${calibrationFlops.length} | SaturatedShapes: [${(context.saturatedShapes || []).join(',')}] | Targets: ${targets.map((t) => `${t.provider}:${t.model}`).join(', ')} | Repeats: ${args.repeats}`);
+      for (const run of runs) {
+        stdout(`  Target ${run.targetModel.provider}:${run.targetModel.model} (repeat=${run.repeat}, seed=${run.seed}, diagTriggered=${run.diagnosticsTriggered}/${run.poolSize}):`);
+        for (const b of run.batches) {
+          stdout(`  - batch ${b.batchIndex}: items=[${b.itemIds.join(',')}] cohorts=[${b.cohorts.join(',')}] reqKey=${b.requestKey.slice(0, 12)}`);
+        }
       }
       stdout('Dry run completed cleanly without calling generateText.');
     }
@@ -544,86 +609,122 @@ export async function runCalibrateCriticCli(
   });
 
   const runId = `critic-v3-cal-${Date.now()}`;
-  const outcomes: EvalOutcome[] = [];
-  let totalInputTokens = 0;
-  let totalOutputTokens = 0;
+  const providerResults: Array<{
+    targetModel: { provider: 'anthropic' | 'openai' | 'google'; model: string };
+    repeatsCompleted: number;
+    tokens: { input: number; output: number };
+    summaries: ReturnType<typeof summarizeCohort>[];
+    misclassified: EvalOutcome[];
+    batchErrors: string[];
+  }> = [];
 
-  for (const { batch, system, prompt, requestKey, jsonSchema } of batches) {
-    const result = await generateText({
-      task: 'copy_judgment',
-      modelChain: [targetModel],
-      system,
-      prompt,
-      maxTokens: 8192,
-      timeoutMs: 90_000,
-      openAiReasoningEffort: 'medium',
-      spendContext: {
-        agentId: agent.id,
-        runId,
-        operation: 'critic_v3_calibration',
-        task: 'copy_judgment',
-        requestKey,
-      },
-      jsonSchema,
-    });
+  for (const targetModel of targets) {
+    const outcomes: EvalOutcome[] = [];
+    const batchErrors: string[] = [];
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
 
-    totalInputTokens += result.inputTokens ?? 0;
-    totalOutputTokens += result.outputTokens ?? 0;
-
-    const root = parseJsonRoot(result.text);
-    const rawRows = Array.isArray(root?.assessments) ? root.assessments as Array<{ id?: unknown; assessment?: unknown }> : [];
-    for (const item of batch) {
-      const row = rawRows.find((r) => r?.id === item.id);
-      const assessment: EditorialAssessment | null = parseEditorialAssessment(row?.assessment);
-      if (!assessment) {
-        throw new Error(`Invalid assessment returned for ${item.id}: ${JSON.stringify(row)}`);
-      }
-      const deterministicBlockers = originalEditorialPreflightBlockers(item.diagnosticCodes);
-      const verdict = candidateEditorialDecision(assessment, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, deterministicBlockers);
-      const breakoutRank = breakoutTakeRankScore(assessment, item.content, item.diagnosticCodes);
-      const accepted = verdict.accepted && Number.isFinite(breakoutRank);
-
-      outcomes.push({
-        id: item.id,
-        cohort: item.cohort,
-        content: item.content,
-        editorialScore: assessment.editorialScore,
-        breakoutRank,
-        voice: assessment.dimensions.voice.score,
-        substance: assessment.dimensions.substance.score,
-        conviction: assessment.dimensions.conviction.score,
-        interest: assessment.dimensions.interest.score,
-        originality: assessment.dimensions.originality.score,
-        shapeNovelty: assessment.dimensions.shapeNovelty.score,
-        hardBlockers: assessment.hardBlockers,
-        deterministicBlockers,
-        prescriptive: item.prescriptive,
-        diagnosticCodes: item.diagnosticCodes,
-        accepted,
-        explanation: assessment.explanation,
+    for (let repeatIndex = 0; repeatIndex < args.repeats; repeatIndex += 1) {
+      const repeatSeed = args.repeats === 1 ? args.seed : `${args.seed}:r${repeatIndex + 1}`;
+      const pool = buildInterleavedPool(args.nearMissLimit, {
+        seed: repeatSeed,
+        preserveCase: args.preserveCase,
+        scenario: args.scenario,
       });
-    }
-  }
+      const batches = buildCalibrationBatches(pool, args.batchSize, context, targetModel.model);
 
-  const summaries = (['native', 'known_bad', 'near_miss'] as EvalCohort[]).map((cohort) =>
-    summarizeCohort(cohort, outcomes.filter((o) => o.cohort === cohort)),
-  );
-  const misclassified = outcomes.filter((o) =>
-    (o.cohort === 'native' && !o.accepted)
-    || (o.cohort === 'known_bad' && o.accepted)
-    || (o.cohort === 'near_miss' && (o.accepted || o.editorialScore >= 0.85)),
-  );
+      for (const { batchIndex, batch, system, prompt, requestKey, jsonSchema } of batches) {
+        try {
+          const result = await generateText({
+            task: 'copy_judgment',
+            modelChain: [targetModel],
+            system,
+            prompt,
+            maxTokens: 8192,
+            timeoutMs: 90_000,
+            openAiReasoningEffort: 'medium',
+            spendContext: {
+              agentId: agent.id,
+              runId,
+              operation: 'critic_v3_calibration',
+              task: 'copy_judgment',
+              requestKey: `${requestKey}:r${repeatIndex + 1}`,
+            },
+            jsonSchema,
+          });
+
+          totalInputTokens += result.inputTokens ?? 0;
+          totalOutputTokens += result.outputTokens ?? 0;
+
+          const root = parseJsonRoot(result.text);
+          const rawRows = Array.isArray(root?.assessments) ? root.assessments as Array<{ id?: unknown; assessment?: unknown }> : [];
+          for (const item of batch) {
+            const row = rawRows.find((r) => r?.id === item.id);
+            const assessment: EditorialAssessment | null = parseEditorialAssessment(row?.assessment);
+            if (!assessment) {
+              throw new Error(`Invalid assessment returned for ${item.id} in batch ${batchIndex}`);
+            }
+            const deterministicBlockers = originalEditorialPreflightBlockers(item.diagnosticCodes);
+            const verdict = candidateEditorialDecision(assessment, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, deterministicBlockers);
+            const breakoutRank = breakoutTakeRankScore(assessment, item.content, item.diagnosticCodes);
+            const accepted = verdict.accepted && Number.isFinite(breakoutRank);
+
+            outcomes.push({
+              id: args.repeats > 1 ? `r${repeatIndex + 1}:${item.id}` : item.id,
+              cohort: item.cohort,
+              content: item.content,
+              editorialScore: assessment.editorialScore,
+              breakoutRank,
+              voice: assessment.dimensions.voice.score,
+              substance: assessment.dimensions.substance.score,
+              conviction: assessment.dimensions.conviction.score,
+              interest: assessment.dimensions.interest.score,
+              originality: assessment.dimensions.originality.score,
+              shapeNovelty: assessment.dimensions.shapeNovelty.score,
+              hardBlockers: assessment.hardBlockers,
+              deterministicBlockers,
+              prescriptive: item.prescriptive,
+              diagnosticCodes: item.diagnosticCodes,
+              accepted,
+              explanation: assessment.explanation,
+            });
+          }
+        } catch (error) {
+          batchErrors.push(`repeat=${repeatIndex + 1} batch=${batchIndex}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+
+    const summaries = (['native', 'known_bad', 'near_miss'] as EvalCohort[]).map((cohort) =>
+      summarizeCohort(cohort, outcomes.filter((o) => o.cohort === cohort)),
+    );
+    const misclassified = outcomes.filter((o) =>
+      (o.cohort === 'native' && !o.accepted)
+      || (o.cohort === 'known_bad' && o.accepted)
+      || (o.cohort === 'near_miss' && (o.accepted || o.editorialScore >= 0.85)),
+    );
+
+    providerResults.push({
+      targetModel,
+      repeatsCompleted: args.repeats,
+      tokens: { input: totalInputTokens, output: totalOutputTokens },
+      summaries,
+      misclassified,
+      batchErrors,
+    });
+  }
 
   const report = {
     criticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION,
     threshold: ORIGINAL_EDITORIAL_QUALITY_THRESHOLD,
-    targetModel,
-    tokens: { input: totalInputTokens, output: totalOutputTokens },
+    fixtureHash,
+    scenario: args.scenario,
+    preserveCase: args.preserveCase,
+    seed: args.seed,
+    repeats: args.repeats,
     voiceExampleCount: voiceExamples.length,
     calibrationFlopsCount: calibrationFlops.length,
-    summaries,
-    misclassified,
-    outcomes,
+    providerResults,
   };
 
   if (args.json) {
@@ -631,29 +732,36 @@ export async function runCalibrateCriticCli(
     return report;
   }
 
-  stdout(`\n=== Critic v3 Calibration Benchmark (${ORIGINAL_EDITORIAL_CRITIC_VERSION} | ${targetModel.provider}:${targetModel.model} | threshold=${ORIGINAL_EDITORIAL_QUALITY_THRESHOLD}) ===`);
-  stdout(`Anchors: ${voiceExamples.length} human examples | Flops: ${calibrationFlops.length} | Pool: ${pool.length} items | Tokens: in=${totalInputTokens} out=${totalOutputTokens}\n`);
-  stdout('Cohort     |  N | Min   | Med   | Mean  | Max   | >=0.85     | Accepted   | Rank  | Voice | Subst | Conv  | Inter | Orig');
-  stdout('-----------|----|-------|-------|-------|-------|------------|------------|-------|-------|-------|-------|-------|------');
-  for (const s of summaries) {
-    const rankStr = Number.isFinite(s.meanBreakoutRank) ? s.meanBreakoutRank.toFixed(3) : '  -  ';
-    stdout(
-      `${s.cohort.padEnd(10)} | ${String(s.n).padStart(2)} | ${s.min.toFixed(3)} | ${s.median.toFixed(3)} | ${s.mean.toFixed(3)} | ${s.max.toFixed(3)} | ${String(s.ge085Count).padStart(2)}/${String(s.n).padEnd(2)} (${(s.ge085Rate * 100).toFixed(0).padStart(3)}%) | ${String(s.acceptedCount).padStart(2)}/${String(s.n).padEnd(2)} (${(s.acceptedRate * 100).toFixed(0).padStart(3)}%) | ${rankStr} | ${s.meanVoice.toFixed(3)} | ${s.meanSubstance.toFixed(3)} | ${s.meanConviction.toFixed(3)} | ${s.meanInterest.toFixed(3)} | ${s.meanOriginality.toFixed(3)}`,
-    );
-  }
-
-  if (misclassified.length === 0) {
-    stdout('\nMisclassified / Edge items: NONE (clean separation!)');
-  } else {
-    stdout(`\nMisclassified / Edge items (${misclassified.length}):`);
-    for (const item of misclassified) {
-      const rank = Number.isFinite(item.breakoutRank) ? item.breakoutRank.toFixed(3) : '-Inf';
-      const blockers = [...new Set([...item.hardBlockers, ...item.deterministicBlockers])];
+  for (const res of providerResults) {
+    stdout(`\n=== Critic v3 Calibration Benchmark (${ORIGINAL_EDITORIAL_CRITIC_VERSION} | ${res.targetModel.provider}:${res.targetModel.model} | fixture=${fixtureHash} | scenario=${args.scenario} | lowercase=${!args.preserveCase}) ===`);
+    stdout(`Anchors: ${voiceExamples.length} human examples | Flops: ${calibrationFlops.length} | Repeats: ${res.repeatsCompleted} | Tokens: in=${res.tokens.input} out=${res.tokens.output}\n`);
+    stdout('Cohort     |  N | Min   | Med   | Mean  | Max   | >=0.85     | Accepted   | FloorRej | Rank  | Voice | Subst | Conv  | Inter | Orig');
+    stdout('-----------|----|-------|-------|-------|-------|------------|------------|----------|-------|-------|-------|-------|-------|------');
+    for (const s of res.summaries) {
+      const rankStr = s.meanBreakoutRank !== null && Number.isFinite(s.meanBreakoutRank) ? s.meanBreakoutRank.toFixed(3) : '  -  ';
       stdout(
-        `- [${item.cohort}] ${item.id} | ed=${item.editorialScore.toFixed(3)} rank=${rank} v=${item.voice.toFixed(2)} s=${item.substance.toFixed(2)} c=${item.conviction.toFixed(2)} acc=${item.accepted} blockers=[${blockers.join(',')}] diag=[${item.diagnosticCodes.join(',')}]`,
+        `${s.cohort.padEnd(10)} | ${String(s.n).padStart(2)} | ${s.min.toFixed(3)} | ${s.median.toFixed(3)} | ${s.mean.toFixed(3)} | ${s.max.toFixed(3)} | ${String(s.ge085Count).padStart(2)}/${String(s.n).padEnd(2)} (${(s.ge085Rate * 100).toFixed(0).padStart(3)}%) | ${String(s.acceptedCount).padStart(2)}/${String(s.n).padEnd(2)} (${(s.acceptedRate * 100).toFixed(0).padStart(3)}%) | ${String(s.rejectedByFloorCount).padStart(8)} | ${rankStr} | ${s.meanVoice.toFixed(3)} | ${s.meanSubstance.toFixed(3)} | ${s.meanConviction.toFixed(3)} | ${s.meanInterest.toFixed(3)} | ${s.meanOriginality.toFixed(3)}`,
       );
-      stdout(`    text: ${JSON.stringify(item.content)}`);
-      stdout(`    note: ${item.explanation}`);
+    }
+
+    if (res.batchErrors.length > 0) {
+      stdout(`\nBatch errors (${res.batchErrors.length}):`);
+      for (const err of res.batchErrors) stdout(`- ${err}`);
+    }
+
+    if (res.misclassified.length === 0) {
+      stdout('\nMisclassified / Edge items: NONE (clean separation!)');
+    } else {
+      stdout(`\nMisclassified / Edge items (${res.misclassified.length}):`);
+      for (const item of res.misclassified) {
+        const rank = Number.isFinite(item.breakoutRank) ? item.breakoutRank.toFixed(3) : '-Inf';
+        const blockers = [...new Set([...item.hardBlockers, ...item.deterministicBlockers])];
+        stdout(
+          `- [${item.cohort}] ${item.id} | ed=${item.editorialScore.toFixed(3)} rank=${rank} v=${item.voice.toFixed(2)} s=${item.substance.toFixed(2)} c=${item.conviction.toFixed(2)} acc=${item.accepted} blockers=[${blockers.join(',')}] diag=[${item.diagnosticCodes.join(',')}]`,
+        );
+        stdout(`    text: ${JSON.stringify(item.content)}`);
+        stdout(`    note: ${item.explanation}`);
+      }
     }
   }
   return report;

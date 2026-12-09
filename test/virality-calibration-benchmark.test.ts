@@ -101,7 +101,7 @@ function generatedCohort(split: string, n: number) {
     const audience = .65 * appeal + .23 * topic + .12 * Number(bold) + .16 * (response() - .5);
     const row = measurement(split + '-' + i, Math.round(130 * Math.exp(6 * (audience - .5))));
     history.push(row);
-    tweets.push(scoredTweet(row, assessment, .05 + .6 * topic, bold ? 'named_conviction' : 'question'));
+    tweets.push(scoredTweet(row, assessment, .05 + .6 * topic, bold ? 'civilizational_bet' : 'question'));
   }
   return buildCalibratorSamples(history, tweets, NOW, baseline);
 }

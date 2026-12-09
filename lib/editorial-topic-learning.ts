@@ -260,11 +260,12 @@ export function editorialTopicOutcomePriorFor(learning: EditorialTopicOutcomeLea
   if (learning?.version !== EDITORIAL_TOPIC_LEARNING_VERSION || learning.baseline.postCount < MINIMUM_BASELINE_POSTS) return undefined;
   const exactKey = editorialTopicKey(topic);
   const canonicalKey = editorialTopicKey(canonicalizeLearningTopic({ topic, content: '' }));
-  const prior = learning.topics.find(row => row.topicKey === exactKey)
-    || (canonicalKey && canonicalKey !== 'general'
-      ? (learning.topics.find(row => row.topicKey === canonicalKey)
-        || learning.canonicalTopics?.find(row => row.topicKey === canonicalKey))
-      : undefined);
+  const hasCanonical = Boolean(canonicalKey && canonicalKey !== 'general');
+  const prior = (exactKey !== canonicalKey ? learning.topics.find(row => row.topicKey === exactKey) : undefined)
+    || (hasCanonical
+      ? (learning.canonicalTopics?.find(row => row.topicKey === canonicalKey)
+        || learning.topics.find(row => row.topicKey === canonicalKey))
+      : learning.topics.find(row => row.topicKey === exactKey));
   if (!prior || prior.sampleCount < MINIMUM_TOPIC_POSTS || !Number.isFinite(prior.adjustment)) return undefined;
   const adjustment = Math.max(-MAXIMUM_ADJUSTMENT, Math.min(MAXIMUM_ADJUSTMENT, prior.adjustment));
   return { ...prior, evidenceIds: [...prior.evidenceIds], xTweetIds: [...prior.xTweetIds],

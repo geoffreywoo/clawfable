@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { normalizeIdeaCandidatesV2, preflightDraft, qualifyContinuousOriginalDrafts, originalReturnComparisonTexts, selectContinuousTournamentWinner, type GenerateTweetBatchV2Input } from '@/lib/generation-v2';
+import { normalizeIdeaCandidatesV2, preflightDraft, qualifyContinuousOriginalDrafts, originalMultiPremiseAssessmentContext, originalReturnComparisonTexts, selectContinuousTournamentWinner, type GenerateTweetBatchV2Input } from '@/lib/generation-v2';
 import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, breakoutTakeRankScore, isCurrentOriginalEditorialDecision, originalEditorialPreflightBlockers } from '@/lib/original-editorial-policy';
 import { createOriginalAssessmentReceipt, getOriginalAssessmentReceiptIssue } from '@/lib/original-assessment-receipt';
-import { EDITORIAL_DIMENSIONS, EDITORIAL_HARD_BLOCKERS, type EditorialAssessment } from '@/lib/editorial-contract';
+import { EDITORIAL_DIMENSIONS, EDITORIAL_HARD_BLOCKERS, editorialAssessmentRequest, type EditorialAssessment } from '@/lib/editorial-contract';
 import { GROUNDED_TAKE_POLICY_VERSION } from '@/lib/grounded-take-policy';
 import { buildSubjectPacket } from '@/lib/subject-packet';
 import { buildOriginalEditorialContext } from '@/lib/original-editorial-context';
@@ -28,6 +28,7 @@ function fixture(scores = [.78, .85, .8]) {
     evidenceScore: 1, freshnessScore: 1 };
   brief.subjectPacket = buildSubjectPacket(brief, []);
   const context = buildOriginalEditorialContext({ voiceProfile, subject: brief.subjectPacket, contentMode: 'opinion', voiceExamples: [] });
+  brief.editorialContext = context;
   const idea: any = { id: 'idea', briefId: brief.id, topic: 'health', publicMove: 'i would take the quiet dinner.',
     claim: 'i would take the quiet dinner.', evidenceIds: [], noveltyScore: .8, identityScore: .9,
     evidenceScore: 1, contentMode: 'opinion' };
@@ -533,7 +534,7 @@ it('persists fitted probabilities on the winning draft while leaving the voice, 
   assessments[1].dimensions.voice.score = .77;
   assessments[2].dimensions.substance.score = .71;
   const [winner] = await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] });
-  expect(winner.scoreProvenance).toMatchObject({ predictionVersion: 'ridge-logistic-spread-3',
+  expect(winner.scoreProvenance).toMatchObject({ predictionVersion: 'ridge-logistic-spread-4',
     calibration: { sampleCount: 60, calibrationWeight: .30, pHitHumanP90: expect.any(Number), pBeatHumanP50: expect.any(Number) } });
   expect(winner.scoreProvenance).toEqual(evaluations[0].draft.scoreProvenance);
   const { calibration, judge, localPrior, globalPrior } = winner.scoreProvenance!;
@@ -705,7 +706,7 @@ it('judges 2 distinct premises together in one multi-premise blind call with iso
   const secondBrief: any = {
     id: 'subject-compute', topic: 'compute', title: 'Rack power bottlenecks', summary: 'Power delivery paces cluster scaling.',
     authorOpportunity: 'Point to substation lead times.', sourceLane: 'manual_core_exploit', evidenceMode: 'verified_source',
-    evidence: [], evidenceIds: [], sourceDocumentIds: ['doc-1'], qualifiedClaimIds: [], storyClusterId: 'story-1',
+    evidence: [{ sourceDocumentId: 'doc-1', claim: 'Queue wait reached 4 years.' }], evidenceIds: ['doc-1'], sourceDocumentIds: ['doc-1'], qualifiedClaimIds: [], storyClusterId: 'story-1',
     trendTopicId: null, trendHeadline: null, sourceBrief: 'Substation queues set cluster capacity.', identityScore: .9,
     evidenceScore: 1, freshnessScore: .95,
   };
@@ -713,6 +714,16 @@ it('judges 2 distinct premises together in one multi-premise blind call with iso
   secondBrief.editorialContext = buildOriginalEditorialContext({
     voiceProfile: f.input.voiceProfile,
     subject: secondBrief.subjectPacket, contentMode: 'observation', voiceExamples: [],
+    ownerGuidance: [{ id: 'premise2:restriction', text: 'Only second premise restriction.', kind: 'restriction', source: 'owner_directive' }],
+    calibrationFlops: [{ id: 'flop-2', text: 'second premise flop', likes: 3, reposts: 0 }],
+    spreadEvidence: [{ id: 'spread-1', feature: 'structure', shape: 'one_liner', withShape: { posts: 5, medianRepostsPer1000Impressions: 3 }, otherShapes: { posts: 5, medianRepostsPer1000Impressions: 1 } }],
+  });
+  f.evaluations[0].brief.editorialContext = buildOriginalEditorialContext({
+    voiceProfile: f.input.voiceProfile,
+    subject: f.evaluations[0].brief.subjectPacket, contentMode: 'opinion', voiceExamples: [],
+    ownerGuidance: [{ id: 'premise1:restriction', text: 'Only first premise restriction.', kind: 'restriction', source: 'owner_directive' }],
+    calibrationFlops: [{ id: 'flop-1a', text: 'first flop', likes: 2, reposts: 0 }, { id: 'flop-1b', text: 'first backfill flop', likes: 4, reposts: 0 }],
+    spreadEvidence: [{ id: 'spread-1', feature: 'structure', shape: 'one_liner', withShape: { posts: 5, medianRepostsPer1000Impressions: 3 }, otherShapes: { posts: 5, medianRepostsPer1000Impressions: 1 } }],
   });
   const secondIdea: any = {
     id: 'idea-compute', briefId: secondBrief.id, topic: 'compute', publicMove: 'substation lead times cap ai cluster rollouts.',
@@ -753,11 +764,46 @@ it('judges 2 distinct premises together in one multi-premise blind call with iso
   };
   try {
     const approved = await qualifyContinuousOriginalDrafts({ input: { ...f.input, includeTournamentReserves: true }, evaluations: pair, calls: [] });
+    expect(capturedSystem).toContain('sharedContext and premiseContexts[candidate.ideaId]');
+    expect(capturedSystem).not.toContain('originalEditorialContext supplies');
     expect(capturedSystem).toContain('premiseContexts[candidate.ideaId]');
     expect(Object.keys(capturedPrompt.premiseContexts)).toEqual(['idea', 'idea-compute']);
+    expect(capturedPrompt.premiseContexts.idea.supportedFacts).toEqual([]);
+    expect(capturedPrompt.premiseContexts.idea.ownerRestrictions).toEqual(['Only first premise restriction.']);
+    expect(capturedPrompt.premiseContexts['idea-compute'].supportedFacts).toEqual([expect.stringContaining('Queue wait reached 4 years.')]);
+    expect(capturedPrompt.premiseContexts['idea-compute'].ownerRestrictions).toEqual(['Only second premise restriction.']);
     expect(capturedPrompt.sharedContext.author.accountHandle).toBe('geoffwoo');
+    expect(capturedPrompt.sharedContext.spreadEvidence).toHaveLength(1);
+    expect(capturedPrompt.calibrationFlops.map((row: any) => row.id)).toEqual(['flop-1a', 'flop-2']);
     expect(approved[0].draftCandidateId).toBe('draft-1');
     expect(approved[0].ideaId).toBe('idea-compute');
-    expect(approved[0].assessmentReceipt!.tournamentComparison!.method).toBe('blind_third_party_critic');
+    expect(approved[0].assessmentReceipt!.tournamentComparison).toMatchObject({
+      method: 'blind_third_party_critic',
+      premiseCount: 2,
+    });
+
+    const missingSecondCtx = [{ ...pair[0] }, { ...pair[1], brief: { ...secondBrief, editorialContext: undefined } }];
+    expect(() => originalMultiPremiseAssessmentContext(missingSecondCtx as any, undefined, f.input.originalEditorialContext))
+      .toThrow('original_editorial_context_required');
+
+    const mixedPolicy = originalMultiPremiseAssessmentContext([
+      pair[0],
+      { ...pair[1], brief: { ...secondBrief, editorialContext: { ...secondBrief.editorialContext, groundedTakePolicy: undefined } } },
+    ] as any);
+    expect(() => editorialAssessmentRequest({
+      stage: 'final', context: f.input.originalEditorialContext!, variants: [{ id: 'd1', ideaId: 'idea', content: 'test' }],
+      model: 'gemini-4-carbon', assessmentContext: mixedPolicy,
+    })).toThrow('mixed_editorial_policy_in_batch');
+
+    const strippedLegacy = selectContinuousTournamentWinner([{
+      ...approved[0],
+      scoreProvenance: {
+        ...approved[0].scoreProvenance,
+        rawJudge: undefined,
+        predictionVersion: 'ridge-logistic-spread-1',
+        calibration: { pBeatHumanP50: .8, pHitHumanP90: .6, calibratedScore: .7, empiricalScore: .72, calibrationWeight: .3, p50Active: true, p90Active: true, fittedAt: null, sampleCount: 30 },
+      },
+    }])!;
+    expect(strippedLegacy.scoreProvenance.predictionVersion).toBe('human-spread-1');
   } finally { vi.unstubAllEnvs(); }
 });

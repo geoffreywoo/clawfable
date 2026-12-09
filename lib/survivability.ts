@@ -408,6 +408,29 @@ export function getGeneratedTweetIssue(
 
 // ─── Queue selection with diversity ─────────────────────────────────────────
 
+function queuedDraftExpiryMs(tweet: Tweet): number {
+  const dates = [
+    (tweet as Tweet & { expiresAt?: string | null }).expiresAt,
+    tweet.assessmentReceipt?.validUntil,
+    ...(tweet.generationEvidenceReferences || []).map((reference) => reference.expiresAt),
+  ];
+  return Math.min(Infinity, ...dates.filter((value) => value != null).map((value) => {
+    const time = Date.parse(value!);
+    return Number.isFinite(time) ? time : -Infinity;
+  }));
+}
+
+function isUrgentSourcedNews(tweet: Tweet, now: number): boolean {
+  const isSourced = tweet.sourceLane !== 'banger_return' && Boolean(
+    tweet.storyClusterId
+    || tweet.evidenceReferences?.some((ref) => Boolean(ref.sourceDocumentId))
+    || tweet.generationEvidenceReferences?.some((ref) => Boolean(ref.sourceDocumentId)),
+  );
+  if (!isSourced) return false;
+  const expiresAt = queuedDraftExpiryMs(tweet);
+  return Number.isFinite(expiresAt) && expiresAt - now <= 12 * 3600_000;
+}
+
 /**
  * Pick the best tweet from the queue, preferring diversity over rank order.
  * The caller passes the queue best-first; with no recent history there is
@@ -415,13 +438,16 @@ export function getGeneratedTweetIssue(
  */
 export function pickDiverseTweet(
   queue: Tweet[],
-  recentPosts: Array<{ format: string; topic: string; content: string }>
+  recentPosts: Array<{ format: string; topic: string; content: string }>,
+  now = Date.now(),
 ): Tweet | null {
   if (queue.length === 0) return null;
   if (recentPosts.length === 0) return queue[0];
 
   const recentContent = recentPosts.map((p) => p.content);
   const recentOpenings = recentPosts.slice(0, 3).map((p) => classifyDraftShapeSignature(p.content || '').openingClass);
+  const recentWindowOpenings = recentPosts.slice(0, 5).map((p) => classifyDraftShapeSignature(p.content || '').openingClass);
+  const boldOpenings = new Set(['first_person_bet', 'conditional_either']);
 
   // Score each candidate: prefer non-repetitive, non-duplicate tweets
   const scored = queue.map((tweet) => {
@@ -441,13 +467,16 @@ export function pickDiverseTweet(
     if (!dupCheck.isDuplicate) score += 3;
 
     // Avoid back-to-back or heavy streaks of the same formulaic opening class
+    const urgentNews = isUrgentSourcedNews(tweet, now);
     const opening = classifyDraftShapeSignature(tweet.content || '').openingClass;
     const formulaicOpening = opening !== 'declarative_thesis' && opening !== 'short_punch';
     const repeatedOpening = formulaicOpening && recentOpenings.length > 0 && (
-      recentOpenings[0] === opening
-      || recentOpenings.filter((prior) => prior === opening).length >= 2
+      boldOpenings.has(opening)
+        ? recentWindowOpenings.filter((prior) => prior === opening).length >= 2
+        : (recentOpenings[0] === opening || recentOpenings.filter((prior) => prior === opening).length >= 2)
     );
-    if (!repeatedOpening) score += 1;
+    if (!repeatedOpening || urgentNews) score += 1;
+    if (urgentNews) score += 1.25;
 
     // Slight preference for higher-ranked tweets (rank-order tiebreaker)
     const index = queue.indexOf(tweet);

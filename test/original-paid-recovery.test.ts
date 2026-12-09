@@ -237,4 +237,27 @@ describe('bounded paid-original recovery capture', () => {
     expect(current.checkpoints.queuedIdeas).toEqual(['first']);
     expect(current.checkpoints.attemptedIdeas).toEqual(['older-failed', 'first', 'second']);
   });
+
+  it('recovers preflight-only 2-premise blind shootout challenger drafts while excluding decided ideas', () => {
+    const base = fixture(2);
+    base.checkpoints.attemptedIdeas = ['idea-0', 'idea-1'];
+    const idea0Drafts = base.checkpoints['drafts_ready:idea-0'] as DraftEvaluation[];
+    const idea1Drafts = base.checkpoints['drafts_ready:idea-1'] as DraftEvaluation[];
+    // Primary premise was judged; challenger (idea-1) in the same multi-premise assessed checkpoint was only preflight-rejected.
+    const judgedIdea0 = idea0Drafts.map(row => ({ ...row, draft: { ...row.draft, judgeScore: 0.9, judgeProvider: 'google' as const } }));
+    base.checkpoints['assessed:idea-0'] = { drafts: [...judgedIdea0, ...structuredClone(idea1Drafts)], selected: [] };
+    delete base.checkpoints['assessed:idea-1'];
+
+    const recovery = captureOriginalPaidRecovery(base)!;
+    expect(recovery.excludedIdeaIds).toEqual(['idea-0']);
+    expect(recovery.entries.map(entry => entry.idea.id)).toEqual(['idea-1']);
+    expect(recovery.entries[0].assessment?.drafts).toEqual(idea1Drafts);
+
+    // Once idea-1 also receives a judge score inside the shared checkpoint, both are excluded cleanly.
+    (base.checkpoints['assessed:idea-0'] as any).drafts[3].draft.judgeScore = 0.85;
+    expect(captureOriginalPaidRecovery(base)).toMatchObject({
+      entries: [],
+      excludedIdeaIds: expect.arrayContaining(['idea-0', 'idea-1']),
+    });
+  });
 });

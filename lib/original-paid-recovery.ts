@@ -70,11 +70,41 @@ export function captureOriginalPaidRecovery(job: RecoveryJob): OriginalPaidRecov
     const id = key.slice(key.indexOf(':') + 1);
     const assessment = key.startsWith(stages.assessment) ? value as { drafts?: unknown; selected?: unknown[] } : null;
     const rows = evaluations(assessment ? assessment.drafts : value);
-    if (assessment?.selected?.length || rows && hasFinalDecision(rows)) excluded.add(id);
+    if (assessment) {
+      let unattributedSelection = false;
+      for (const item of assessment.selected || []) {
+        const selectedIdeaId = (item as { ideaId?: unknown } | null)?.ideaId;
+        if (typeof selectedIdeaId === 'string' && selectedIdeaId) excluded.add(selectedIdeaId);
+        else unattributedSelection = true;
+      }
+      if (rows) {
+        const byIdea = new Map<string, DraftEvaluation[]>();
+        for (const row of rows) {
+          byIdea.set(row.draft.ideaId, [...(byIdea.get(row.draft.ideaId) || []), row]);
+        }
+        for (const [rowIdeaId, ideaRows] of byIdea) {
+          if (hasFinalDecision(ideaRows)) excluded.add(rowIdeaId);
+        }
+        if (unattributedSelection || (assessment.selected?.length && byIdea.size <= 1)) {
+          excluded.add(id);
+        }
+      } else if (assessment.selected?.length) {
+        excluded.add(id);
+      }
+    } else if (rows && hasFinalDecision(rows)) {
+      excluded.add(id);
+    }
   }
   if (job.status === 'queued') {
     for (const id of job.checkpoints.selectedIdeas as string[] || []) excluded.add(id);
   }
+
+  const findIdeaRows = (checkpointValue: unknown, id: string, briefId: string) => {
+    const rows = evaluations(checkpointValue);
+    if (!rows) return null;
+    const matching = rows.filter(row => row.draft.ideaId === id && row.idea?.id === id && row.brief?.id === briefId);
+    return matching.length > 0 ? matching : null;
+  };
 
   const captured = new Set(entries.map(entry => entry.idea.id));
   const draftIds = new Set(entries.flatMap(entry => entry.drafts.map(row => row.draft.id)));
@@ -85,18 +115,37 @@ export function captureOriginalPaidRecovery(job: RecoveryJob): OriginalPaidRecov
     if (matchingSubjects.length !== 1) continue;
     const recovered: DraftEvaluation[] = [], reviewed: DraftEvaluation[] = [];
     for (const stage of writerStages) {
-      const drafts = evaluations(job.checkpoints[stage.drafts + id]);
+      let drafts = evaluations(job.checkpoints[stage.drafts + id]);
+      if (!drafts && stage.drafts === 'tournament_writer_drafts:') {
+        for (const [key, value] of Object.entries(job.checkpoints)) {
+          if (!key.startsWith(stage.drafts)) continue;
+          const matched = findIdeaRows(value, id, idea.briefId);
+          if (matched) { drafts = matched; break; }
+        }
+      }
       if (!drafts?.length || draftIds.size + drafts.length > ORIGINAL_PAID_RECOVERY_MAX_DRAFTS
         || new Set(drafts.map(row => row.draft.id)).size !== drafts.length
         || drafts.some(row => row.draft.ideaId !== id || row.idea?.id !== id
           || row.brief?.id !== idea.briefId || draftIds.has(row.draft.id))) continue;
-      const previous = job.checkpoints[stage.assessment + id] as { drafts?: unknown; selected?: unknown[] } | undefined;
+      let previous = job.checkpoints[stage.assessment + id] as { drafts?: unknown; selected?: unknown[] } | undefined;
+      if (!previous) {
+        for (const [key, value] of Object.entries(job.checkpoints)) {
+          if (!key.startsWith(stage.assessment)) continue;
+          const candidate = value as { drafts?: unknown; selected?: unknown[] } | undefined;
+          if (findIdeaRows(candidate?.drafts, id, idea.briefId)) {
+            previous = candidate;
+            break;
+          }
+        }
+      }
       if (previous) {
-        const assessed = evaluations(previous.drafts);
-        if (!attempted.has(id) || !Array.isArray(previous.selected) || previous.selected.length
+        const rawAssessed = evaluations(previous.drafts);
+        const assessed = rawAssessed?.filter(row => row.draft.ideaId === id && row.idea?.id === id && row.brief?.id === idea.briefId);
+        const selectedForIdea = Array.isArray(previous.selected)
+          && previous.selected.some(item => !(item as { ideaId?: unknown } | null)?.ideaId || (item as { ideaId?: unknown }).ideaId === id);
+        if (!attempted.has(id) || !Array.isArray(previous.selected) || selectedForIdea
           || !assessed?.length || assessed.length !== drafts.length
-          || assessed.some(row => row.draft.ideaId !== id || row.idea?.id !== id || row.brief?.id !== idea.briefId
-            || !drafts.some(written => written.draft.id === row.draft.id && written.draft.content === row.draft.content))) continue;
+          || assessed.some(row => !drafts!.some(written => written.draft.id === row.draft.id && written.draft.content === row.draft.content))) continue;
         reviewed.push(...assessed);
       }
       recovered.push(...drafts);

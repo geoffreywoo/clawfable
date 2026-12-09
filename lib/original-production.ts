@@ -115,7 +115,7 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
         : selectedIdea.id)
       : (available.find(row => row.briefId !== selectedIdea.briefId) || available.find(row => row.id !== selectedIdea.id))?.id
         ?? ((deps.tournamentWriters?.length || 0) > 1 ? selectedIdea.id : null)) : null;
-  const challenger = available.find(row => row.id === challengerId) ?? (useBlindShootout ? selectedIdea : undefined);
+  const challenger = challengerId ? available.find(row => row.id === challengerId) : undefined;
   const samePremise = challenger?.id === selectedIdea.id;
   const entrants = challenger && !samePremise ? [selectedIdea, challenger] : [selectedIdea];
   const writeSelection = async (ids: string[]) => session.write(job => ({ ...job, stage: 'idea_selected', checkpoints: {
@@ -142,13 +142,79 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
     });
     await deps.persistDrafts?.(slot0Drafts.map(artifact => artifact.draft));
 
-    const duplicateWriter = deps.tournamentWriters?.[1]
-      && slot0Drafts.some(row => row.draft.generationProvider === deps.tournamentWriters![1].provider);
+    const duplicateWriter = Boolean(
+      challenger
+      && deps.tournamentWriters?.[1]
+      && slot0Drafts.some(row => row.draft.generationProvider === deps.tournamentWriters![1].provider),
+    );
     const skipKey = `tournament_skip:${selectedIdea.id}`;
+    const retireChallengerSelection = async (reason: string | null, expired: boolean) => {
+      if (!challenger || samePremise) {
+        if (reason) {
+          await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, [skipKey]: reason } }));
+        }
+        return;
+      }
+      if (expired) {
+        await session.write(job => {
+          const prior = job.checkpoints;
+          const attemptedIdeas = [...new Set([...(prior.attemptedIdeas as string[] || []), challenger.id])];
+          const expiredIdeaIds = [...new Set([...(prior.expiredIdeaIds as string[] || []), challenger.id])];
+          const reserveIdeas = (prior.reserveIdeas as string[] || []).filter(id => id !== challenger.id);
+          return {
+            ...job,
+            stage: 'idea_selected',
+            checkpoints: {
+              ...prior,
+              ideas_ready: ideas,
+              selectedIdeas: [selectedIdea.id],
+              attemptedIdeas,
+              expiredIdeaIds,
+              reserveIdeas,
+              ...(prior.tournamentWinnerIdea ? { tournamentWinnerIdea: null } : {}),
+              ...(reason ? { [skipKey]: reason } : {}),
+            },
+          };
+        });
+        return;
+      }
+      await session.write(job => {
+        const prior = job.checkpoints;
+        return {
+          ...job,
+          stage: 'idea_selected',
+          checkpoints: {
+            ...prior,
+            ideas_ready: ideas,
+            selectedIdeas: [selectedIdea.id],
+            ...(prior.tournamentWinnerIdea ? { tournamentWinnerIdea: null } : {}),
+            reserveIdeas: available.filter(idea => idea.id !== selectedIdea.id).map(idea => idea.id),
+            ...(reason ? { [skipKey]: reason } : {}),
+          },
+        };
+      });
+    };
+    const isExpiredReason = (reason: string | null) =>
+      Boolean(reason && ['subject_expired', 'stale_evidence', EXPIRED_ORIGINAL_RECEIPT_MESSAGE].includes(reason));
+    if (challenger && !samePremise && (duplicateWriter || session.job.checkpoints[skipKey])) {
+      const priorSkip = typeof session.job.checkpoints[skipKey] === 'string'
+        ? session.job.checkpoints[skipKey] as string : null;
+      if ((session.job.checkpoints.selectedIdeas as string[] || []).includes(challenger.id)) {
+        await retireChallengerSelection(null, isExpiredReason(priorSkip));
+      }
+    }
     let slot1Drafts: Draft[] = [];
     if (challenger && !duplicateWriter && !session.job.checkpoints[skipKey]) {
+      const legacySlot1Key = `tournament_writer_drafts:${selectedIdea.id}`;
+      const legacySlot1 = session.job.checkpoints[legacySlot1Key];
+      const hasLegacySlot1 = !samePremise
+        && Array.isArray(legacySlot1)
+        && legacySlot1.some(row => (row as { draft?: { ideaId?: unknown } } | null)?.draft?.ideaId === challenger.id);
+      const slot1DraftsKey = samePremise || hasLegacySlot1
+        ? legacySlot1Key
+        : `drafts_ready:${challenger.id}`;
       try {
-        slot1Drafts = await session.checkpoint(`tournament_writer_drafts:${selectedIdea.id}`, async () => {
+        slot1Drafts = await session.checkpoint(slot1DraftsKey, async () => {
           if (!samePremise) await deps.validateSubjects(subjects, challenger);
           const written = await deps.write(challenger, subjects, 1);
           return written.map(pendingDraft);
@@ -156,20 +222,33 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
         await deps.persistDrafts?.([...slot0Drafts, ...slot1Drafts].map(artifact => artifact.draft));
       } catch (error) {
         if (!isRetirableChallengerError(error)) throw error;
-        await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, [skipKey]: error instanceof Error ? error.message : String(error) } }));
+        const message = error instanceof Error ? error.message : String(error);
+        await retireChallengerSelection(message, isExpiredReason(message));
       }
     }
 
     const assessed = await session.checkpoint(`assessed:${selectedIdea.id}`, async () => {
       await deps.validateSubjects(subjects, selectedIdea);
       let survivingSlot1 = slot1Drafts;
+      let retiredSlot1: Draft[] = [];
       if (survivingSlot1.length > 0 && challenger && !samePremise) {
         try {
           await deps.validateSubjects(subjects, challenger);
         } catch (error) {
           if (!isRetirableChallengerError(error)) throw error;
+          const message = error instanceof Error ? error.message : String(error);
+          retiredSlot1 = survivingSlot1.map(artifact => ({
+            ...artifact,
+            draft: {
+              ...artifact.draft,
+              status: 'rejected' as const,
+              failureCategory: 'evidence' as const,
+              rejectionCodes: [...new Set([...(artifact.draft.rejectionCodes || []), message])],
+            },
+          }));
           survivingSlot1 = [];
-          await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, [skipKey]: error instanceof Error ? error.message : String(error) } }));
+          await deps.persistDrafts?.([...slot0Drafts, ...retiredSlot1].map(artifact => artifact.draft));
+          await retireChallengerSelection(message, isExpiredReason(message));
         }
       }
       const combinedDrafts = [...slot0Drafts, ...survivingSlot1];
@@ -182,7 +261,7 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
         },
       }));
       const selected = await deps.assessBlindTournament!(evaluating, activeEntrants, subjects);
-      const completed = evaluating.map(pendingDraft);
+      const completed = [...evaluating.map(pendingDraft), ...retiredSlot1];
       if (!selected.length && completed.some(row => row.draft.status === 'pending_assessment')) throw new Error('copy_judgment_failed');
       return {
         drafts: completed,
@@ -191,8 +270,9 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
           ? `${session.job.checkpoints.canaryAttemptPrefix}:${selectedIdea.id}` : undefined,
       };
     });
+    const expiredIdeaIds = new Set(session.job.checkpoints.expiredIdeaIds as string[] || []);
     drafts = [...assessed.drafts];
-    approved = [...assessed.selected];
+    approved = assessed.selected.filter(row => !row.ideaId || !expiredIdeaIds.has(row.ideaId));
   } else {
     const assessIdea = async (idea: IdeaCandidate, slot: number) => {
       await deps.validateSubjects(subjects, idea);
@@ -244,7 +324,8 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
       draft.status = draft.id === winner?.draftCandidateId ? 'selected' : 'reserve';
       draft.failureCategory = draft.status === 'reserve' ? 'selection' : undefined;
     }
-    ideas = ideas.map(idea => entrants.some(row => row.id === idea.id) ? {
+    const finalEntrantIds = new Set(session.job.checkpoints.selectedIdeas as string[] || [selectedIdea.id]);
+    ideas = ideas.map(idea => finalEntrantIds.has(idea.id) ? {
       ...idea, status: idea.id === winner?.ideaId ? 'selected' : 'reserve',
       failureCategory: idea.id === winner?.ideaId ? undefined : 'selection',
     } : idea);

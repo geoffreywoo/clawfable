@@ -179,6 +179,39 @@ describe('mature topic outcome learning', () => {
     expect(editorialTopicOutcomePriorFor(mixedResult, 'space_defense')).toBeDefined();
     expect(editorialTopicOutcomePriorFor(mixedResult, 'politics_geopolitics')).toBeDefined();
     expect(editorialTopicOutcomePriorFor(mixedResult, 'ai')).toBeDefined();
+
+    // Literal canonical topic ('investing' with 2 posts) must not shadow aggregated siblings ('vc' + 'markets').
+    const literalPlusSiblingTweets = [
+      original(18, 'investing'),
+      original(19, 'investing'),
+      original(20, 'vc'),
+      original(21, 'markets'),
+      original(22, 'energy'),
+      original(23, 'energy'),
+    ];
+    const shadowCheck = build({
+      tweets: literalPlusSiblingTweets,
+      performance: literalPlusSiblingTweets.map((tweet, idx) => measurement(tweet, idx < 2 ? 10 : idx < 4 ? 5000 : 100)),
+    });
+    const canonicalPrior = shadowCheck.canonicalTopics?.find(t => t.topicKey === 'investing');
+    expect(canonicalPrior?.sampleCount).toBe(4);
+    expect(editorialTopicOutcomePriorFor(shadowCheck, 'investing')?.sampleCount).toBe(4);
+    expect(editorialTopicOutcomePriorFor(shadowCheck, 'vc')?.sampleCount).toBe(4);
+
+    // An explicit subtopic with >= 2 literal posts still wins over canonical fallback when queried directly.
+    const explicitSubTweets = [
+      original(24, 'vc'),
+      original(25, 'vc'),
+      original(26, 'markets'),
+      original(27, 'markets'),
+      original(28, 'energy'),
+    ];
+    const subCheck = build({
+      tweets: explicitSubTweets,
+      performance: explicitSubTweets.map((tweet, idx) => measurement(tweet, idx < 2 ? 6000 : 10)),
+    });
+    expect(editorialTopicOutcomePriorFor(subCheck, 'vc')).toMatchObject({ topicKey: 'vc', sampleCount: 2 });
+    expect(editorialTopicOutcomePriorFor(subCheck, 'investing')?.sampleCount).toBe(4);
   });
 });
 

@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateOriginalProduction, rankOriginalPremises, validateOriginalSubjects } from '@/lib/original-production-adapter';
+import { runOriginalProduction } from '@/lib/original-production';
+import { AiBudgetError } from '@/lib/ai-budget';
 import { acknowledgeGenerationQueue, claimGenerationJob, GenerationJobSession, getGenerationJob } from '@/lib/generation-job';
 import { createTweet, getGenerationRuns, getDraftCandidates, getLearningSignals, mutateAiOperationalState, upsertDraftCandidates, upsertSourceDocuments } from '@/lib/kv-storage';
 import { ORIGINAL_PAID_RECOVERY_KEY, type OriginalPaidRecovery } from '@/lib/original-paid-recovery';
@@ -1522,4 +1524,244 @@ it('runs cross-provider idea_judgment with author context even when all qualifie
     expect(ideaJudgePrompt.voiceExamples.length).toBeGreaterThanOrEqual(1);
     expect(ideaJudgeExclude).toEqual([ideaProvider]);
   } finally { steering.mockRestore(); vi.unstubAllEnvs(); }
+});
+
+it('recovers cleanly on resume when a winning 2-premise challenger expires post-assessment without extra model calls', async () => {
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  vi.stubEnv('OPENAI_API_KEY', 'offline-openai');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'offline-fable');
+  vi.stubEnv('GEMINI_API_KEY', 'offline-carbon');
+  const input = await setup('13');
+  const steering = vi.spyOn(steeringStore, 'claimEditorialSteeringForJob').mockResolvedValue([]);
+  const normal = harness.generate.getMockImplementation()!;
+  harness.generate.mockImplementation(async (options: GenerateTextOptions) => {
+    if (options.task === 'idea_judgment') {
+      const ids = JSON.parse(options.prompt!).premises.map((r: any) => r.id);
+      return { provider: 'openai', model: 'gpt-6.1-sol', text: JSON.stringify({ scores: ids.map((id: string) => ({ id, score: .6 })) }) };
+    }
+    const target = options.modelChain?.[0] ?? { provider: 'openai', model: 'gpt-6-astra' };
+    const response = await normal(options);
+    if (options.task === 'copy_judgment') {
+      const prompt = JSON.parse(options.prompt!);
+      const scored = JSON.parse(response.text);
+      scored.assessments = scored.assessments.map((row: any, idx: number) => {
+        const cand = prompt.candidates.find((c: any) => c.id === row.id);
+        const isPrimary = cand?.ideaId === 'idea-0';
+        return {
+          ...row,
+          assessment: {
+            ...row.assessment,
+            editorialScore: isPrimary ? (idx === 0 ? .88 : .82) : .96,
+            dimensions: {
+              ...row.assessment.dimensions,
+              interest: { ...row.assessment.dimensions.interest, score: isPrimary ? .82 : .99 },
+            },
+          },
+        };
+      });
+      response.text = JSON.stringify(scored);
+    }
+    return { ...response, ...target, providerModel: target.model + '-snapshot' };
+  });
+  try {
+    const [winner] = await generateOriginalProduction(input);
+    expect(winner.ideaId).not.toBe('idea-0');
+    const expiredChallengerId = winner.ideaId!;
+    // Winning challenger expires before queue admission while assessed:idea-0 retains idea-0's approved contender.
+    await input.jobSession!.finishExpiredOriginalIdeas([expiredChallengerId], 'subject_expired');
+    const reclaimed = (await claimGenerationJob('13', {}, input.jobSession!.job.policy, Date.now() + 2000))!;
+    harness.generate.mockImplementation(async () => {
+      throw new Error('Must not make extra model calls during post-assessment recovery');
+    });
+    const [fallbackWinner] = await generateOriginalProduction({ ...input, jobSession: new GenerationJobSession('13', reclaimed) });
+    expect(fallbackWinner.ideaId).toBe('idea-0');
+  } finally { steering.mockRestore(); vi.unstubAllEnvs(); }
+});
+
+it('reuses funded challenger drafts under drafts_ready and respects explicit tournament null on resume', async () => {
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  vi.stubEnv('OPENAI_API_KEY', 'offline-openai');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'offline-fable');
+  vi.stubEnv('GEMINI_API_KEY', 'offline-carbon');
+  const { resolveTournamentWriterTargets } = await import('@/lib/ai');
+  const input = await setup('13');
+  const writers = resolveTournamentWriterTargets(input.jobSession!.job.id);
+  const steering = vi.spyOn(steeringStore, 'claimEditorialSteeringForJob').mockResolvedValue([]);
+  const normal = harness.generate.getMockImplementation()!;
+  const writeSlotsSeen: Array<{ excludeProviders?: string[]; ideaId: string }> = [];
+  harness.generate.mockImplementation(async (options: GenerateTextOptions) => {
+    if (options.task === 'idea_judgment') {
+      const ids = JSON.parse(options.prompt!).premises.map((r: any) => r.id);
+      return { provider: 'openai', model: 'gpt-6.1-sol', text: JSON.stringify({ scores: ids.map((id: string) => ({ id, score: .6 })) }) };
+    }
+    if (options.task === 'tweet_writing') {
+      const prompt = JSON.parse(options.prompt!);
+      writeSlotsSeen.push({ excludeProviders: options.excludeProviders, ideaId: prompt.idea.id });
+    }
+    if (options.task === 'copy_judgment') {
+      const prompt = JSON.parse(options.prompt!);
+      if (prompt.candidates.length === 6) {
+        // Defer cleanly after slot1 wrote drafts_ready:challengerId so we can expire primary idea-0.
+        throw new AiBudgetError('budget_exhausted', 'daily');
+      }
+    }
+    const target = options.modelChain?.[0] ?? { provider: 'openai', model: 'gpt-6-astra' };
+    const response = await normal(options);
+    return { ...response, ...target, providerModel: target.model + '-snapshot' };
+  });
+  try {
+    await expect(generateOriginalProduction(input)).rejects.toThrow();
+    const job = input.jobSession!.job;
+    const challengerId = (job.checkpoints.selectedIdeas as string[]).find(id => id !== 'idea-0')!;
+    expect(challengerId).toBeTruthy();
+    expect(Array.isArray(job.checkpoints[`drafts_ready:${challengerId}`])).toBe(true);
+    // Slot 1 must exclude Slot 0's provider so it cannot silently collapse providers.
+    const slot1Call = writeSlotsSeen.find(call => call.ideaId === challengerId)!;
+    expect(slot1Call.excludeProviders).toEqual([writers[0].provider]);
+
+    await input.jobSession!.finishExpiredOriginalIdeas(['idea-0'], 'subject_expired');
+    const reclaimed = (await claimGenerationJob('13', {}, input.jobSession!.job.policy, Date.now() + 2000))!;
+    expect(reclaimed.checkpoints.selectedIdeas).toEqual([challengerId]);
+    expect(reclaimed.checkpoints[`tournament:${challengerId}`]).toBeNull();
+
+    const soloSession = new GenerationJobSession('13', reclaimed);
+    harness.generate.mockImplementation(async (options: GenerateTextOptions) => {
+      if (options.task === 'tweet_writing') {
+        throw new Error('Must not re-buy tweet_writing when funded sibling already holds drafts_ready');
+      }
+      const target = options.modelChain?.[0] ?? { provider: 'openai', model: 'gpt-6-astra' };
+      const response = await normal(options);
+      return { ...response, ...target, providerModel: target.model + '-snapshot' };
+    });
+    const [soloWinner] = await generateOriginalProduction({ ...input, jobSession: soloSession });
+    expect(soloWinner.ideaId).toBe(challengerId);
+    expect(soloWinner.assessmentReceipt!.tournamentComparison).toBeUndefined();
+  } finally { steering.mockRestore(); vi.unstubAllEnvs(); }
+});
+
+it('returns challenger to reserve on budget failure, marks retired drafts rejected on pre-assessment expiry, and keeps same-provider 2-premise fallback in one call', async () => {
+  // Part A: budget_exhausted on slot 1 returns challenger to reserveIdeas rather than burning it.
+  const agentBudgetId = `prod-retire-${crypto.randomUUID()}`;
+  const jobBudget = (await claimGenerationJob(agentBudgetId, {}, 'policy-v3'))!;
+  const sessionA = new GenerationJobSession(agentBudgetId, jobBudget);
+  const ideas = [
+    { id: 'idea-a', briefId: 'sub-a', status: 'generated', takeMode: 'one_liner' },
+    { id: 'idea-b', briefId: 'sub-b', status: 'generated', takeMode: 'named_conviction' },
+  ] as any[];
+  const subjects = [{ id: 'sub-a' }, { id: 'sub-b' }];
+  const makeDraft = (id: string, ideaId: string): any => ({
+    draft: { id, ideaId, status: 'pending_assessment' as const, generationProvider: 'openai', rejectionCodes: [] as string[] },
+  });
+  const resBudget = await runOriginalProduction({
+    session: sessionA,
+    deps: {
+      tournamentWriters: [{ provider: 'openai', model: 'gpt-6-astra' }, { provider: 'anthropic', model: 'claude-fable-5' }],
+      hasBlindThirdPartyCritic: true,
+      loadSubjects: async () => subjects,
+      ideate: async () => ideas,
+      validateSubjects: async () => {},
+      write: (async (idea: any, _s: any, slot?: number) => {
+        if (slot === 1) throw new AiBudgetError('budget_exhausted', 'job');
+        return [makeDraft('d-a', idea.id)];
+      }) as any,
+      assess: async () => [],
+      assessBlindTournament: (async (drafts: any[]) => {
+        drafts.forEach(row => { row.draft.status = 'selected'; });
+        return [{ ideaId: 'idea-a', draftCandidateId: 'd-a' }];
+      }) as any,
+      selectTournamentWinner: (rows) => rows[0],
+    },
+  });
+  expect(resBudget.outcome).toBe('completed');
+  expect(sessionA.job.checkpoints.selectedIdeas).toEqual(['idea-a']);
+  expect(sessionA.job.checkpoints.reserveIdeas).toEqual(['idea-b']);
+
+  // Part B: pre-assessment expiry of challenger retires it and rejects slot1Drafts (no orphaned pending_assessment).
+  const agentExpiredId = `prod-expire-${crypto.randomUUID()}`;
+  const jobExpired = (await claimGenerationJob(agentExpiredId, {}, 'policy-v3'))!;
+  const sessionB = new GenerationJobSession(agentExpiredId, jobExpired);
+  let persistedDrafts: any[] = [];
+  let validateCount = 0;
+  await runOriginalProduction({
+    session: sessionB,
+    deps: {
+      tournamentWriters: [{ provider: 'openai', model: 'gpt-6-astra' }, { provider: 'anthropic', model: 'claude-fable-5' }],
+      hasBlindThirdPartyCritic: true,
+      loadSubjects: async () => subjects,
+      ideate: async () => ideas,
+      validateSubjects: async (_s, idea) => {
+        validateCount += 1;
+        // Fail on challenger pre-assessment check after slot1 already wrote pending_assessment drafts.
+        if (idea?.id === 'idea-b' && validateCount >= 4) throw new Error('subject_expired');
+      },
+      write: (async (idea: any, _s: any, slot?: number) => [makeDraft(`d-${slot}`, idea.id)]) as any,
+      assess: async () => [],
+      assessBlindTournament: (async (drafts: any[], entrants: any) => {
+        expect(entrants.map((e: any) => e.id)).toEqual(['idea-a']);
+        drafts.forEach(row => { row.draft.status = 'selected'; });
+        return [{ ideaId: 'idea-a', draftCandidateId: 'd-0' }];
+      }) as any,
+      selectTournamentWinner: (rows) => rows[0],
+      persistDrafts: async (rows) => { persistedDrafts = rows; },
+    },
+  });
+  expect(sessionB.job.checkpoints.expiredIdeaIds).toEqual(['idea-b']);
+  expect(sessionB.job.checkpoints.selectedIdeas).toEqual(['idea-a']);
+  expect(persistedDrafts.some(d => d.status === 'pending_assessment')).toBe(false);
+  expect(persistedDrafts.find(d => d.id === 'd-1')).toMatchObject({ status: 'rejected', failureCategory: 'evidence' });
+
+  // Part C: even if both premises were written by the same provider in 2-premise mode, qualifyContinuousOriginalDrafts keeps 1 blind call.
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  vi.stubEnv('OPENAI_API_KEY', 'offline-openai');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'offline-fable');
+  vi.stubEnv('GEMINI_API_KEY', 'offline-carbon');
+  try {
+    const adapterInput = await setup('13');
+    const { buildSubjectPacket } = await import('@/lib/subject-packet');
+    const { buildOriginalEditorialContext } = await import('@/lib/original-editorial-context');
+    const { qualifyContinuousOriginalDrafts } = await import('@/lib/generation-v2');
+    const mkBrief = (id: string, topic: string) => {
+      const b: any = {
+        id, topic, title: topic, summary: topic, authorOpportunity: topic, sourceLane: 'manual_core_exploit',
+        evidenceMode: 'operator_opinion', evidence: [], evidenceIds: [], sourceDocumentIds: [], qualifiedClaimIds: [],
+        storyClusterId: null, trendTopicId: null, trendHeadline: null, sourceBrief: topic, identityScore: .9, evidenceScore: 1, freshnessScore: 1,
+      };
+      b.subjectPacket = buildSubjectPacket(b, []);
+      b.editorialContext = buildOriginalEditorialContext({ voiceProfile: adapterInput.voiceProfile, subject: b.subjectPacket, contentMode: 'opinion', voiceExamples: [] });
+      return b;
+    };
+    const b1 = mkBrief('sub-1', 'energy');
+    const b2 = mkBrief('sub-2', 'robotics');
+    let judgeCalls = 0;
+    adapterInput.originalEditorialPolicy = ORIGINAL_EDITORIAL_POLICY_VERSION;
+    adapterInput.originalEditorialContext = b1.editorialContext;
+    adapterInput.originalModelCall = async (_stage, options) => {
+      judgeCalls += 1;
+      const p = JSON.parse(options.prompt!);
+      return {
+        provider: 'google',
+        model: 'gemini-4-carbon',
+        stopReason: 'stop',
+        text: JSON.stringify({
+          assessments: p.candidates.map((c: any) => ({
+            id: c.id,
+            assessment: {
+              editorialScore: .9, explanation: 'Good punch.', hardBlockers: [], diagnostics: [],
+              dimensions: Object.fromEntries(EDITORIAL_DIMENSIONS.map(d => [d, { score: .9, explanation: 'Good.' }])),
+            },
+          })),
+        }),
+      };
+    };
+    const sameProviderPair: any[] = [
+      { idea: { id: 'i1', briefId: b1.id, topic: 'energy', publicMove: 'power wins', claim: 'power wins', evidenceIds: [], contentMode: 'opinion' }, brief: b1, sourceDocuments: [], anchors: [], draft: { id: 'd1', agentId: '13', generationRunId: 'r1', ideaId: 'i1', content: 'power wins', format: 'short_punch', status: 'generated', rejectionCodes: [], generationProvider: 'openai', generationModel: 'gpt-6-astra' } },
+      { idea: { id: 'i2', briefId: b2.id, topic: 'robotics', publicMove: 'actuators win', claim: 'actuators win', evidenceIds: [], contentMode: 'opinion' }, brief: b2, sourceDocuments: [], anchors: [], draft: { id: 'd2', agentId: '13', generationRunId: 'r1', ideaId: 'i2', content: 'actuators win', format: 'short_punch', status: 'generated', rejectionCodes: [], generationProvider: 'openai', generationModel: 'gpt-6-astra' } },
+    ];
+    const [singleCallWinner] = await qualifyContinuousOriginalDrafts({ input: adapterInput, evaluations: sameProviderPair, calls: [] });
+    expect(judgeCalls).toBe(1);
+    expect(singleCallWinner.assessmentReceipt!.tournamentComparison).toMatchObject({
+      method: 'blind_third_party_critic',
+      premiseCount: 2,
+    });
+  } finally { vi.unstubAllEnvs(); }
 });
