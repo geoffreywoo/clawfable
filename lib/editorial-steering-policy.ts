@@ -3,6 +3,16 @@ import type { EditorialSteeringReadback } from './editorial-steering';
 export const EDITORIAL_STEERING_GUIDANCE_LIMIT = 16;
 export const EDITORIAL_STEERING_MAX_CHARS = 3200;
 
+/**
+ * Detects negative-polarity owner steering (bans / topic stops) so topic ranking
+ * never treats "stop talking about X" as a request to prioritize X.
+ */
+export function isNegativeSteeringInstruction(instruction: string): boolean {
+  const text = instruction.trim();
+  if (!text) return false;
+  return /(?:^|[.!?;]\s*)(?:stop|don'?t|do not|never|avoid|no more|ban|skip|drop|quit)\b|\bi\s+(?:don'?t|do not)\s+like\b|\bno\s+(?:more|posts?\s+about)\b/i.test(text);
+}
+
 /** Current unfrozen selection only; never reconstructs or changes a paid job. */
 export function selectEditorialSteeringRows(rows: EditorialSteeringReadback[], jobId: string) {
   const eligible = rows.filter(row => row.status === 'active' || row.status === 'pending'

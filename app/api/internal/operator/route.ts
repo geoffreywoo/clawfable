@@ -80,6 +80,8 @@ function parseReadQueryParams(searchParams: URLSearchParams): Record<string, unk
   if (includeBlocked === 'true' || includeBlocked === '1') params.includeBlocked = true;
   const includeAudit = searchParams.get('includeAudit');
   if (includeAudit === 'true' || includeAudit === '1') params.includeAudit = true;
+  const includeInactive = searchParams.get('includeInactive') ?? searchParams.get('all');
+  if (includeInactive === 'true' || includeInactive === '1') params.includeInactive = true;
   const content = searchParams.get('content');
   if (content !== null && content.trim()) params.content = content;
   const storyClusterId = searchParams.get('storyClusterId');

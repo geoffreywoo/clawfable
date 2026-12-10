@@ -1,5 +1,8 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect } from 'vitest';
-import { DEFAULT_TONE, parseSoulMd } from '@/lib/soul-parser';
+import { buildOriginalEditorialContext } from '@/lib/original-editorial-context';
+import { DEFAULT_TONE, parseSoulMd, parseSoulMdWithAudit } from '@/lib/soul-parser';
 
 describe('parseSoulMd', () => {
   describe('tone detection', () => {
@@ -261,6 +264,76 @@ Do not optimize for: engagement bait`;
       expect(profile.antiGoals).toEqual([]);
       expect(profile.communicationStyle).toBe('direct and concise');
       expect(profile.summary).toContain('EmptyBot');
+    });
+
+    it('parses golden 15-line @geoffwoo SOUL.md cleanly with zero ignored sections or temporal warnings and compiles into OriginalEditorialContext', () => {
+      const goldenSoul = readFileSync(path.resolve(process.cwd(), 'test/fixtures/geoffwoo-soul.md'), 'utf8');
+      const { profile, audit } = parseSoulMdWithAudit('Geoffrey Woo', goldenSoul, 'geoffwoo');
+
+      expect(profile.tone).toBe('direct');
+      expect(profile.communicationStyle).toBe(
+        'write blunt, compressed posts that land one sharp judgment: no warm-up, no throat-clearing, no closing slogan',
+      );
+      expect(profile.topics).toHaveLength(8);
+      expect(profile.topics).not.toContain('minerals');
+      expect(profile.topics).not.toContain('high school');
+      expect(profile.antiGoals).toHaveLength(4);
+      expect(audit.ignoredSections).toEqual([]);
+      expect(audit.unheadedLabelBlocks).toEqual([]);
+      expect(audit.truncatedItems).toEqual([]);
+      expect(audit.temporalWarnings).toEqual([]);
+      expect(audit.usedInlineAntiGoalFallback).toBe(false);
+
+      const editorial = buildOriginalEditorialContext({
+        voiceProfile: profile,
+        subject: {
+          version: 'subject-packet-1',
+          subject: 'Compute bottlenecks',
+          sourceIds: [],
+          supportedFacts: ['Power interconnect queues exceed four years in key regions.'],
+          unverifiedContext: null,
+          permittedModes: ['observation', 'opinion'],
+          observedAt: '2026-12-09T18:00:00.000Z',
+          expiresAt: '2026-12-10T18:00:00.000Z',
+          interest: { kind: 'durable_interest', relevance: 1 },
+        },
+        contentMode: 'opinion',
+        voiceExamples: [
+          { id: 'ex-1', content: 'power queues beat pitch decks.', provenance: 'operator_composed', dispositions: ['diction_anchor'] },
+          { id: 'ex-2', content: 'most SaaS seats vanish once agents price completed tasks.', provenance: 'operator_composed', dispositions: ['diction_anchor'] },
+          { id: 'ex-3', content: 'watch grid capex, not software slideware.', provenance: 'operator_composed', dispositions: ['diction_anchor'] },
+        ],
+      });
+      expect(editorial.ownerRestrictions.length).toBeGreaterThanOrEqual(4);
+    });
+
+    it('audits ignored headings, un-headed label blocks, stale learned sections, excludes negative sections from topics, and preserves whole words & decimals in fallback rules', () => {
+      const messySoul = `# SOUL.md: @geoffwoo
+## 1) Identity
+Focus on ai, software, robotics.
+Topic-specific standards:
+Prefer generic widgets.
+## Weird Section
+Ignore me.
+## Anti-goals
+- Never talk about minerals or crypto.
+- Avoid hype across 3.5 million edge cases because long clauses with many extra words should truncate cleanly on whitespace rather than slicing half a word near the end of the line.
+## LEARNED VOICE & VIRALITY EDGE (auto-updated weekly)
+Wait for spud and mythos launches.
+<!-- end learned voice & virality edge -->`;
+
+      const { profile, audit } = parseSoulMdWithAudit('Geoffrey Woo', messySoul, 'geoffwoo');
+      expect(audit.ignoredSections).toContain('weird section');
+      expect(audit.unheadedLabelBlocks).toContain('Topic-specific standards:');
+      expect(audit.learnedSectionPresent).toBe(true);
+      expect(audit.temporalWarnings.some((w) => w.code === 'stale_model_reference')).toBe(true);
+      expect(profile.topics).not.toContain('crypto');
+      expect(profile.summary).not.toMatch(/\b\w{1,2}\.$/);
+
+      const inlineSoul = `# SOUL.md
+Do not confuse version 3.5 with 3.0 in benchmarks.`;
+      const inlineProfile = parseSoulMd('InlineBot', inlineSoul);
+      expect(inlineProfile.antiGoals[0]).toBe('Do not confuse version 3.5 with 3.0 in benchmarks');
     });
   });
 });

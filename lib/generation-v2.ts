@@ -1,6 +1,8 @@
 import { effectiveExplorationRate } from './content-style';
 import { seededBanditRandom } from './bandit-sampling';
 import type { EditorialSteeringGuidance } from './editorial-steering';
+import { isNegativeSteeringInstruction } from './editorial-steering-policy';
+import { assessTemporalGrounding } from './temporal-grounding';
 import { assessRollingShapeDiversity, isPrescriptiveDraft, PRODUCT_WISHLIST_TEMPLATE, recentOriginalShapeContents } from './shape-signature';
 import { contextForOriginalMode, originalAuthorIdentity, MIN_ORIGINAL_VOICE_EXAMPLES, ORIGINAL_EDITORIAL_CONTEXT_VERSION, type OriginalEditorialContext } from './original-editorial-context';
 import { ORIGINAL_PROMPT_VERSION, originalModelContext, originalTakeMode } from './original-prompts';
@@ -1850,7 +1852,9 @@ export function rankOriginalSubjects(build: (requested?: string | null) => Gener
   // The legacy planner reserves a subject in every batch. Only the run's
   // exploration draw may promote that reservation into a funded slot.
   const ordinary = [...ranked.filter(b => !b.explorationReserved), ...ranked.filter(b => b.explorationReserved)];
-  const owner = !requestedTopic && options.steering.find(row => row.kind === 'topic' && row.topic && row.provenance === 'explicit_authenticated_owner');
+  const owner = !requestedTopic && options.steering.find(
+    row => row.kind === 'topic' && row.topic && row.provenance === 'explicit_authenticated_owner' && !isNegativeSteeringInstruction(row.instruction),
+  );
   const preferred = owner ? build(owner.topic).filter(eligible).map(brief => ({ ...brief, ownerSteeringId: owner.id })) : [];
   const freshSourced = ordinary.filter(b => b.evidenceMode === 'verified_source' && (b.freshnessScore ?? 0) >= .70);
   const returns = ordinary.filter(b => b.sourceLane === 'banger_return');
@@ -6234,9 +6238,23 @@ export function preflightDraft({
   if (brief.evidenceMode === 'verified_source' && (claimIssue || !documents.some(doc => idea.evidenceIds.includes(doc.id)))) codes.push('claim_evidence');
   if (sourceAttributionIssue) codes.push('source_attribution_dropped');
   if (brief.evidenceMode === 'operator_opinion' && hasUnsupportedOperatorEvidenceV2(content)) codes.push('unsupported_operator_fact');
+  const preflightEditorialContext = (brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext || input.originalEditorialContext;
+  const temporalGrounding = assessTemporalGrounding(content, {
+    asOfDate: (brief.subjectPacket?.observedAt || brief.observedAt)?.slice(0, 10),
+    supportTexts: [
+      ...claims,
+      ...untrustedSourceTexts,
+      ...(brief.subjectPacket?.supportedFacts || []),
+      ...(brief.evidence || []).map((item) => item.claim),
+    ],
+    activeSteeringTexts: [
+      ...(preflightEditorialContext?.editorialSteering || []).map((row) => row.instruction),
+      ...(input.requestedTopic ? [input.requestedTopic] : []),
+    ],
+  });
+  if (!temporalGrounding.ok && temporalGrounding.code) codes.push(temporalGrounding.code);
   codes.push(...getOperatorTopicConstraintIssuesV2(content, brief.operatorTopicContext));
-  if (isGenericOperatorProductWishlistV2(content) && !ownerRequestedWishlist(brief,
-    (brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext || input.originalEditorialContext)) codes.push('generic_product_wishlist');
+  if (isGenericOperatorProductWishlistV2(content) && !ownerRequestedWishlist(brief, preflightEditorialContext)) codes.push('generic_product_wishlist');
   if ((draft.surface || 'original') === 'original') {
     codes.push(...assessRollingShapeDiversity(content, recentOriginalShapeContents(input.allTweets)).diagnosticCodes);
   }

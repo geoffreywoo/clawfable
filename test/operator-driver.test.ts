@@ -1,18 +1,24 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   addAgentToUser,
+  addVoiceDirective,
   createAgent,
   createTweet,
   deleteAgent,
+  getFeedback,
   getOrCreateUser,
+  getSemanticBlocks,
+  getSoulVersions,
   getTweet,
   resetReadCache,
+  seedLegacyVoiceDirectives,
   upsertSourceDocuments,
   upsertStoryClusters,
 } from '@/lib/kv-storage';
 import {
   addOperatorQueueDraft,
   addOperatorSteering,
+  auditOperatorOwnerRules,
   deleteOperatorQueueDraft,
   editOperatorQueueDraft,
   executeOperatorAction,
@@ -22,11 +28,13 @@ import {
   getOperatorSettings,
   getOperatorSoul,
   getOperatorTopics,
+  listOperatorDirectives,
   listOperatorQueue,
   listOperatorSteering,
   OperatorDriverError,
   postOperatorDraft,
   preflightOperatorDraft,
+  retireOperatorDirectives,
   revokeOperatorSteering,
   updateOperatorAgenda,
   updateOperatorSettings,
@@ -406,5 +414,69 @@ describe('codex operator driver engine', () => {
     });
     expect(unqualifiedPreflight.verdict).toBe('block');
     expect(unqualifiedPreflight.blockers.some((entry) => entry.code === 'story_unqualified')).toBe(true);
+  });
+
+  it('audits owner rules, retires directives permanently, versions SOUL updates with stripLearned, blocks unsourced codenames, and deduplicates deletionReason feedback', async () => {
+    const { agent } = await seedPrimaryFixture();
+
+    await seedLegacyVoiceDirectives(agent.id, ['Prefer mythos over GPT-4.', 'Avoid corporate buzzwords.']);
+    await addVoiceDirective(agent.id, 'Keep takes direct.');
+
+    const dirList = await listOperatorDirectives({ includeInactive: true });
+    expect(dirList.activeCount).toBe(3);
+    expect(dirList.directives.some((d) => d.temporalWarnings.some((w) => w.code === 'stale_model_reference'))).toBe(true);
+
+    const ruleAuditBefore = await auditOperatorOwnerRules();
+    expect(ruleAuditBefore.directivesSummary.activeCount).toBe(3);
+    expect(ruleAuditBefore.stalenessWarnings.some((w) => w.store === 'voice_directive')).toBe(true);
+
+    const retired = await retireOperatorDirectives({ allActive: true, reason: 'Moved into lean SOUL.md' });
+    expect(retired.remainingActive).toEqual([]);
+
+    const afterRetire = await listOperatorDirectives({ includeInactive: true });
+    expect(afterRetire.activeCount).toBe(0);
+    expect(afterRetire.legacyRawCount).toBe(0);
+
+    const updatedSoul = await updateOperatorSoul({
+      soulMd: `# SOUL.md: @geoffwoo\n\n## Identity\nGeoffrey Woo.\n\n## Voice\nWrite blunt, compressed posts.\n\n## Anti-goals\n- Never invent facts.\n\n## LEARNED VOICE & VIRALITY EDGE (auto-updated weekly)\n- Old noise.\n<!-- end learned voice & virality edge -->`,
+      stripLearned: true,
+      reason: 'Strip learned appendix and migrate contract',
+    });
+    expect(updatedSoul.soulMd).not.toContain('LEARNED VOICE');
+    expect(updatedSoul.authorIdentityChanged).toBe(true);
+    const versions = await getSoulVersions(agent.id);
+    expect(versions.length).toBeGreaterThanOrEqual(1);
+    expect(versions[0].reason).toBe('Strip learned appendix and migrate contract');
+
+    const codenameCheck = await preflightOperatorDraft({
+      content: 'my bet after mythos and spud is seats die.',
+      topic: 'software',
+    });
+    expect(codenameCheck.verdict).toBe('block');
+    expect(codenameCheck.blockers.some((b) => b.code === 'unsourced_model_reference')).toBe(true);
+
+    const deletedTweet = await createTweet({
+      agentId: agent.id,
+      content: 'Outdated model post.',
+      type: 'original',
+      status: 'deleted_from_x',
+      pipelineVersion: 'v2',
+      topic: 'software',
+      xTweetId: '12994',
+      createdAt: new Date().toISOString(),
+    } as any);
+    const reasonText = 'Outdated model codenames (mythos and spud); not timely';
+    await editOperatorQueueDraft({ tweetId: deletedTweet.id, deletionReason: reasonText });
+    const feedbackAfterFirst = await getFeedback(agent.id);
+    const blocksAfterFirst = await getSemanticBlocks(agent.id);
+    expect(feedbackAfterFirst).toHaveLength(1);
+    expect(feedbackAfterFirst[0].reasonCode).toBe('factual_risk');
+    expect(blocksAfterFirst.some((b) => b.reasonCode === 'factual_risk')).toBe(true);
+
+    await editOperatorQueueDraft({ tweetId: deletedTweet.id, deletionReason: reasonText });
+    const feedbackAfterSecond = await getFeedback(agent.id);
+    const blocksAfterSecond = await getSemanticBlocks(agent.id);
+    expect(feedbackAfterSecond).toHaveLength(1);
+    expect(blocksAfterSecond).toHaveLength(blocksAfterFirst.length);
   });
 });

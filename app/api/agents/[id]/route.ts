@@ -3,6 +3,7 @@ import {
   updateAgent,
   getTweet,
   saveFeedback,
+  pushSoulVersion,
 } from '@/lib/kv-storage';
 import { parseSoulMd } from '@/lib/soul-parser';
 import { requireAgentAccess, handleAuthError } from '@/lib/auth';
@@ -79,6 +80,9 @@ export async function PATCH(
     const updates: Record<string, unknown> = {};
     if (name !== undefined) updates.name = name;
     if (soulMd !== undefined) {
+      if (existing.soulMd && soulMd !== existing.soulMd) {
+        await pushSoulVersion(id, existing.soulMd, 'Updated in Settings');
+      }
       updates.soulMd = soulMd;
       const profile = parseSoulMd(name ?? existing.name, soulMd, existing.handle);
       updates.soulSummary = profile.summary;

@@ -1266,10 +1266,12 @@ export interface VoiceDirectiveRule {
   normalizedRule: string;
   systemLesson: string;
   scope: VoiceDirectiveScope;
-  status: 'active' | 'superseded';
+  status: 'active' | 'superseded' | 'retired';
   sourceMessage: string | null;
   supersedesRuleIds: string[];
   supersededByRuleId: string | null;
+  retiredAt?: string | null;
+  retiredReason?: string | null;
   createdAt: string;
   updatedAt: string;
 }

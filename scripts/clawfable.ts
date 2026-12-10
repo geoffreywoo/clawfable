@@ -39,6 +39,10 @@ const BOOLEAN_FLAGS = new Set([
   'authored-by-owner',
   'derived-only',
   'audit',
+  'all',
+  'all-active',
+  'no-purge-legacy',
+  'strip-learned',
 ]);
 
 const GLOBAL_FLAGS = new Set([
@@ -54,6 +58,7 @@ const GLOBAL_FLAGS = new Set([
 
 const REPEATABLE_FLAGS = new Set([
   'evidence',
+  'ids',
   'allowed-mention',
   'add-topic',
   'remove-topic',
@@ -161,6 +166,9 @@ export function getCliHelpText(): string {
     '  queue refill [--count N]',
     '  queue post [--id tweetId] [--text "..." | --file path|-] [--topic "..."] [--reply-to xTweetId] [--confirm-post] [--confirm-digest hex] [--force] [--authored-by-owner]',
     '  learn [--refresh] [--derived-only] [--audit] [--job-id id]',
+    '  directives list [--all]',
+    '  directives retire (--id <id1[,id2]> | --all-active) --reason "..." [--no-purge-legacy]',
+    '  rules audit [--job-id id]',
     '  steer list',
     '  steer add --kind topic|take|copy --scope one_off|standing --instruction "..." [--topic "..."] [--idea-id id] [--draft-id id] [--expires-at ISO] [--request-id id]',
     '  steer revoke --id recordId [--request-id id]',
@@ -171,7 +179,7 @@ export function getCliHelpText(): string {
     '  soul get | soul proposals | soul guide [--refresh]',
     '  soul approve [--reason "..."]',
     '  soul dismiss [--reason "..."]',
-    '  soul set (--file path | --text "...")',
+    '  soul set (--file path | --text "...") [--reason "..."] [--strip-learned]',
   ].join('\n');
 }
 
@@ -575,11 +583,71 @@ export function parseCliArgs(argv: string[], cwd = process.cwd()): ParsedCliComm
       };
     }
     if (sub === 'set') {
-      validateCommand(2, ['file', 'text']);
+      validateCommand(2, ['file', 'text', 'reason', 'strip-learned']);
       const soulMd = readTextFromFlagOrFile(flags, bools, cwd);
       if (!soulMd) throw new Error('soul set requires --file <path> or --text "...".');
-      return { globals, action: 'soul.update', params: { soulMd }, displayKind: 'soul.update' };
+      const reason = single('reason');
+      return {
+        globals,
+        action: 'soul.update',
+        displayKind: 'soul.update',
+        params: {
+          soulMd,
+          ...(reason ? { reason } : {}),
+          ...(bools.has('strip-learned') ? { stripLearned: true } : {}),
+        },
+      };
     }
+  }
+
+  if (group === 'directives') {
+    if (sub === 'list') {
+      validateCommand(2, ['all']);
+      return {
+        globals,
+        action: 'directives.list',
+        displayKind: 'directives.list',
+        params: { includeInactive: bools.has('all') },
+      };
+    }
+    if (sub === 'retire') {
+      validateCommand(2, ['id', 'ids', 'all-active', 'reason', 'no-purge-legacy']);
+      const idValues = [
+        ...(single('id') ? single('id')!.split(',') : []),
+        ...(flags.get('ids') || []).flatMap((value) => value.split(',')),
+      ].map((value) => value.trim()).filter(Boolean);
+      const allActive = bools.has('all-active');
+      if (idValues.length === 0 && !allActive) {
+        throw new Error('directives retire requires --id <ruleId[,...]> or --all-active.');
+      }
+      const reason = single('reason');
+      if (!reason) {
+        throw new Error('directives retire requires --reason "...".');
+      }
+      return {
+        globals,
+        action: 'directives.retire',
+        displayKind: 'directives.retire',
+        params: {
+          ...(idValues.length > 0 ? { ids: idValues } : {}),
+          ...(allActive ? { allActive: true } : {}),
+          reason,
+          ...(bools.has('no-purge-legacy') ? { purgeLegacy: false } : {}),
+        },
+      };
+    }
+  }
+
+  if (group === 'rules' && sub === 'audit') {
+    validateCommand(2, ['job-id']);
+    return {
+      globals,
+      action: 'rules.audit',
+      displayKind: 'rules.audit',
+      params: {
+        ...(single('job-id') ? { jobId: single('job-id') } : {}),
+      },
+    };
   }
 
   throw new Error(`Unknown command "${positionals.join(' ')}". Run with --help for usage.`);
@@ -625,6 +693,11 @@ export function formatOperatorOutput(displayKind: string, result: unknown, json 
       `budget remaining=$${typeof budget.remainingUsd === 'number' ? budget.remainingUsd.toFixed(2) : 'n/a'} committed=$${typeof budget.committedUsd === 'number' ? budget.committedUsd.toFixed(2) : 'n/a'} portfolioSnapshot=${data.portfolioSnapshot?.expired ? 'EXPIRED' : 'ok'}`,
       `queue=${counts.queued ?? 0} quarantined=${counts.quarantined ?? 0} needsReason=${counts.deletedNeedingReason ?? 0} posted=${counts.posted ?? 0} steeringActive=${data.steering?.activeCount ?? 0} pending=${data.steering?.pendingCount ?? 0}`,
       `topics stories=${pulse.qualifiedStoryCount ?? 0}/${pulse.storyClusterCount ?? 0} trending=${pulse.trendingTopicCount ?? 0} (${pulse.trendingIsFresh ? 'fresh' : 'stale'}) seeds=${pulse.dynamicSeedCount ?? 0}`,
+      ...(data.ownerRules
+        ? [
+            `rules directives=${data.ownerRules.activeDirectivesCount ?? 0} (retired=${data.ownerRules.retiredDirectivesCount ?? 0}, legacyRaw=${data.ownerRules.legacyRawDirectivesCount ?? 0}) ignoredSections=${data.ownerRules.soulIgnoredSectionsCount ?? 0} staleWarnings=${data.ownerRules.staleRuleWarningsCount ?? 0} job=${data.ownerRules.activeJobStatus || 'none'}`,
+          ]
+        : []),
     ];
     const board = data.engagementBoardSummary;
     if (board) {
@@ -716,6 +789,56 @@ export function formatOperatorOutput(displayKind: string, result: unknown, json 
     }
     for (const b of data.blockers || []) lines.push(`  [BLOCK:${b.code}] ${b.message}`);
     for (const w of data.warnings || []) lines.push(`  [WARN:${w.code}] ${w.message}`);
+    return lines.join('\n');
+  }
+
+  if (displayKind === 'directives.list') {
+    const items = Array.isArray(data.directives) ? data.directives : [];
+    return [
+      `Directives (active=${data.activeCount ?? 0}, retired=${data.retiredCount ?? 0}, superseded=${data.supersededCount ?? 0}, legacyRaw=${data.legacyRawCount ?? 0}):`,
+      ...items.map((rule: any) => {
+        const warns = Array.isArray(rule.temporalWarnings) && rule.temporalWarnings.length > 0
+          ? ` [WARN:${rule.temporalWarnings.map((w: any) => w.code).join(',')}]`
+          : '';
+        return `  [${rule.id}] status=${rule.status} scope=${rule.scope}${warns} :: ${rule.rawDirective || rule.normalizedRule}`;
+      }),
+    ].join('\n');
+  }
+
+  if (displayKind === 'directives.retire') {
+    const retired = Array.isArray(data.retired) ? data.retired : [];
+    const remaining = Array.isArray(data.remainingActive) ? data.remainingActive : [];
+    return [
+      `Retired ${retired.length} directive(s); remainingActive=${remaining.length}; legacyPurged=${data.legacyPurged ? 'yes' : 'no'}`,
+      ...retired.map((rule: any) => `  - [${rule.id}] ${rule.rawDirective || rule.normalizedRule}`),
+    ].join('\n');
+  }
+
+  if (displayKind === 'rules.audit') {
+    const restrictions = Array.isArray(data.ownerRestrictions) ? data.ownerRestrictions : [];
+    const preferences = Array.isArray(data.stylePreferences) ? data.stylePreferences : [];
+    const warnings = Array.isArray(data.stalenessWarnings) ? data.stalenessWarnings : [];
+    const dir = data.directivesSummary || {};
+    const steer = data.editorialSteering || {};
+    const audit = data.soulParseAudit || {};
+    const lines = [
+      `Rules Audit for @${data.handle || 'geoffwoo'} (identity=${String(data.authorIdentityFingerprint || '').slice(0, 12)})`,
+      `SOUL bytes: core=${data.coreSoulBytes ?? '?'} raw=${data.rawSoulBytes ?? '?'} learnedAppendix=${data.hasLearnedAppendix ? 'yes' : 'no'} ignoredSections=${(audit.ignoredSections || []).length} unheadedBlocks=${(audit.unheadedLabelBlocks || []).length}`,
+      `Directives: active=${dir.activeCount ?? 0} retired=${dir.retiredCount ?? 0} legacyRaw=${dir.legacyRawCount ?? 0} injected=${dir.injectedIntoPromptCount ?? 0}`,
+      `Steering: selected=${steer.selectedCount ?? 0}/${steer.activeCount ?? 0} (chars=${steer.charCount ?? 0}/${steer.maxChars ?? '?'})`,
+      `Compiled restrictions (${restrictions.length}):`,
+      ...restrictions.map((r: any) => `  - [${r.id}] ${r.text}`),
+      `Compiled stylePreferences (${preferences.length}):`,
+      ...preferences.map((p: any) => `  - [${p.id}] ${String(p.text || '').replace(/\s+/g, ' ').slice(0, 160)}`),
+      `Staleness warnings (${warnings.length}):`,
+      ...warnings.map((w: any) => `  - [${w.store}:${w.id}:${w.code}] ${w.message}`),
+    ];
+    if (data.editorialContextError) {
+      lines.push(`EDITORIAL CONTEXT ERROR: ${data.editorialContextError}`);
+    }
+    if (data.activeJob) {
+      lines.push(`Active job: ${data.activeJob.id} status=${data.activeJob.status} stage=${data.activeJob.stage} matchesAuthorIdentity=${data.activeJob.matchesCurrentAuthorIdentity}`);
+    }
     return lines.join('\n');
   }
 

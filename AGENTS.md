@@ -163,7 +163,7 @@ When changing models, routing, reasoning effort, or fallback behavior, update an
 
 - `auth.ts`, `session-cookie.ts`, `account-access.ts`, `internal-accounts.ts`, `primary-account.ts`, `automation-entitlement.ts` - Single-owner auth, session validation, primary agent resolution (`@geoffwoo`), and automation entitlement gate.
 - `twitter-client.ts`, `twitter-debug.ts`, `twitter-read-backoff.ts`, `x-account-conflicts.ts` - X API access, OAuth credentials, diagnostics, and read backoff.
-- `soul-parser.ts`, `soul-from-tweets.ts`, `voice-directives.ts`, `style-mode.ts` - SOUL.md parsing, generated voice profiles, and voice rules.
+- `soul-parser.ts`, `learned-soul-section.ts`, `voice-directives.ts`, `temporal-grounding.ts`, `style-mode.ts` - SOUL.md parsing/audit, voice directives, temporal grounding, and voice rules.
 - `analysis.ts`, `tweet-features.ts`, `generation-context.ts`, `source-planner.ts`, `trending.ts` - Account/content analysis and source planning.
 - `generation-v2.ts`, `publishing-v2.ts`, `original-production-adapter.ts`, `research-pipeline.ts`, `virality-signals.ts`, `bandit.ts` - Evidence-backed public-copy generation, deterministic gates, and outcome priors.
 - `survivability.ts`, `autopilot.ts`, `autopilot-status.ts`, `autopilot-health.ts`, `queue-healing.ts` - Posting loop, cadence, safety, queue repair, and health.
@@ -174,7 +174,7 @@ When changing models, routing, reasoning effort, or fallback behavior, update an
 
 Agent routes are under `app/api/agents/[id]/`:
 
-- Setup and config: `disconnect`, `generate-soul`, `calibration`.
+- Setup and config: `disconnect`, `calibration`.
 - Generation and review: `generate-tweet`, `generate-reply`, `remix`, `voice-chat`, `protocol/generate`, `protocol/run`, `protocol/settings`, `editorial-steering`.
 - Queue and posting: `queue`, `queue/[tweetId]`, `twitter/post`, `twitter/mentions`.
 - Data and learning: `dashboard`, `analyze`, `metrics`, `metrics/timeseries`, `learning`, `learnings`, `learning-signal`, `learning/manual-examples`, `mentions`, `research/agenda`.

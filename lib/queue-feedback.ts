@@ -24,7 +24,7 @@ export function inferQueueFeedbackReasonCode(reason: string): QueueFeedbackReaso
   const value = reason.toLowerCase();
   if (/\b(?:duplicate|repeat(?:ed|ing)?|reskin)\b|already (?:said|posted|covered)|same angle/.test(value)) return 'duplicate';
   if (/\b(?:source|topic|story|irrelevant)\b|not interested|wrong subject/.test(value)) return 'bad_source_topic';
-  if (/\b(?:facts?|factual(?:ly)?|false|unsupported|misleading|proof|evidence|accuracy|invented|made[- ]?up)\b|\bhallucinat(?:e|ed|ion)\b/.test(value)) return 'factual_risk';
+  if (/\b(?:facts?|factual(?:ly)?|false|unsupported|misleading|proof|evidence|accuracy|invented|made[- ]?up|outdated|stale|obsolete|deprecated|expired|timeliness)\b|\bhallucinat(?:e|ed|ion)\b/.test(value)) return 'factual_risk';
   if (/\b(?:premise|thesis|idea|argument|angle|disagree)\b|take is wrong|do not regenerate/.test(value)) return 'bad_premise';
   if (/\b(?:writing|voice|tone|wording|awkward|stiff|slop|generic)\b|sounds like ai|too long/.test(value)) return 'bad_writing';
   return 'other';

@@ -3378,9 +3378,23 @@ async function migrateLegacyVoiceDirectiveRules(agentId: string): Promise<VoiceD
   return migratedRules;
 }
 
+export async function inspectRawLegacyVoiceDirectives(agentId: string): Promise<string[]> {
+  const raw = await kvLrange(KEYS.agentVoiceDirectives(agentId), 0, -1);
+  return raw
+    .map((entry) => typeof entry === 'string' ? entry : String(entry))
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+/** Seed raw legacy list entries (used to test migration and purge behavior). */
+export async function seedLegacyVoiceDirectives(agentId: string, directives: string[]): Promise<void> {
+  if (directives.length === 0) return;
+  await kvLpush(KEYS.agentVoiceDirectives(agentId), ...directives);
+}
+
 export async function getVoiceDirectiveRules(agentId: string): Promise<VoiceDirectiveRule[]> {
   const stored = await kvGet<VoiceDirectiveRule[]>(KEYS.agentVoiceDirectiveRules(agentId));
-  if (stored && stored.length > 0) {
+  if (Array.isArray(stored)) {
     return stored
       .slice()
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -3395,13 +3409,81 @@ export async function addVoiceDirective(
   directive: string,
   options: { sourceMessage?: string | null; createdAt?: string } = {},
 ): Promise<VoiceDirectiveRule> {
-  return withKeyLock(KEYS.agentVoiceDirectiveRules(agentId), async () => {
-    const existing = await getVoiceDirectiveRules(agentId);
+  // Ensure any one-time legacy import is initialized before CAS mutation.
+  const existing = await getVoiceDirectiveRules(agentId);
+  const key = KEYS.agentVoiceDirectiveRules(agentId);
+  return mutateStoredValue<VoiceDirectiveRule[], VoiceDirectiveRule>(key, (current) => {
+    const base = Array.isArray(current) ? current : existing;
     const compiled = buildVoiceDirectiveRule(directive, options);
-    const merged = mergeVoiceDirectiveRule(existing, compiled);
-    await saveVoiceDirectiveRules(agentId, merged);
-    return merged.find((rule) => rule.id === compiled.id) || compiled;
+    const merged = mergeVoiceDirectiveRule(base, compiled).slice(0, 50);
+    return {
+      value: merged,
+      result: merged.find((rule) => rule.id === compiled.id) || compiled,
+    };
   });
+}
+
+export async function retireVoiceDirectiveRules(
+  agentId: string,
+  options: {
+    ids?: string[];
+    allActive?: boolean;
+    reason: string;
+    purgeLegacy?: boolean;
+  },
+): Promise<{
+  retired: VoiceDirectiveRule[];
+  remainingActive: VoiceDirectiveRule[];
+  legacyPurged: boolean;
+}> {
+  const reason = options.reason.trim();
+  if (!reason) {
+    throw new Error('Retirement reason is required.');
+  }
+  const targetIds = new Set((options.ids || []).map((id) => id.trim()).filter(Boolean));
+  if (!options.allActive && targetIds.size === 0) {
+    throw new Error('Pass --id <ruleId> or --all-active to retire voice directives.');
+  }
+
+  // Migrate once before retiring so legacy coaching strings are archived rather than resurrected.
+  const initialized = await getVoiceDirectiveRules(agentId);
+  const now = new Date().toISOString();
+  const key = KEYS.agentVoiceDirectiveRules(agentId);
+  const { retired, remainingActive } = await mutateStoredValue<
+    VoiceDirectiveRule[],
+    { retired: VoiceDirectiveRule[]; remainingActive: VoiceDirectiveRule[] }
+  >(key, (current) => {
+    const base = Array.isArray(current) ? current : initialized;
+    const retiredList: VoiceDirectiveRule[] = [];
+    const nextRules = base.map((rule) => {
+      if (rule.status !== 'active') return rule;
+      const shouldRetire = options.allActive === true || targetIds.has(rule.id);
+      if (!shouldRetire) return rule;
+      const updated: VoiceDirectiveRule = {
+        ...rule,
+        status: 'retired',
+        retiredAt: now,
+        retiredReason: reason,
+        updatedAt: now,
+      };
+      retiredList.push(updated);
+      return updated;
+    });
+    const remaining = nextRules.filter((rule) => rule.status === 'active');
+    return {
+      value: nextRules.slice(0, 50),
+      result: { retired: retiredList, remainingActive: remaining },
+    };
+  });
+
+  let legacyPurged = false;
+  const shouldPurgeLegacy = options.purgeLegacy !== false && (options.allActive === true || remainingActive.length === 0);
+  if (shouldPurgeLegacy) {
+    await kvDel(KEYS.agentVoiceDirectives(agentId));
+    legacyPurged = true;
+  }
+
+  return { retired, remainingActive, legacyPurged };
 }
 
 export async function getVoiceDirectives(agentId: string): Promise<string[]> {

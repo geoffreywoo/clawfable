@@ -41,6 +41,7 @@ import { stableResearchId } from './research-utils';
 import type { DraftCandidate, IdeaCandidate, GenerationModelCallTrace, GenerationRunTrace, SemanticBlock, SourceDocument } from './types';
 import type { RankedPublishingCandidate } from './publishing-candidate';
 import { claimEditorialSteeringForJob, completeEditorialSteeringJob, type EditorialSteeringGuidance } from './editorial-steering';
+import { isNegativeSteeringInstruction } from './editorial-steering-policy';
 import { selectApprovedEditExamples } from './learning-loop';
 import { buildOriginalRepetitionContext } from './original-repetition';
 import { buildEditorialTopicOutcomeLearning, editorialTopicOutcomePriorFor, type EditorialTopicOutcomeLearning } from './editorial-topic-learning';
@@ -80,9 +81,10 @@ export function rankOriginalPremises(ideas: IdeaCandidate[], subjects: Subject[]
     const thought = idea.publicMove || idea.claim;
     const topic = topicKey(brief?.topic || idea.topic);
     const aligned = Boolean(brief?.ownerSteeringId || (preferredTopic && topicKey(preferredTopic) === topic)
-      || brief?.editorialContext.editorialSteering?.some(rule => rule.ideaId === idea.id
+      || brief?.editorialContext.editorialSteering?.some(rule => !isNegativeSteeringInstruction(rule.instruction) && (
+        rule.ideaId === idea.id
         || (rule.topic && topic.includes(topicKey(rule.topic)))
-        || (rule.kind === 'topic' && topicKey(rule.instruction).includes(topic))));
+        || (rule.kind === 'topic' && topicKey(rule.instruction).includes(topic)))));
     const prior = editorialTopicOutcomePriorFor(learning, brief?.topic || idea.topic) ?? brief?.topicOutcomeLearning;
     const shape = textCalibratorSignals(thought, idea.takeMode);
     const generator = bounded(idea.generatorRankScore, 0);

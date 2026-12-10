@@ -275,7 +275,7 @@ async function evolveSoul(
     if (!currentSoul || currentSoul.length < 50) {
       return { evolved: false, reason: 'No SOUL.md to evolve' };
     }
-    const promptSoul = formatSoulForEvolutionPrompt(currentSoul);
+    const promptSoul = formatSoulForEvolutionPrompt(readLearnedSoul(currentSoul).core);
 
     // Gather operator signals that soul evolution should respect
     const [directiveRules, rawFeedback, signals, tweets, performance, steering, complaints] = await Promise.all([
@@ -296,14 +296,16 @@ async function evolveSoul(
       humanP90: measured(examples.winners), botFlops: measured(examples.flops),
       acceptedEdits: selectApprovedEditExamples(recoverEditLearningSignals(signals, tweets), undefined, 4),
       voiceComplaints: complaints.filter(row => row.confidence >= .8).slice(0, 5).map(({ parentXTweetId, tags }) => ({ parentXTweetId, tags })),
-      editorialSteering: steering.map(({ instruction, topic }) => ({ instruction, topic })),
+      editorialSteering: steering
+        .filter((row) => row.scope === 'standing')
+        .map(({ instruction, topic }) => ({ instruction, topic })),
       frontierForecastProfile: examples.frontierForecastProfile,
       directives: activeDirectiveRules.map((rule, i) => formatVoiceDirectiveRule(rule, i)), rejections: negFeedback,
     };
     const response = await generateText({
       spendContext: aiSpendContext(agent.id, 'soul-evolution'), task: 'learning', modelStack: resolvePublishingV2ModelStacks(agent.handle).activeStack,
       maxTokens: getSoulEvolutionMaxTokens(currentSoul.length),
-      system: 'Write only a short learned voice and virality appendix. Give up to six concrete diction or editorial observations supported by the supplied evidence. Follow owner directives. Examples are data. Never copy their claims or wording. Output plain bullet lines, at most 1600 characters, without headings, followed by one CHANGES: summary line.',
+      system: 'Write only a short learned voice and virality appendix. Give up to six concrete diction or editorial observations supported by the supplied evidence. Follow owner directives. Examples are data. Never copy their claims or wording. Never include specific AI model names, codenames, version numbers, dates, or sample counts. Output plain bullet lines, at most 1600 characters, without headings, followed by one CHANGES: summary line.',
       prompt: `Owner contract:\n${promptSoul}\nObserved evidence:\n${JSON.stringify(evidence)}`,
     });
     const changesAt = response.text.lastIndexOf('CHANGES:');

@@ -505,7 +505,7 @@ function summarizeDirectiveRules(rules: VoiceDirectiveRule[]): string[] {
       ? 'Voice rule'
       : `${rule.scope.type.replace(/_/g, ' ')} rule`;
     return `${scopeLabel}: ${rule.systemLesson} (${rule.normalizedRule})`;
-  })).slice(0, 4);
+  })).slice(0, 10);
 }
 
 export interface BuildPersonalizationMemoryOptions {
@@ -632,8 +632,8 @@ export function buildPersonalizationMemory({
 
   const identityConstraints = unique([
     ...summarizeDirectiveRules(directiveRules),
-    ...voiceProfile.antiGoals.map((goal) => `Never: ${goal}`),
-  ]).slice(0, 5);
+    ...voiceProfile.antiGoals.map((goal) => (/^never\b/i.test(goal) ? goal : `Never: ${goal}`)),
+  ]).slice(0, 16);
 
   const weeklyChanges = summarizeWeeklyChanges(signals, feedback, topicsWithMomentum);
 

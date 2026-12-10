@@ -299,7 +299,8 @@ export async function mutateAgentQueuedTweet(
 
   if (deletionReason !== undefined && tweet.status === 'deleted_from_x') {
     const trimmedReason = typeof deletionReason === 'string' ? deletionReason.trim() : '';
-    if (trimmedReason && trimmedReason !== 'skipped') {
+    const alreadyRecorded = Boolean(tweet.deletionReason && tweet.deletionReason.trim() === trimmedReason);
+    if (trimmedReason && trimmedReason !== 'skipped' && !alreadyRecorded) {
       const tasteFeedback = classifyTasteFeedbackReason(trimmedReason, tweet.content, {
         voiceProfile: parseSoulMd(agent.name, agent.soulMd, agent.handle),
       });

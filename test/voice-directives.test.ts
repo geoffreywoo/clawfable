@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createAgent, addVoiceDirective, getVoiceDirectiveRules, getVoiceDirectives } from '@/lib/kv-storage';
+import { createAgent, addVoiceDirective, getVoiceDirectiveRules, getVoiceDirectives, inspectRawLegacyVoiceDirectives, retireVoiceDirectiveRules, seedLegacyVoiceDirectives } from '@/lib/kv-storage';
 import { buildVoiceDirectiveRule, getActiveVoiceDirectiveRules, mergeVoiceDirectiveRule } from '@/lib/voice-directives';
 
 describe('voice directive rules', () => {
@@ -55,5 +55,44 @@ describe('voice directive rules', () => {
       'Never use the word "democratizing".',
       'Lead with concrete observations.',
     ]);
+  });
+
+  it('retires active and legacy directives permanently without zombie resurrection on subsequent reads', async () => {
+    const agent = await createAgent({
+      handle: 'directive-retire-agent',
+      name: 'Retire Agent',
+      soulMd: '# SOUL\n\nDirect voice.',
+    } as any);
+
+    // Seed raw legacy directives in KV
+    await seedLegacyVoiceDirectives(agent.id, ['Prefer mythos over GPT-4.', 'Never use hashtags.']);
+    expect(await inspectRawLegacyVoiceDirectives(agent.id)).toHaveLength(2);
+
+    // First read migrates legacy rows once
+    const migrated = await getVoiceDirectiveRules(agent.id);
+    expect(getActiveVoiceDirectiveRules(migrated)).toHaveLength(2);
+
+    // Retire one specific rule while keeping the other
+    const mythosRule = migrated.find((r) => r.rawDirective.includes('mythos'))!;
+    const partial = await retireVoiceDirectiveRules(agent.id, {
+      ids: [mythosRule.id],
+      reason: 'Stale model codename',
+    });
+    expect(partial.retired).toHaveLength(1);
+    expect(partial.remainingActive).toHaveLength(1);
+    expect(partial.legacyPurged).toBe(false);
+
+    // Now retire all remaining active directives and verify empty array persists (no zombie re-import)
+    const retiredAll = await retireVoiceDirectiveRules(agent.id, {
+      allActive: true,
+      reason: 'Consolidated into clean SOUL.md',
+    });
+    expect(retiredAll.legacyPurged).toBe(true);
+    expect(retiredAll.remainingActive).toEqual([]);
+    expect(await inspectRawLegacyVoiceDirectives(agent.id)).toEqual([]);
+    expect(await getVoiceDirectives(agent.id)).toEqual([]);
+    const finalRules = await getVoiceDirectiveRules(agent.id);
+    expect(getActiveVoiceDirectiveRules(finalRules)).toEqual([]);
+    expect(finalRules.every((r) => r.status === 'retired' && Boolean(r.retiredReason))).toBe(true);
   });
 });

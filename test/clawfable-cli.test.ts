@@ -175,4 +175,34 @@ describe('clawfable CLI', () => {
     expect(() => parseCliArgs(['queue', 'post', '--id', 'fixture', 'extra'])).toThrow(/unexpected argument "extra"/i);
     expect(() => parseCliArgs(['briefing', 'extra'])).toThrow(/unknown command "briefing extra"/i);
   });
+
+  it('parses directives list, directives retire, rules audit, and soul set flags cleanly', () => {
+    expect(parseCliArgs(['directives', 'list', '--all'])).toMatchObject({
+      action: 'directives.list',
+      params: { includeInactive: true },
+    });
+
+    expect(parseCliArgs(['directives', 'retire', '--id', 'r1,r2', '--reason', 'stale rule', '--no-purge-legacy'])).toMatchObject({
+      action: 'directives.retire',
+      params: { ids: ['r1', 'r2'], reason: 'stale rule', purgeLegacy: false },
+    });
+
+    expect(parseCliArgs(['directives', 'retire', '--all-active', '--reason', 'clean slate'])).toMatchObject({
+      action: 'directives.retire',
+      params: { allActive: true, reason: 'clean slate' },
+    });
+
+    expect(() => parseCliArgs(['directives', 'retire', '--reason', 'missing target'])).toThrow(/requires --id/i);
+    expect(() => parseCliArgs(['directives', 'retire', '--all-active'])).toThrow(/requires --reason/i);
+
+    expect(parseCliArgs(['rules', 'audit', '--job-id', 'job-99'])).toMatchObject({
+      action: 'rules.audit',
+      params: { jobId: 'job-99' },
+    });
+
+    expect(parseCliArgs(['soul', 'set', '--text', '# SOUL', '--strip-learned', '--reason', 'lean contract'])).toMatchObject({
+      action: 'soul.update',
+      params: { soulMd: '# SOUL', stripLearned: true, reason: 'lean contract' },
+    });
+  });
 });

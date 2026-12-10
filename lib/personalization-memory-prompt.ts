@@ -108,7 +108,3 @@ export function buildPersonalizationMemoryPrompt(memory: PersonalizationMemory |
 
   return sections.join('\n\n');
 }
-
-export function hasPersonalizationMemoryPrompt(text: string | null | undefined): boolean {
-  return Boolean(text && text.includes(PERSONALIZATION_MEMORY_PROMPT_HEADER));
-}

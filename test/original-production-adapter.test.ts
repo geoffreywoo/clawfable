@@ -1845,3 +1845,37 @@ it('preserves repetitionContext across 2-premise blind shootout copy_judgment re
     expect(winner.assessmentReceipt?.editorialDecision?.repetition?.assessment.verdict).toBe('fresh');
   } finally { steering.mockRestore(); vi.unstubAllEnvs(); }
 });
+
+it('never boosts topics named in negative-polarity kind=topic steering rows in rankOriginalPremises', () => {
+  const ideas = [
+    { id: 'minerals-idea', briefId: 'minerals-brief', topic: 'minerals', publicMove: 'Lithium refining stays bottlenecked.',
+      generatorRankScore: 0.7, noveltyScore: 0.7, identityScore: 0.7, takeMode: 'named_conviction' },
+    { id: 'ai-idea', briefId: 'ai-brief', topic: 'ai infrastructure', publicMove: 'Grid delays reprice compute clusters.',
+      generatorRankScore: 0.7, noveltyScore: 0.7, identityScore: 0.7, takeMode: 'named_conviction' },
+  ] as Parameters<typeof rankOriginalPremises>[0];
+  const subjects = [
+    {
+      id: 'minerals-brief',
+      topic: 'minerals',
+      editorialContext: {
+        editorialSteering: [
+          { id: 'ban-minerals', kind: 'topic', topic: 'minerals', instruction: 'stop talking about minerals', scope: 'standing', provenance: 'explicit_authenticated_owner', ownerUserId: '1' },
+        ],
+      },
+    },
+    {
+      id: 'ai-brief',
+      topic: 'ai infrastructure',
+      editorialContext: {
+        editorialSteering: [
+          { id: 'prefer-ai', kind: 'topic', topic: 'ai infrastructure', instruction: 'focus more on ai infrastructure bottlenecks', scope: 'standing', provenance: 'explicit_authenticated_owner', ownerUserId: '1' },
+        ],
+      },
+    },
+  ] as unknown as Parameters<typeof rankOriginalPremises>[1];
+  const ranked = rankOriginalPremises(ideas, subjects);
+  const mineralsRow = ranked.find((r) => r.id === 'minerals-idea')!;
+  const aiRow = ranked.find((r) => r.id === 'ai-idea')!;
+  expect(mineralsRow.premiseRanking.steering).toBe(0);
+  expect(aiRow.premiseRanking.steering).toBe(1);
+});

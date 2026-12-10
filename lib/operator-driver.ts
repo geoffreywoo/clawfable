@@ -1,5 +1,9 @@
 import { loadEditorialPerformance } from './editorial-performance';
-import { selectEditorialSteeringRows } from './editorial-steering-policy';
+import {
+  EDITORIAL_STEERING_GUIDANCE_LIMIT,
+  EDITORIAL_STEERING_MAX_CHARS,
+  selectEditorialSteeringRows,
+} from './editorial-steering-policy';
 import { createHash, randomUUID } from 'node:crypto';
 import { getPrimaryAgent } from './account-access';
 import { getAccountPublishingPolicyIssue } from './account-publish-policy';
@@ -16,6 +20,7 @@ import {
 import { assertAgentAutomationEntitlement, getAgentAutomationEntitlement } from './automation-entitlement';
 import { refillQueue } from './autopilot';
 import {
+  buildProductionVoiceStylePreferences,
   formatBlogWritingGuideForPrompt,
   refreshGeoffreyBlogWritingGuide,
   resolveAgentBlogWritingGuide,
@@ -37,7 +42,7 @@ import { buildEditorialTopicOutcomeLearning } from './editorial-topic-learning';
 import { getCuratedEntityMentionPolicyIssue } from './entity-mentions';
 import { getFrontierIdeaSeeds } from './frontier-idea-seeds';
 import { buildGenerationContext } from './generation-context';
-import { durableGenerationEnabled } from './generation-job';
+import { durableGenerationEnabled, getGenerationJob, jobFingerprint } from './generation-job';
 import { buildGenerationQualityAudit } from './generation-quality-audit';
 import {
   buildGenerationBriefsV2,
@@ -69,14 +74,21 @@ import {
   getTweets,
   getUser,
   getUserByUsername,
+  getVoiceDirectiveRules,
+  inspectRawLegacyVoiceDirectives,
+  pushSoulVersion,
   releaseAutopilotLock,
   replayDerivedExperimentRewards,
   resetReadCache,
+  retireVoiceDirectiveRules,
   saveBaseline,
   saveLearnings,
   updateAgent,
   updateProtocolSettings,
 } from './kv-storage';
+import { readLearnedSoul } from './learned-soul-section';
+import { buildOriginalEditorialContext, originalAuthorIdentity } from './original-editorial-context';
+import { originalModelContext } from './original-prompts';
 import { buildLearnings, checkPerformance } from './performance';
 import { buildOriginalRepetitionContext } from './original-repetition';
 import { getPrimaryOwnerHandles, isPrimaryAgent } from './primary-account';
@@ -103,10 +115,11 @@ import {
   validateQueueUpdateRequest,
 } from './request-validation';
 import { refreshDynamicIdeaSeeds, rankActiveDynamicSeeds } from './seed-synthesis';
-import { parseSoulMd } from './soul-parser';
+import { parseSoulMd, parseSoulMdWithAudit } from './soul-parser';
 import { getSoulEvolutionState, resolvePendingSoulProposal, type SoulProposalDecision } from './soul-evolution';
 import { enrichTrendingTopics } from './source-planner';
 import { isCurrentSourceEvidence } from './source-validity';
+import { assessTemporalGrounding, auditRuleTimeliness, type RuleTimelinessWarning } from './temporal-grounding';
 import { buildTopicEngagementBoard } from './topic-engagement-board';
 import { extractCandidateFeatureTags } from './tweet-features';
 import {
@@ -132,6 +145,7 @@ import {
   scoreSlopRisk,
   scoreViralityUpside,
 } from './virality-signals';
+import { getActiveVoiceDirectiveRules } from './voice-directives';
 import { assessGeneratedWritingPatterns, scoreWritingPatternReuse } from './writing-patterns';
 
 export const OPERATOR_READ_ACTIONS = [
@@ -140,6 +154,8 @@ export const OPERATOR_READ_ACTIONS = [
   'check',
   'queue.list',
   'learn',
+  'directives.list',
+  'rules.audit',
   'steer.list',
   'agenda.get',
   'settings.get',
@@ -154,6 +170,7 @@ export const OPERATOR_MUTATION_ACTIONS = [
   'queue.delete',
   'queue.refill',
   'queue.post',
+  'directives.retire',
   'steer.add',
   'steer.revoke',
   'agenda.update',
@@ -328,6 +345,9 @@ export async function getOperatorBriefing() {
     feedback,
     learningSignals,
     learnings,
+    voiceDirectiveRules,
+    legacyRawDirectives,
+    activeGenerationJob,
   ] = await Promise.all([
     buildAgentDetail(agent),
     getProtocolSnapshot(agent),
@@ -350,6 +370,9 @@ export async function getOperatorBriefing() {
     getFeedback(agent.id).catch(() => []),
     getLearningSignals(agent.id).catch(() => []),
     getLearnings(agent.id).catch(() => null),
+    getVoiceDirectiveRules(agent.id).catch(() => []),
+    inspectRawLegacyVoiceDirectives(agent.id).catch(() => []),
+    getGenerationJob(agent.id).catch(() => null),
   ]);
 
   const latestMetricByXId = new Map<string, typeof performance[number]>();
@@ -393,7 +416,20 @@ export async function getOperatorBriefing() {
   const qualifiedStories = stories.filter((story) =>
     isStoryEditoriallyQualifiedV2(story, { minConsequence: isGeoffreyAccount(agent.handle) ? 0.55 : undefined }),
   );
-  const voiceProfile = parseSoulMd(agent.name || agent.handle, agent.soulMd || '', agent.handle);
+  const { profile: voiceProfile, audit: soulAudit } = parseSoulMdWithAudit(
+    agent.name || agent.handle,
+    agent.soulMd || '',
+    agent.handle,
+  );
+  const activeDirectives = getActiveVoiceDirectiveRules(voiceDirectiveRules);
+  const retiredDirectivesCount = voiceDirectiveRules.filter((rule) => rule.status === 'retired').length;
+  const staleRuleWarningsCount =
+    soulAudit.temporalWarnings.length
+    + activeDirectives.reduce((sum, rule) => sum + auditRuleTimeliness(rule.rawDirective, { createdAt: rule.createdAt }).length, 0)
+    + activeSteering.reduce(
+        (sum, row) => sum + auditRuleTimeliness(row.instruction, { createdAt: row.createdAt, expiresAt: row.expiresAt ?? null }).length,
+        0,
+      );
   const banditPolicy = buildBanditPolicy({
     seed: `${agent.id}:${new Date().toISOString().slice(0, 10)}`,
     performanceHistory: performance,
@@ -454,6 +490,17 @@ export async function getOperatorBriefing() {
       activeCount: activeSteering.length,
       pendingCount: pendingSteering.length,
       records: [...activeSteering, ...pendingSteering].slice(0, 20),
+    },
+    ownerRules: {
+      activeDirectivesCount: activeDirectives.length,
+      retiredDirectivesCount,
+      legacyRawDirectivesCount: legacyRawDirectives.length,
+      activeSteeringCount: activeSteering.length,
+      soulIgnoredSectionsCount: soulAudit.ignoredSections.length,
+      staleRuleWarningsCount,
+      authorIdentityFingerprint: jobFingerprint(originalAuthorIdentity(voiceProfile)),
+      activeJobId: activeGenerationJob?.id || null,
+      activeJobStatus: activeGenerationJob?.status || null,
     },
     recentPosts: postedOriginals,
     topicPulse: {
@@ -767,7 +814,7 @@ export async function preflightOperatorDraft(params: PreflightDraftParams) {
 
   const { agent } = await resolvePrimaryOperatorContext();
   const cleanTopic = asOptionalString(params.topic, 120);
-  const [allTweets, performance, learnings, feedback, learningSignals, stories, documents] = await Promise.all([
+  const [allTweets, performance, learnings, feedback, learningSignals, stories, documents, steeringRows] = await Promise.all([
     getTweets(agent.id),
     loadEditorialPerformance(agent.id),
     getLearnings(agent.id).catch(() => null),
@@ -775,6 +822,7 @@ export async function preflightOperatorDraft(params: PreflightDraftParams) {
     cleanTopic ? getLearningSignals(agent.id).catch(() => []) : Promise.resolve([]),
     params.storyClusterId ? getStoryClusters(agent.id, 200) : Promise.resolve([] as StoryCluster[]),
     params.storyClusterId ? getSourceDocuments(agent.id, 300) : Promise.resolve([] as SourceDocument[]),
+    getEditorialSteering(agent.id).catch(() => []),
   ]);
 
   const selectedStory = params.storyClusterId
@@ -845,6 +893,22 @@ export async function preflightOperatorDraft(params: PreflightDraftParams) {
         hard: false,
       });
     }
+  }
+
+  const activeSteeringTexts = steeringRows
+    .filter((row) => row.status === 'active' || row.status === 'pending')
+    .map((row) => row.instruction);
+  const temporalGrounding = assessTemporalGrounding(content, {
+    asOfDate: new Date().toISOString().slice(0, 10),
+    supportTexts,
+    activeSteeringTexts,
+  });
+  if (!temporalGrounding.ok && temporalGrounding.issue) {
+    blockers.push({
+      code: temporalGrounding.code || 'unsourced_model_reference',
+      message: temporalGrounding.issue,
+      hard: false,
+    });
   }
 
   const recentOriginals = allTweets.filter((tweet) => (
@@ -1500,7 +1564,7 @@ export async function getOperatorLearning(params: {
   }
 
   const jobId = asOptionalString(params.jobId, 160);
-  const [editorialLearning, learningSnapshot, context, stories, trendingSnapshot, allTweets, performance, feedback, semanticBlocks, audit] = await Promise.all([
+  const [editorialLearning, learningSnapshot, context, stories, trendingSnapshot, allTweets, performance, feedback, semanticBlocks, allDirectiveRules, audit] = await Promise.all([
     getEditorialLearningStatus(agent.id, jobId ? { jobId } : {}),
     getAgentLearningSnapshot(agent),
     buildGenerationContext(agent, { negativeLimit: 10, directiveLimit: 10 }),
@@ -1510,8 +1574,11 @@ export async function getOperatorLearning(params: {
     loadEditorialPerformance(agent.id),
     getFeedback(agent.id),
     getSemanticBlocks(agent.id),
+    getVoiceDirectiveRules(agent.id).catch(() => []),
     params.includeAudit ? buildGenerationQualityAudit(agent) : Promise.resolve(null),
   ]);
+  const activeDirectives = getActiveVoiceDirectiveRules(allDirectiveRules);
+  const retiredDirectivesCount = allDirectiveRules.filter((rule) => rule.status === 'retired').length;
   const rawTrending = Array.isArray(trendingSnapshot?.data) ? (trendingSnapshot.data as TrendingTopic[]) : [];
   const enrichedTrending = enrichTrendingTopics(
     rawTrending,
@@ -1539,6 +1606,8 @@ export async function getOperatorLearning(params: {
     engagementTopicBoard,
     recentFeedback: feedback.slice(0, 20),
     semanticBlocks: semanticBlocks.slice(0, 25),
+    activeDirectives,
+    retiredDirectivesCount,
     audit,
   };
 }
@@ -1655,18 +1724,233 @@ export async function updateOperatorSettings(params: Record<string, unknown>) {
   return updateProtocolSettings(agent.id, updates);
 }
 
+export async function listOperatorDirectives(params: { includeInactive?: boolean } = {}) {
+  const { agent } = await resolvePrimaryOperatorContext();
+  const [rules, legacyRawDirectives] = await Promise.all([
+    getVoiceDirectiveRules(agent.id),
+    inspectRawLegacyVoiceDirectives(agent.id),
+  ]);
+  const includeInactive = params.includeInactive === true;
+  const visible = includeInactive ? rules : getActiveVoiceDirectiveRules(rules);
+  return {
+    agentId: agent.id,
+    handle: agent.handle,
+    includeInactive,
+    activeCount: rules.filter((rule) => rule.status === 'active').length,
+    retiredCount: rules.filter((rule) => rule.status === 'retired').length,
+    supersededCount: rules.filter((rule) => rule.status === 'superseded').length,
+    totalCount: rules.length,
+    legacyRawCount: legacyRawDirectives.length,
+    legacyRawDirectives,
+    directives: visible.map((rule) => ({
+      ...rule,
+      temporalWarnings: auditRuleTimeliness(rule.rawDirective, { createdAt: rule.createdAt }),
+    })),
+  };
+}
+
+export async function retireOperatorDirectives(params: {
+  ids?: string[];
+  allActive?: boolean;
+  reason?: string;
+  purgeLegacy?: boolean;
+} = {}) {
+  const { agent } = await resolvePrimaryOperatorContext();
+  const ids = Array.isArray(params.ids)
+    ? params.ids.map((id) => String(id).trim()).filter(Boolean)
+    : [];
+  const allActive = params.allActive === true;
+  if (ids.length === 0 && !allActive) {
+    throw new OperatorDriverError(
+      'Specify --id <ruleId> or --all-active to retire voice directives.',
+      400,
+      'invalid_directives_retire_target',
+    );
+  }
+  const reason = asOptionalString(params.reason, 500) || 'Retired by operator';
+  const result = await retireVoiceDirectiveRules(agent.id, {
+    ids,
+    allActive,
+    reason,
+    purgeLegacy: params.purgeLegacy !== false,
+  });
+  resetReadCache();
+  return {
+    agentId: agent.id,
+    handle: agent.handle,
+    reason,
+    ...result,
+  };
+}
+
+export async function auditOperatorOwnerRules(params: { jobId?: string } = {}) {
+  const { agent } = await resolvePrimaryOperatorContext();
+  const [allDirectives, legacyRawDirectives, allSteering, activeJob, genContext] = await Promise.all([
+    getVoiceDirectiveRules(agent.id),
+    inspectRawLegacyVoiceDirectives(agent.id),
+    getEditorialSteering(agent.id),
+    getGenerationJob(agent.id).catch(() => null),
+    buildGenerationContext(agent, { negativeLimit: 10, directiveLimit: 10 }),
+  ]);
+
+  const rawSoulMd = agent.soulMd || '';
+  const { core: coreSoulMd, guidance: learnedAppendix } = readLearnedSoul(rawSoulMd);
+  const { audit: soulParseAudit } = parseSoulMdWithAudit(agent.name || agent.handle, rawSoulMd, agent.handle);
+  const activeDirectives = getActiveVoiceDirectiveRules(allDirectives);
+  const targetJobId = asOptionalString(params.jobId, 160) || activeJob?.id || 'audit';
+  const steeringSelection = selectEditorialSteeringRows(allSteering, targetJobId);
+  const activeSteeringRows = allSteering.filter((row) => row.status === 'active' || row.status === 'pending');
+
+  const learnedStylePreferences = buildProductionVoiceStylePreferences({
+    styleFingerprint:
+      genContext.learnings?.operatorVoiceReference?.styleFingerprint
+      || genContext.learnings?.styleFingerprint,
+    writingGuide: resolveAgentBlogWritingGuide(agent.handle, genContext.learnings),
+  });
+
+  const auditExamples = [0, 1, 2].map((index) => ({
+    id: `audit:example:${index}`,
+    content: `Audit voice anchor sample #${index + 1}.`,
+    provenance: 'operator_composed' as const,
+    dispositions: ['diction_anchor' as const],
+  }));
+
+  let editorialContext: ReturnType<typeof buildOriginalEditorialContext> | null = null;
+  let editorialContextError: string | null = null;
+  try {
+    editorialContext = buildOriginalEditorialContext({
+      editorialTopic: 'Audit',
+      voiceProfile: genContext.voiceProfile,
+      subject: {
+        version: 'subject-packet-1',
+        subject: 'Audit current owner rules',
+        sourceIds: [],
+        supportedFacts: ['Operator rule audit'],
+        unverifiedContext: null,
+        permittedModes: ['observation', 'opinion'],
+        observedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        interest: { kind: 'durable_interest', relevance: 1 },
+      },
+      contentMode: 'opinion',
+      ownerGuidance: learnedStylePreferences,
+      voiceExamples: auditExamples,
+      editorialSteering: steeringSelection.selected,
+    });
+  } catch (error) {
+    editorialContextError = error instanceof Error ? error.message : String(error);
+  }
+
+  type AuditWarningEntry = RuleTimelinessWarning & {
+    store: 'soulMd' | 'voice_directive' | 'editorial_steering';
+    id: string;
+    textPreview: string;
+  };
+  const stalenessWarnings: AuditWarningEntry[] = [
+    ...soulParseAudit.temporalWarnings.map((warning) => ({
+      ...warning,
+      store: 'soulMd' as const,
+      id: 'soul:md',
+      textPreview: rawSoulMd.slice(0, 160),
+    })),
+    ...activeDirectives.flatMap((rule) =>
+      auditRuleTimeliness(rule.rawDirective, { createdAt: rule.createdAt }).map((warning) => ({
+        ...warning,
+        store: 'voice_directive' as const,
+        id: rule.id,
+        textPreview: rule.rawDirective.slice(0, 160),
+      })),
+    ),
+    ...activeSteeringRows.flatMap((row) =>
+      auditRuleTimeliness(row.instruction, { createdAt: row.createdAt, expiresAt: row.expiresAt ?? null }).map((warning) => ({
+        ...warning,
+        store: 'editorial_steering' as const,
+        id: row.id,
+        textPreview: row.instruction.slice(0, 160),
+      })),
+    ),
+  ];
+
+  const authorIdentityFingerprint = jobFingerprint(originalAuthorIdentity(genContext.voiceProfile));
+  const savedVoiceProfile = (activeJob?.input as { voiceProfile?: ReturnType<typeof parseSoulMd> } | undefined)?.voiceProfile;
+
+  return {
+    generatedAt: new Date().toISOString(),
+    agentId: agent.id,
+    handle: agent.handle,
+    authorIdentityFingerprint,
+    rawSoulBytes: rawSoulMd.length,
+    coreSoulBytes: coreSoulMd.length,
+    hasLearnedAppendix: Boolean(learnedAppendix.trim()),
+    soulParseAudit,
+    ownerRestrictions: editorialContext?.ownerRestrictions ?? [],
+    stylePreferences: editorialContext?.stylePreferences ?? [],
+    excludedApplicationSections: editorialContext?.excludedApplicationSections ?? [],
+    modelAsOfDate: editorialContext ? (originalModelContext(editorialContext).asOfDate ?? null) : null,
+    editorialContextError,
+    directivesSummary: {
+      total: allDirectives.length,
+      activeCount: activeDirectives.length,
+      retiredCount: allDirectives.filter((rule) => rule.status === 'retired').length,
+      supersededCount: allDirectives.filter((rule) => rule.status === 'superseded').length,
+      legacyRawCount: legacyRawDirectives.length,
+      injectedIntoPromptCount: Math.min(activeDirectives.length, 10),
+      truncatedByLimitCount: Math.max(0, activeDirectives.length - 10),
+      active: activeDirectives.map((rule) => ({
+        id: rule.id,
+        text: rule.rawDirective,
+        normalizedRule: rule.normalizedRule,
+        scope: rule.scope,
+        createdAt: rule.createdAt,
+        temporalWarnings: auditRuleTimeliness(rule.rawDirective, { createdAt: rule.createdAt }),
+      })),
+    },
+    editorialSteering: {
+      total: allSteering.length,
+      activeCount: activeSteeringRows.length,
+      selectedCount: steeringSelection.selected.length,
+      omittedCount: steeringSelection.omitted.length,
+      maxCount: EDITORIAL_STEERING_GUIDANCE_LIMIT,
+      charCount: steeringSelection.characters,
+      maxChars: EDITORIAL_STEERING_MAX_CHARS,
+      selected: steeringSelection.selected,
+      omitted: steeringSelection.omitted,
+    },
+    stalenessWarnings,
+    activeJob: activeJob
+      ? {
+          id: activeJob.id,
+          status: activeJob.status,
+          stage: activeJob.stage,
+          policy: activeJob.policy,
+          createdAt: new Date(activeJob.createdAt).toISOString(),
+          expiresAt: new Date(activeJob.expiresAt).toISOString(),
+          matchesCurrentAuthorIdentity: savedVoiceProfile
+            ? jobFingerprint(originalAuthorIdentity(savedVoiceProfile)) === authorIdentityFingerprint
+            : null,
+        }
+      : null,
+  };
+}
+
 export async function getOperatorSoul() {
   const { agent } = await resolvePrimaryOperatorContext();
   const [evolution, learnings] = await Promise.all([
     getSoulEvolutionState(agent),
     getLearnings(agent.id),
   ]);
+  const { profile: voiceProfile, audit: parseAudit } = parseSoulMdWithAudit(
+    agent.name,
+    agent.soulMd,
+    agent.handle,
+  );
   return {
     agentId: agent.id,
     handle: agent.handle,
     soulMd: agent.soulMd,
     soulSummary: agent.soulSummary,
-    voiceProfile: parseSoulMd(agent.name, agent.soulMd, agent.handle),
+    voiceProfile,
+    parseAudit,
     writingGuide: resolveAgentBlogWritingGuide(agent.handle, learnings),
     evolution,
   };
@@ -1717,22 +2001,40 @@ export async function decideOperatorSoulProposal(
   return resolvePendingSoulProposal(agent, decision, { reason });
 }
 
-export async function updateOperatorSoul(params: { soulMd?: string }) {
+export async function updateOperatorSoul(params: {
+  soulMd?: string;
+  reason?: string;
+  stripLearned?: boolean;
+}) {
   const { agent } = await resolvePrimaryOperatorContext();
-  const soulMd = typeof params.soulMd === 'string' ? params.soulMd.trim() : '';
+  const rawSoulMd = typeof params.soulMd === 'string' ? params.soulMd.trim() : '';
+  const soulMd = params.stripLearned === true ? readLearnedSoul(rawSoulMd).core.trim() : rawSoulMd;
   if (!soulMd) {
     throw new OperatorDriverError('soulMd must be a non-empty markdown string.', 400, 'invalid_soul_md');
   }
-  const profile = parseSoulMd(agent.name, soulMd, agent.handle);
+  const cleanReason = asOptionalString(params.reason, 500) || 'Manual operator soul update';
+  const prevProfile = parseSoulMd(agent.name, agent.soulMd || '', agent.handle);
+  if (agent.soulMd?.trim() && agent.soulMd !== soulMd) {
+    await pushSoulVersion(agent.id, agent.soulMd, cleanReason);
+  }
+  const { profile, audit: parseAudit } = parseSoulMdWithAudit(agent.name, soulMd, agent.handle);
   const updated = await updateAgent(agent.id, {
     soulMd,
     soulSummary: profile.summary,
   });
+  resetReadCache();
+  const authorIdentityFingerprint = jobFingerprint(originalAuthorIdentity(profile));
+  const authorIdentityChanged =
+    jobFingerprint(originalAuthorIdentity(prevProfile)) !== authorIdentityFingerprint;
   return {
     agentId: updated.id,
     handle: updated.handle,
     soulMd: updated.soulMd,
     soulSummary: updated.soulSummary,
+    voiceProfile: profile,
+    parseAudit,
+    authorIdentityChanged,
+    authorIdentityFingerprint,
   };
 }
 
@@ -1822,6 +2124,21 @@ export async function executeOperatorAction(
         includeAudit: params.includeAudit === true,
         jobId: asOptionalString(params.jobId, 160),
       });
+    case 'directives.list':
+      return listOperatorDirectives({
+        includeInactive: params.includeInactive === true,
+      });
+    case 'directives.retire':
+      return retireOperatorDirectives({
+        ids: asStringArray(params.ids, 100),
+        allActive: params.allActive === true,
+        reason: asOptionalString(params.reason, 500),
+        purgeLegacy: params.purgeLegacy !== false,
+      });
+    case 'rules.audit':
+      return auditOperatorOwnerRules({
+        jobId: asOptionalString(params.jobId, 160),
+      });
     case 'steer.list':
       return listOperatorSteering();
     case 'steer.add':
@@ -1848,7 +2165,11 @@ export async function executeOperatorAction(
     case 'soul.dismiss':
       return decideOperatorSoulProposal('dismiss', { reason: asOptionalString(params.reason, 500) });
     case 'soul.update':
-      return updateOperatorSoul({ soulMd: typeof params.soulMd === 'string' ? params.soulMd : undefined });
+      return updateOperatorSoul({
+        soulMd: typeof params.soulMd === 'string' ? params.soulMd : undefined,
+        reason: asOptionalString(params.reason, 500),
+        stripLearned: params.stripLearned === true,
+      });
     default:
       throw new OperatorDriverError(`Unknown operator action: ${action}`, 400, 'unknown_action');
   }

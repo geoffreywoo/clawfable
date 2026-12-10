@@ -14,18 +14,6 @@ export function getShitpoastSlotCount(count: number, enabled: boolean | null | u
   return Math.max(1, Math.floor(count * SHITPOAST_MAX_SHARE));
 }
 
-export function buildShitpoastSlotSet(count: number, enabled: boolean | null | undefined): Set<number> {
-  const slotCount = getShitpoastSlotCount(count, enabled);
-  const slots = new Set<number>();
-  if (slotCount <= 0) return slots;
-
-  const step = count / slotCount;
-  for (let index = 0; index < slotCount; index++) {
-    slots.add(Math.min(count, Math.max(1, Math.ceil((index + 0.5) * step))));
-  }
-  return slots;
-}
-
 export function tweetStyleMode(tweet: Pick<Tweet, 'styleMode'> | null | undefined): ContentStyleMode {
   return normalizeContentStyleMode(tweet?.styleMode);
 }
