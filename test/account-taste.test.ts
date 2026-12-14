@@ -507,23 +507,57 @@ describe('account taste scoring', () => {
       tasteComplaint: true,
       accountSpecificHints: 'geoffrey',
     });
-    expect(feedback.preferenceHints.join(' ')).toContain('one agent-built unicorn');
-    expect(feedback.preferenceHints.join(' ')).toContain('one model making one startup or company optional');
-    expect(feedback.preferenceHints.join(' ')).toContain('non-consensus magnitude');
+    expect(feedback.preferenceHints.join(' ')).toContain('current evidence');
+    expect(feedback.preferenceHints.join(' ')).not.toContain('one agent-built unicorn');
+    expect(feedback.preferenceHints.join(' ')).not.toContain('one model making one startup or company optional');
     expect(feedback.preferenceHints.join(' ')).toContain('do not force a forecast');
-    expect(feedback.preferenceHints.join(' ')).toContain('arbitrary number');
   });
 
   it.each([
     'this AI take is too aggressive and too bullish',
     'be less bullish about AI',
     'the AI hype is too much. dial it back',
+    'not more optimistic about AI',
+    'do not get more bullish on AI',
+    'don’t make this AI take more bullish',
+    'less AI-pilled please',
+    'not AI pilled',
+    'this AI-pilled take is already stale',
   ])('preserves negative polarity for AI ambition feedback: %s', (reason) => {
     const feedback = classifyTasteFeedbackReason(reason, '', { voiceProfile: geoffreyVoiceProfile });
 
     expect(feedback.metadata.aiBullishPostureRequested).not.toBe(true);
     expect(feedback.metadata.aiAmbitionComplaint).not.toBe(true);
     expect(feedback.preferenceHints.join(' ')).not.toContain('non-consensus magnitude');
+  });
+
+  it.each(['too technical', 'overly technical', 'less technical', 'no more technical jargon'])(
+    'simplifies the language without changing the topic for %s', (reason) => {
+      const { metadata } = classifyTasteFeedbackReason(reason);
+      expect(metadata.simplerLanguageRequested).toBe(true);
+      expect(metadata.technicalElevationRequested).toBeUndefined();
+      expect(metadata.overSpecializedTopicComplaint).toBeUndefined();
+    },
+  );
+
+  it.each(['boring robotics take', 'manufacturing', 'not more technical', 'do not make this more technical', 'not too technical', 'not less technical'])(
+    'avoids guessing a direction for technical depth from %s', (reason) => {
+      const { metadata } = classifyTasteFeedbackReason(reason);
+      expect(metadata.technicalElevationRequested).toBeUndefined();
+      expect(metadata.simplerLanguageRequested).toBeUndefined();
+    },
+  );
+
+  it('separates a stale premise from ambition, timing and the requested level of detail', () => {
+    const { metadata } = classifyTasteFeedbackReason('Robotics companies are already using this. Go deeper technically.');
+    expect(metadata.frontierBaselineLagComplaint).toBe(true);
+    expect(metadata.technicalElevationRequested).toBe(true);
+    expect(metadata.futureHorizonMonths).toBeUndefined();
+    expect(metadata.aiBullishPostureRequested).toBeUndefined();
+    expect(metadata.aiAmbitionComplaint).toBeUndefined();
+    expect(classifyTasteFeedbackReason('not stale. don’t project 6–12 months ahead').preferenceHints).toEqual([]);
+    expect(classifyTasteFeedbackReason('this AI take is too basic').metadata.aiBullishPostureRequested).toBeUndefined();
+    expect(classifyTasteFeedbackReason('less bullish about AI, more technical').metadata.technicalElevationRequested).toBe(true);
   });
 
   it('stores over-specialization feedback as a broadening instruction', () => {
@@ -535,7 +569,9 @@ describe('account taste scoring', () => {
       overSpecializedTopicComplaint: true,
       tasteComplaint: true,
     });
-    expect(feedback.preferenceHints.join(' ')).toContain('do not equate specificity with manufacturing detail');
+    expect(feedback.metadata.simplerLanguageRequested).toBe(true);
+    expect(feedback.metadata.technicalElevationRequested).not.toBe(true);
+    expect(feedback.preferenceHints.join(' ')).not.toContain('more elevated technical depth');
   });
 
   it('stores a sports opt-out as an explicit account-topic instruction', () => {
@@ -604,14 +640,14 @@ describe('account taste scoring', () => {
       frontierBaselineLagComplaint: true,
       futureHorizonMonths: '6-12',
       aiBullishPostureRequested: true,
-      roboticsTimelineConvictionRequested: true,
-      exponentialIntuitionRequested: true,
-      forecastGroundingRequested: true,
       tasteComplaint: true,
     });
     expect(feedback.metadata).not.toHaveProperty('aiSlopComplaint');
-    expect(feedback.preferenceHints.join(' ')).toContain('current frontier adoption');
-    expect(feedback.preferenceHints.join(' ')).toContain('nonlinear capability');
+    expect(feedback.metadata).not.toHaveProperty('roboticsTimelineConvictionRequested');
+    expect(feedback.metadata).not.toHaveProperty('exponentialIntuitionRequested');
+    expect(feedback.metadata).not.toHaveProperty('forecastGroundingRequested');
+    expect(feedback.preferenceHints.join(' ')).toContain('current evidence');
+    expect(feedback.preferenceHints.join(' ')).toContain('6-12 month horizon for this take');
   });
 
   it('keeps the live writer contract positive-first with a bounded hard-rule section', () => {

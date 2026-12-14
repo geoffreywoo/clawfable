@@ -5,6 +5,7 @@ import {
   deleteTweet,
   getIdeaCandidates,
   getTweet,
+  replaceQueueSlot,
   recordV2CandidateOutcomeForTweet,
   saveFeedback,
   updateTweet,
@@ -30,6 +31,20 @@ import { getAccountPublishingPolicyIssue } from './account-publish-policy';
 import { resolveAntiFundPortfolioContext } from './antifund-portfolio';
 import { createOperatorChildDraft, isImmutableGeneratedDraft } from './draft-lineage';
 import type { Agent, FeedbackBlockScope, PortfolioCompanyGenerationContext, QueueFeedbackReasonCode, Tweet, TweetAuthorshipOrigin, User } from './types';
+
+export async function commitWinningRegeneration(before: Tweet, replacement: Tweet, owner: string, version: number) {
+  if (before.contentProvenance !== 'generated_v2' || replacement.contentProvenance !== 'generated_v2'
+    || replacement.parentTweetId !== before.id || replacement.parentDraftCandidateId !== before.draftCandidateId
+    || replacement.parentIdeaId !== before.ideaId || !replacement.generationRunId?.startsWith('generation-job-regenerate-')
+    || getGeneratedPublishIssue(replacement, { agentId: before.agentId })) return false;
+  const reason = `Replaced by #${replacement.id} after a blind same-subject comparison.`;
+  if (!await replaceQueueSlot(before, replacement, owner, version, reason)) return false;
+  // Audit the change without inventing a negative owner preference.
+  await addLearningSignal(before.agentId, { tweetId: before.id, signalType: 'deleted_from_queue',
+    surface: 'queue', rewardDelta: 0, reason, metadata: { softArchive: true, evidenceCategory: 'selection',
+      replacementId: replacement.id, generationRunId: replacement.generationRunId } });
+  return true;
+}
 
 export class QueueMutationError extends Error {
   constructor(

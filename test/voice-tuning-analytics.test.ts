@@ -44,6 +44,20 @@ function signal(overrides: Partial<LearningSignal>): LearningSignal {
 }
 
 describe('voice tuning analytics', () => {
+  it('excludes archived drafts and system failures from tone-level approval and deletion rates', () => {
+    const metadata = { tone: 'casual' };
+    const analytics = buildVoiceTuningAnalytics({ performance: [perf({ tone: 'casual' })], signals: [
+      signal({ signalType: 'approved_without_edit', metadata }),
+      signal({ signalType: 'x_post_succeeded', metadata }),
+      signal({ signalType: 'deleted_from_queue', metadata }),
+      signal({ signalType: 'x_post_rejected', metadata }),
+      signal({ signalType: 'deleted_from_queue', metadata: { ...metadata, softArchive: true } }),
+      signal({ signalType: 'deleted_from_x', inferred: true, metadata }),
+      signal({ signalType: 'edited_before_queue', metadata: { ...metadata, evidenceCategory: 'operational' } }),
+    ] });
+    expect(analytics.toneBreakdown[0]).toMatchObject({ approvalRate: 50, deleteRate: 50 });
+  });
+
   it('classifies spicy posts from tone, copy, and style mode', () => {
     expect(inferVoiceSentiment(perf({ tone: 'provocative', content: 'a normal sentence' }))).toBe('spicy');
     expect(inferVoiceSentiment(perf({ tone: 'casual', content: 'most people are wrong about founder mode' }))).toBe('spicy');

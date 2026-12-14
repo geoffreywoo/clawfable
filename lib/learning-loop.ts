@@ -261,6 +261,16 @@ function buildMomentumTopics(
     .map((entry) => entry.topic);
 }
 
+function isTasteRejection(signal: LearningSignal): boolean {
+  return signal.metadata?.tasteComplaint === true
+    || ['deleted_from_queue', 'deleted_from_x', 'reply_rejected', 'taste_less_like_this'].includes(signal.signalType);
+}
+
+function ownerReason(entry: FeedbackEntry): string {
+  if (entry.userProvidedReason === false) return '';
+  return entry.reason?.trim() || entry.intentSummary?.trim() || '';
+}
+
 function summarizeOperatorPreferences(signals: LearningSignal[], remixPatterns: RemixEntry[]): string[] {
   const counts: Record<string, number> = {};
 
@@ -269,7 +279,9 @@ function summarizeOperatorPreferences(signals: LearningSignal[], remixPatterns: 
   }
 
   for (const signal of signals) {
-    if (signal.metadata?.acceptedEdit === false) continue;
+    // Rejections are reinterpreted from the owner's reason below. Old derived
+    // hints can contradict it, e.g. "too technical" used to ask for more depth.
+    if (signal.metadata?.acceptedEdit === false || isTasteRejection(signal)) continue;
     for (const hint of readPreferenceHints(signal.metadata)) {
       counts[hint] = (counts[hint] || 0) + 1;
     }
@@ -295,22 +307,17 @@ function summarizeNativeTasteComplaints(
   // the voice profile.
   for (const entry of feedback) {
     if (entry.rating !== 'down') continue;
-    const classified = classifyTasteFeedbackReason(entry.intentSummary || entry.reason, '', { voiceProfile });
+    const classified = classifyTasteFeedbackReason(ownerReason(entry), '', { voiceProfile });
     for (const hint of classified.preferenceHints) {
       counts[hint] = (counts[hint] || 0) + 1;
     }
   }
 
   for (const signal of signals) {
-    const reason = signal.reason || '';
-    const classified = classifyTasteFeedbackReason(reason, '', { voiceProfile });
+    if (!isTasteRejection(signal) || signal.inferred || signal.metadata?.userProvidedReason === false) continue;
+    const classified = classifyTasteFeedbackReason(signal.reason, '', { voiceProfile });
     for (const hint of classified.preferenceHints) {
       counts[hint] = (counts[hint] || 0) + 1;
-    }
-    for (const hint of readPreferenceHints(signal.metadata)) {
-      if (/native Geoffrey|native voice|native content identity|technical depth|Slack\/support|generated-post cadence|interchangeable/i.test(hint)) {
-        counts[hint] = (counts[hint] || 0) + 1;
-      }
     }
   }
 
@@ -381,7 +388,7 @@ function summarizeWeeklyChanges(
   if (tasteSignals > 0) changes.push(`${tasteSignals} taste calibration signal${tasteSignals === 1 ? '' : 's'} tightened the owner preference model this week.`);
   if (momentumTopics.length > 0) changes.push(`Momentum is building around ${momentumTopics.slice(0, 2).join(' and ')} right now.`);
 
-  const recentReasons = unique(recentFeedback.filter((entry) => entry.rating === 'down').map((entry) => entry.intentSummary || entry.reason)).slice(0, 2);
+  const recentReasons = unique(recentFeedback.filter((entry) => entry.rating === 'down').map(ownerReason)).slice(0, 2);
   for (const reason of recentReasons) {
     changes.push(`Recent feedback is pushing the system away from: ${reason}.`);
   }
@@ -555,7 +562,7 @@ export function selectRecentRejectionLines(feedback: FeedbackEntry[], limit: num
     .filter((entry) => isActiveRejection(entry, cutoff))
     .slice(-limit)
     .map((entry) => {
-      const reason = entry.intentSummary?.trim() || entry.reason?.trim();
+      const reason = ownerReason(entry);
       return reason ? `${entry.tweetText.trim()} (why it was rejected: ${reason})` : entry.tweetText.trim();
     });
 }
@@ -584,7 +591,7 @@ export function buildPersonalizationMemory({
   ]).slice(0, 5);
 
   const neverDoThisAgain = unique([
-    ...feedback.filter((entry) => entry.rating === 'down').map((entry) => entry.intentSummary || entry.reason || '').filter(Boolean),
+    ...feedback.filter((entry) => entry.rating === 'down').map(ownerReason),
     ...(learnings?.styleFingerprint?.antiPatterns || []),
   ]).slice(0, 5);
   // Rejections expire after 21 days: the exclusion corpus previously only

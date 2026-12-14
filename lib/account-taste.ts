@@ -1136,6 +1136,17 @@ export interface TasteFeedbackClassificationOptions {
   voiceProfile?: VoiceProfile | null;
 }
 
+// Match a request with its local polarity. A separate clause can still ask
+// for depth even when the owner says "don't change topics, go deeper".
+function affirmativeFeedback(text: string, request: RegExp, cue?: RegExp): boolean {
+  return text.split(/[,;.!?]|\b(?:but|instead)\b/).some((clause) => {
+    const start = clause.search(request);
+    if (start < 0) return false;
+    const before = clause.slice(0, start);
+    return (!cue || cue.test(before)) && !/\b(?:no|not|never|don'?t|doesn'?t|isn'?t|aren'?t|avoid|stop|without|less)\b/.test(before);
+  });
+}
+
 /**
  * Turn an operator's stated rejection reason into reusable preference hints.
  *
@@ -1153,7 +1164,7 @@ export function classifyTasteFeedbackReason(
   _content = '',
   options: TasteFeedbackClassificationOptions = {},
 ): TasteFeedbackClassification {
-  const reasonText = normalizeText(reason || '');
+  const reasonText = normalizeText(reason || '').replace(/’/g, "'");
   const text = reasonText;
   const geoffrey = isGeoffreyVoiceProfile(options.voiceProfile);
   const metadata: Record<string, string | number | boolean | null> = {};
@@ -1162,6 +1173,7 @@ export function classifyTasteFeedbackReason(
     /\b(?:too|overly)\s+(?:aggressive|bullish|ai[- ]?(?:pilled|maxxi)|visionary)\b/.test(reasonText)
     || /\b(?:less|reduce|lower)\s+(?:the\s+)?(?:ai\s+)?(?:aggressive|bullish|aggression|ambition|bullishness|hype)\b/.test(reasonText)
     || /\b(?:dial|tone)\s+(?:it\s+)?(?:back|down)\b/.test(reasonText)
+    || /\b(?:less|too|overly)\s+(?:optimistic|ai[- ]pilled)\b/.test(reasonText)
   );
   if (geoffrey) metadata.accountSpecificHints = 'geoffrey';
 
@@ -1173,28 +1185,27 @@ export function classifyTasteFeedbackReason(
     metadata.forecastChecklistComplaint = true;
     preferenceHints.push('Operator rejects AI forecasts that expose a horizon-mechanism-consequence rubric; keep the public thought singular and leave private reasoning private.');
   }
-  if (
-    !aiAmbitionDownshiftRequested
-    && /\b(?:already (?:true|happening|there)|behind|late|6[- ]?12 months?|ahead of (?:its|the) time|visionary|ai[- ]?(?:pilled|maxxi)|robot(?:ic|ics)?[- ]?maxxi|ultra (?:ai )?bull|more bullish|aggressive (?:ai|robot(?:ic|ics)?) (?:prediction|timeline))\b/.test(reasonText)
-  ) {
+  if (affirmativeFeedback(reasonText, /\b(?:already (?:true|happening|there|at|use|using)|outdated|stale|old model names?)\b/)) {
     metadata.frontierBaselineLagComplaint = true;
+    preferenceHints.push('Verify the premise against current evidence before treating it as new.');
+  }
+  if (affirmativeFeedback(reasonText, /\b6\s*(?:[-–—]|to)\s*12 months? ahead\b/)) {
     metadata.futureHorizonMonths = '6-12';
+    preferenceHints.push('The operator requested a 6-12 month horizon for this take.');
+  }
+  const bullishRequest = affirmativeFeedback(reasonText, /\b(?:more bullish|more optimistic about ai)\b/)
+    || affirmativeFeedback(reasonText, /\bai[- ]pilled\b/, /\b(?:be|more|want|go|lean|stay|sound|need)\b/);
+  if (!aiAmbitionDownshiftRequested && bullishRequest) {
     metadata.aiBullishPostureRequested = true;
-    metadata.roboticsTimelineConvictionRequested = true;
-    metadata.exponentialIntuitionRequested = true;
-    metadata.forecastGroundingRequested = true;
-    preferenceHints.push('For AI and robotics, treat current frontier adoption, valuation, and real-world pilots as the baseline, then demand a materially more aggressive scale, speed, or institutional consequence. A literal 6-12 month forecast is optional; timing and nonlinear capability, cost, reliability, fleet-data, or adoption dynamics are private grounding, not a visible rubric.');
+    preferenceHints.push('Express the requested bullish view only where supported by the author’s own judgment.');
   }
   if (
     /\b(?:ai|agi|openai|chatgpt|coding agents?|ai agents?|robotics?)\b/.test(reasonText)
     && !aiAmbitionDownshiftRequested
-    && /\b(?:basic|timid|safe|not spicy|spicier|spicy|aggressive|bullish|visionary|ai[- ]?(?:pilled|maxxi))\b/.test(reasonText)
+    && affirmativeFeedback(reasonText, /\b(?:basic|timid|safe|not spicy|spicier|spicy|aggressive|visionary)\b/)
   ) {
     metadata.aiAmbitionComplaint = true;
-    metadata.aiBullishPostureRequested = true;
-    preferenceHints.push(geoffrey
-      ? 'For Geoffrey, one agent-built unicorn, one model making one startup or company optional, coding agents doing hard work, faster or cheaper software, and adjective-only praise are baseline AI takes. Prefer a non-consensus magnitude, speed, or institutional consequence; do not force a forecast or inflate an arbitrary number.'
-      : 'Operator wants AI takes with a genuinely non-consensus magnitude, speed, or institutional consequence instead of generic bullishness or adjective-only praise.');
+    preferenceHints.push('Compare the take with current evidence and identify what the author sees differently; do not force a forecast or invent conviction.');
   }
   if (/\b(lame|boring|weak|mid|cringe|try-hard|try hard)\b/.test(text)) {
     metadata.cringeComplaint = true;
@@ -1206,9 +1217,13 @@ export function classifyTasteFeedbackReason(
       ? 'Operator rejects Slack/support/workflow texture as insufficient proof for Geoffrey; use a concrete high-context object, behavior, incentive, or mechanism appropriate to the subject.'
       : 'Operator rejects Slack/support/workflow texture as weak proof; use a concrete object, behavior, incentive, or mechanism appropriate to the subject.');
   }
-  if (/\b(elevated|elite|technical|hard tech|frontier|asic|fusion|fission|rare earth|robotics|manufacturing|space|industrial)\b/.test(text)) {
+  const simplerLanguage = affirmativeFeedback(reasonText, /\b(?:too technical|overly technical|less technical|simpler language|plainer language|no more technical (?:jargon|terms))\b/);
+  if (simplerLanguage) {
+    metadata.simplerLanguageRequested = true;
+    preferenceHints.push('Keep the substance and use plainer language.');
+  } else if (affirmativeFeedback(reasonText, /\b(?:more technical|not (?:elevated or )?technical enough|go deeper technically)\b/)) {
     metadata.technicalElevationRequested = true;
-    preferenceHints.push('Operator wants more elevated technical depth: mechanisms, constraints, materials, processes, and bottlenecks.');
+    preferenceHints.push('Operator wants more elevated technical depth. Name a specific mechanism, constraint or bottleneck.');
   }
   if (/\b(my voice|not me|off voice|does not sound like me|doesn'?t sound like me|native)\b/.test(text)) {
     metadata.nativeVoiceComplaint = true;
@@ -1240,9 +1255,9 @@ export function classifyTasteFeedbackReason(
     metadata.identityDriftComplaint = true;
     preferenceHints.push('Network virality may suggest subjects only when they have a clear bridge to the operator\'s native content identity; momentum alone must never qualify a topic.');
   }
-  if (/\b(too technical|overly technical|too specialized|overly specialized|too much manufacturing|manufacturing heavy|broaden(?: the)? topics?)\b/.test(reasonText)) {
+  if (affirmativeFeedback(reasonText, /\b(?:too specialized|overly specialized|too much manufacturing|manufacturing heavy|broaden(?: the)? topics?)\b/)) {
     metadata.overSpecializedTopicComplaint = true;
-    preferenceHints.push('Operator wants the demonstrated broad mix of AI, startups, investing, products, culture, health, and occasional frontier technology; do not equate specificity with manufacturing detail.');
+    preferenceHints.push('Broaden topic selection across the author’s demonstrated range without losing specificity.');
   }
   if (/\b(?:stop|don'?t|do not|no more|not)\b[^.]{0,48}\b(?:sports?|boxing|nba|nfl|athletes?)\b|\b(?:sports?|boxing|nba|nfl|athletes?)\b[^.]{0,48}\b(?:not my style|off voice)\b/.test(reasonText)) {
     metadata.sportsTopicOptOut = true;

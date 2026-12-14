@@ -15,6 +15,7 @@ import { isInvalidTwitterCredentialError, isRateLimitTwitterError, isTransientTw
 import { normalizeXHandle, xIdentityMatchesEntity } from './entity-mentions';
 
 const NETWORK_MAX_AGE_HOURS = 72;
+export const NETWORK_TOPIC_RETENTION_CONFIDENCE = 0.65;
 const DEFAULT_ACCOUNT_SAMPLE_LIMIT = 18;
 const FALLBACK_ACCOUNT_SAMPLE_LIMIT = 10;
 const TIMELINE_SAMPLE_SIZE = 20;
@@ -817,10 +818,15 @@ export function buildFallbackNetworkTopics(
   candidates: NetworkTweetObservation[],
 ): ExtractedNetworkTopic[] {
   const groups: NetworkTweetObservation[][] = [];
+  const seen = new Set<string>();
   for (const candidate of [...candidates].sort((a, b) => (
     Number(b.operatorEngaged) - Number(a.operatorEngaged)
     || b.viralScore - a.viralScore
   ))) {
+    // Repeated syndication or a different tracking link adds no corroboration.
+    const content = normalizeLabel(candidate.text);
+    if (!content || seen.has(content)) continue;
+    seen.add(content);
     const best = groups
       .map((group, index) => ({
         index,
@@ -889,9 +895,10 @@ function parseJsonObject(text: string): unknown {
 
 function normalizeExtractedTopics(value: unknown, candidates: NetworkTweetObservation[]): ExtractedNetworkTopic[] {
   const inputIds = new Set(candidates.map((candidate) => candidate.tweetId));
-  const rawTopics = value && typeof value === 'object' && Array.isArray((value as { topics?: unknown }).topics)
-    ? (value as { topics: unknown[] }).topics
-    : [];
+  if (!value || typeof value !== 'object' || !('topics' in value) || !Array.isArray(value.topics)) {
+    throw new Error('Topic classifier returned no topics array.');
+  }
+  const rawTopics = value.topics;
   const usedIds = new Set<string>();
   const normalized: ExtractedNetworkTopic[] = [];
 
@@ -1458,6 +1465,7 @@ export async function discoverNetworkTopicIntelligence(
   const candidates = selectViralCandidates(scored);
   const fallback = () => buildFallbackNetworkTopics(candidates);
   let clusters: ExtractedNetworkTopic[] = [];
+  let extractionError: Error | null = null;
 
   if (candidates.length > 0) {
     try {
@@ -1465,18 +1473,25 @@ export async function discoverNetworkTopicIntelligence(
         || (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true'
           ? async () => fallback()
           : (candidates) => extractNetworkTopicsWithAi(candidates, options.agentId));
+      // A successful empty result includes deliberate abstentions and topics
+      // that failed evidence validation. Do not re-create them from keywords.
       clusters = await extractor(candidates);
-      if (clusters.length === 0) clusters = fallback();
-    } catch {
-      clusters = fallback();
+    } catch (error) {
+      // Keep only corroborated clusters during an outage. A single author
+      // repeating a claim must not manufacture independent confirmation.
+      extractionError = new Error('Followed-network topic extraction failed.', { cause: error });
+      const authorById = new Map(candidates.map((tweet) => [tweet.tweetId, tweet.authorId]));
+      clusters = fallback().filter((cluster) => cluster.confidence >= NETWORK_TOPIC_RETENTION_CONFIDENCE
+        && new Set(cluster.tweetIds.map((id) => authorById.get(id))).size >= 2);
     }
   }
 
   const observedAt = new Date(now).toISOString();
   const successfulIds = new Set(collected.successfulAccountIds);
   const successfullySampled = sampled.filter((account) => successfulIds.has(String(account.id)));
-  const partialErrors = [homeTimelineError, followingError, ...collected.errors].filter(Boolean);
-  const sourceError = pickRepresentativeTimelineFailure(partialErrors);
+  const timelineErrors = [homeTimelineError, followingError, ...collected.errors].filter(Boolean);
+  const sourceError = pickRepresentativeTimelineFailure(timelineErrors) || extractionError;
+  const partialFailureCount = timelineErrors.length + Number(Boolean(extractionError));
   const mergedTopics = mergeTopicHistory(clusters, candidates, previousState, observedAt);
   const state: NetworkTopicIntelligenceState = {
     version: 1,
@@ -1485,8 +1500,8 @@ export async function discoverNetworkTopicIntelligence(
     followingCount: followingCount || previousState?.followingCount || 0,
     activeAuthorCount: successfullySampled.length,
     followGraphSource: homeTimeline.tweets.length > 0 ? 'home_timeline' : 'rotating_timelines',
-    sourceComplete: partialErrors.length === 0,
-    partialFailureCount: partialErrors.length,
+    sourceComplete: partialFailureCount === 0,
+    partialFailureCount,
     sampledAccountIds: successfullySampled.map((account) => String(account.id)),
     sourceTweetCount: collected.tweets.length,
     operatorEngagedTweetCount: collected.tweets.filter((tweet) => tweet.operatorEngaged).length,
@@ -1502,6 +1517,6 @@ export async function discoverNetworkTopicIntelligence(
     sampledAccounts: successfullySampled.length,
     candidateTweets: candidates.length,
     sourceError,
-    partialFailureCount: partialErrors.length,
+    partialFailureCount,
   };
 }

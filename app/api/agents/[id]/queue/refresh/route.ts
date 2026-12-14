@@ -1,11 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAgentAccess, handleAuthError } from '@/lib/auth';
+import { QueueMutationError } from '@/lib/queue-mutations';
 import { regenerateAgentQueue } from '@/lib/autopilot';
 import { AutomationEntitlementError, assertAgentAutomationEntitlement, entitlementErrorResponse } from '@/lib/automation-entitlement';
 
 // POST /api/agents/[id]/queue/refresh
-// Archives every queued draft, records learning signals, optionally updates
-// the posting cadence, and starts a fresh refill through the autopilot path.
+// Submit a same-subject comparison. The incumbent stays queued throughout review.
+export async function GET(_request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  try {
+    const { id } = await params;
+    const { agent } = await requireAgentAccess(id);
+    const { queueRegenerationStatus } = await import('@/lib/queue-regeneration');
+    return NextResponse.json({ batch: await queueRegenerationStatus(agent.id) }, { headers: { 'Cache-Control': 'private, no-store' } });
+  } catch (err) {
+    try { return handleAuthError(err); } catch {}
+    return NextResponse.json({ error: 'Failed to read queue comparison' }, { status: 500 });
+  }
+}
+
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -21,6 +33,7 @@ export async function POST(
     const result = await regenerateAgentQueue(agent, { postsPerDay });
     return NextResponse.json(result);
   } catch (err) {
+    if (err instanceof QueueMutationError) return NextResponse.json({ error: err.message }, { status: err.status });
     if (err instanceof AutomationEntitlementError) {
       return NextResponse.json(entitlementErrorResponse(err), { status: err.status });
     }

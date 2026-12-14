@@ -30,7 +30,14 @@ function judgeContext(context: OriginalEditorialContext) {
   // Project through the same privacy boundary as the writer. Keep operator IDs,
   // model scores and unused learning metadata out of the comparison.
   const { author, ownerRestrictions, stylePreferences, editorialSteering, voiceExamples, breakoutExampleIndices,
-    acceptedEdits, ownerComparisons, contrastiveRegister, supportedFacts, unresolvedClaims, asOfDate } = originalModelContext(context);
+    acceptedEdits, ownerComparisons: comparisons, contrastiveRegister, supportedFacts, unresolvedClaims, asOfDate } = originalModelContext(context);
+  // The writing preference of a split vote must never rank one idea above another.
+  const premises = comparisons?.flatMap(row => {
+    if (!row.chosenTraits?.length) return [row];
+    const chosenTraits = row.chosenTraits.filter(value => value.dimension === 'premise');
+    return chosenTraits.length || row.reason ? [{ ...row, chosenTraits }] : [];
+  });
+  const ownerComparisons = premises?.length ? premises : undefined;
   return { authorSummary: author.summary, ownerThesis: author.ownerThesis, ownerRestrictions, stylePreferences,
     editorialSteering, voiceExamples, breakoutExampleIndices, acceptedEdits, ownerComparisons, contrastiveRegister, supportedFacts, unresolvedClaims, asOfDate };
 }

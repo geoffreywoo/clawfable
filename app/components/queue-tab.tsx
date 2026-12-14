@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { TweetDecisionPanel } from '@/app/components/tweet-decision-panel';
 import { getAutopilotScheduleStatus } from '@/lib/autopilot-status';
+import type { RegenerationBatch } from '@/lib/queue-regeneration';
 import type { LearningSnapshot } from '@/lib/learning-snapshot';
 import type { QueueFeedbackReasonCode, Tweet, ProtocolSettings } from '@/lib/types';
 
@@ -28,6 +29,8 @@ export function QueueTab({ agentId }: QueueTabProps) {
   const [editContent, setEditContent] = useState('');
   const [postingId, setPostingId] = useState<string | null>(null);
   const [isPostingAll, setIsPostingAll] = useState(false);
+  const [review, setReview] = useState<RegenerationBatch | null>(null);
+  const comparing = review?.entries.some(item => item.state === 'pending') === true;
   const [isRegenerating, setIsRegenerating] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [autopilotSettings, setAutopilotSettings] = useState<ProtocolSettings | null>(null);
@@ -78,6 +81,10 @@ export function QueueTab({ agentId }: QueueTabProps) {
             ))
         : [];
       setQueue(visibleTweets);
+      void fetch(`/api/agents/${agentId}/queue/refresh`, { cache: 'no-store' })
+        .then(res => res.ok ? res.json() : undefined)
+        .then(status => { if (status) setReview(status.batch ?? null); })
+        .catch(() => {});
       setAgentConnected(data.agent?.isConnected === 1);
       setAutopilotSettings(data.protocol?.settings ?? null);
     } catch {
@@ -174,7 +181,7 @@ export function QueueTab({ agentId }: QueueTabProps) {
     const queuedCount = queue.filter((tweet) => tweet.status === 'queued' && !tweet.quarantinedAt).length;
     const confirmed = window.confirm(
       queuedCount > 0
-        ? `Archive all ${queuedCount} queued draft${queuedCount === 1 ? '' : 's'} and regenerate the queue fresh with current ranking rules? Autopilot keeps refilling until the queue is full.`
+        ? `Compare new versions of the same topics? Originals stay queued and can post on schedule. Only a clear winner can replace one. Edited and scheduled drafts are skipped.`
         : 'Start generating a fresh queue with current ranking rules?'
     );
     if (!confirmed) return;
@@ -187,7 +194,8 @@ export function QueueTab({ agentId }: QueueTabProps) {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || 'Refresh failed');
-      showToast(`Archived ${data.archived}, generated ${data.generatedNow} fresh — autopilot keeps filling to ${data.minQueueSize}`);
+      setReview(data.regeneration || null);
+      showToast(data.regeneration ? 'Review requested. Check the comparison below for progress.' : 'Autopilot will refill on its next run.');
       await refreshQueueState();
     } catch {
       showToast('Queue refresh failed');
@@ -460,12 +468,12 @@ export function QueueTab({ agentId }: QueueTabProps) {
         <div className="flex gap-2">
           <button
             className="btn btn-outline btn-sm"
-            disabled={isRegenerating}
+            disabled={isRegenerating || comparing || !activeQueuedTweets.length}
             onClick={handleRegenerateQueue}
             data-testid="button-regenerate-queue"
-            title="Archive queued drafts and regenerate fresh with current ranking rules"
+            title="Compare each eligible draft with a rewrite of the same topic"
           >
-            {isRegenerating ? 'Regenerating...' : 'Regenerate fresh'}
+            {isRegenerating || comparing ? 'Comparing drafts…' : 'Compare rewrites'}
           </button>
           {activeQueuedTweets.length > 0 && (
             <>
@@ -491,6 +499,25 @@ export function QueueTab({ agentId }: QueueTabProps) {
           )}
         </div>
       </div>
+
+      {review && (
+        <details style={{ marginBottom: 20 }}>
+          <summary style={{ cursor: 'pointer', padding: '12px 0', fontWeight: 600 }}>
+            {comparing ? 'Comparing drafts · originals can still post' : 'Latest rewrite comparison'}
+          </summary>
+          {review.entries.map(item => (
+            <div key={item.runId} style={{ borderTop: '1px solid var(--border)', padding: '16px 0', overflowWrap: 'anywhere' }}>
+              <strong>#{item.tweetId} · {item.state === 'pending' ? 'In review' : item.state === 'replaced' ? `Replaced by #${item.replacementId}` : item.state === 'kept' ? 'Original kept' : 'Skipped'}</strong>
+              <p style={{ whiteSpace: 'pre-wrap' }}>{item.before}</p>
+              {item.comparison && <>
+                <strong>{item.state === 'replaced' ? 'Replacement' : 'Alternative'}</strong>
+                <p style={{ whiteSpace: 'pre-wrap' }}>{item.comparison.after}</p>
+              </>}
+              {item.reason && item.state !== 'pending' && <span style={{ color: 'var(--text-dim)' }}>{item.reason}</span>}
+            </div>
+          ))}
+        </details>
+      )}
 
       {/* Deleted from X — needs feedback */}
       {feedbackTweets.length > 0 && (

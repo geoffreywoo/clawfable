@@ -17,7 +17,7 @@ vi.mock('@/lib/automation-entitlement', async () => {
 import { regenerateAgentQueue } from '@/lib/autopilot';
 
 describe('regenerateAgentQueue', () => {
-  it('archives queued drafts with mild learning signals and applies the requested cadence', async () => {
+  it('archives queued drafts with neutral archive receipts and applies the requested cadence', async () => {
     const agent = await createAgent({
       handle: 'queue-refresh-test',
       name: 'Queue Refresh',
@@ -53,7 +53,7 @@ describe('regenerateAgentQueue', () => {
       && queued.some((tweet) => tweet.id === signal.tweetId));
     expect(refreshSignals).toHaveLength(3);
     for (const signal of refreshSignals) {
-      expect(signal.rewardDelta).toBe(-0.2);
+      expect(signal.rewardDelta).toBe(0);
     }
 
     const settings = await getProtocolSettings(agent.id);

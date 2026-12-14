@@ -3,6 +3,7 @@ import { getPostLog, getPerformanceHistory, getBaseline, getLearningSignals } fr
 import { requireAgentAccess, handleAuthError } from '@/lib/auth';
 import { buildGenerationContext } from '@/lib/generation-context';
 import { buildVoiceTuningAnalytics } from '@/lib/voice-tuning-analytics';
+import { isEditorialLearningSignal } from '@/lib/learning-evidence';
 
 function pct(value: number): number {
   return Math.round(value * 100);
@@ -15,6 +16,7 @@ function windowRates(
   endMs?: number,
 ) {
   const filtered = signals.filter((signal) => {
+    if (!isEditorialLearningSignal(signal)) return false;
     const ts = new Date(signal.createdAt).getTime();
     return ts >= startMs && (endMs === undefined || ts < endMs);
   });
@@ -23,7 +25,7 @@ function windowRates(
     ['approved_without_edit', 'edited_before_queue', 'edited_before_post', 'reply_posted'].includes(signal.signalType)
   ).length;
   const rejections = filtered.filter((signal) =>
-    ['deleted_from_queue', 'deleted_from_x', 'reply_rejected', 'x_post_rejected'].includes(signal.signalType)
+    ['deleted_from_queue', 'deleted_from_x', 'reply_rejected'].includes(signal.signalType)
   ).length;
   const postSuccesses = filtered.filter((signal) =>
     ['reply_posted', 'x_post_succeeded'].includes(signal.signalType)

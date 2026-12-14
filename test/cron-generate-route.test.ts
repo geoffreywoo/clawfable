@@ -2,6 +2,7 @@ import type { NextRequest } from 'next/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { GET } from '@/app/api/cron/generate/route';
 
+vi.mock('@/lib/queue-regeneration', () => ({ queueRegenerationStatus: vi.fn(async () => null), advanceQueueRegeneration: vi.fn() }));
 const mocks = vi.hoisted(() => ({
   inspectQueue: vi.fn(), refillQueue: vi.fn(), status: vi.fn(), reconcile: vi.fn(),
   getStoryClusters: vi.fn(async () => []), getSourceDocuments: vi.fn(async () => []), getTweets: vi.fn(async () => []),
@@ -105,4 +106,19 @@ it('preemptively refills one slot when reserve is evergreen-full and a fresh bre
   const payload = await (await GET(request())).json();
   expect(payload.results[0]).toMatchObject({ queued: 1, preemptiveBreakingRefill: true });
   expect(mocks.refillQueue).toHaveBeenCalledWith(expect.objectContaining({ id: '13' }), 1, {}, { generationWorker: true });
+});
+
+it('advances pending rewrites only once existing upcoming slots are covered', async () => {
+  const { queueRegenerationStatus, advanceQueueRegeneration } = await import('@/lib/queue-regeneration');
+  vi.mocked(queueRegenerationStatus).mockResolvedValue({ entries:[{state:'pending'}] } as any);
+  vi.mocked(advanceQueueRegeneration).mockResolvedValue({ entries:[{state:'kept'}] } as any);
+  mocks.inspectQueue.mockResolvedValue([]);
+  mocks.refillQueue.mockResolvedValue(1);
+  mocks.status.mockResolvedValue({});
+  await GET(request());
+  expect(advanceQueueRegeneration).not.toHaveBeenCalled();
+  mocks.inspectQueue.mockResolvedValue(queue);
+  expect(await (await GET(request())).json()).toEqual({results:[{agentId:'13',queued:0,reserveFull:true,regenerationPending:0}]});
+  expect(advanceQueueRegeneration).toHaveBeenCalledTimes(1);
+  expect(mocks.refillQueue).toHaveBeenCalledTimes(1);
 });

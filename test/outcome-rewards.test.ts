@@ -279,7 +279,7 @@ describe('buildOutcomeEpisode', () => {
     expect(Math.abs(lift)).toBeLessThan(0.15);
   });
 
-  it('honors the soft-archive marker instead of full deletion penalty', () => {
+  it('keeps an operational archive neutral and still penalizes a targeted deletion', () => {
     const episode = (metadata?: Record<string, boolean>) => buildOutcomeEpisode({
       agentId: 'agent-1',
       tweet: tweet(),
@@ -295,8 +295,20 @@ describe('buildOutcomeEpisode', () => {
     const soft = episode({ softArchive: true }).reward.immediateTotal;
     const hard = episode().reward.immediateTotal;
     expect(soft).toBeGreaterThan(hard);
-    expect(soft).toBe(-0.2);
+    expect(soft).toBe(0);
     expect(hard).toBe(-0.78);
+  });
+
+  it('drops housekeeping before deduplication and never trains a neutral episode for a refresh', () => {
+    const draft = tweet();
+    const operational = [
+      signal({ signalType: 'deleted_from_queue', metadata: { softArchive: true }, reason: 'Refresh' }),
+      signal({ signalType: 'x_post_rejected', reason: 'Provider unavailable' }),
+    ];
+    expect(buildOutcomeEpisodes({ agentId: 'agent-1', tweets: [draft], signals: operational, performanceHistory: [] })).toEqual([]);
+    const actual = buildOutcomeEpisode({ agentId: 'agent-1', tweet: draft, signals: [...operational, signal()] });
+    expect(actual.signals).toEqual(['approved_without_edit']);
+    expect(actual.reward).toMatchObject({ immediateTotal: .85, notes: [] });
   });
 
   it('credits quotes and bookmarks as spread signals in the lift reward', () => {

@@ -164,12 +164,14 @@ export function getCliHelpText(): string {
     '  queue edit --id tweetId [--text "..." | --file path|-] [--topic "...|null"] [--status queued|draft|posted] [--scheduled-at ISO|null] [--deletion-reason "..."]',
     '  queue delete --id tweetId [--reason "..."] [--reason-code code] [--block-scope copy|idea|story|topic] [--permanent] [--soft-archive]',
     '  queue refill [--count N]',
+    '  queue regenerate [tweetId] | queue regeneration | queue advance',
     '  queue post [--id tweetId] [--text "..." | --file path|-] [--topic "..."] [--reply-to xTweetId] [--confirm-post] [--confirm-digest hex] [--force] [--authored-by-owner]',
     '  learn [--refresh] [--derived-only] [--audit] [--job-id id]',
     '  directives list [--all]',
     '  directives retire (--id <id1[,id2]> | --all-active) --reason "..." [--no-purge-legacy]',
     '  rules audit [--job-id id]',
     '  compare next [--job-id id]',
+    '  compare benchmark | compare record --choices-json <array>',
     '  compare vote --id pairId --premise A|B|neither --wording A|B|neither [--reason "..."]',
     '  steer list',
     '  steer add --kind topic|take|copy --scope one_off|standing --instruction "..." [--topic "..."] [--idea-id id] [--draft-id id] [--expires-at ISO] [--request-id id]',
@@ -401,6 +403,17 @@ export function parseCliArgs(argv: string[], cwd = process.cwd()): ParsedCliComm
         },
       };
     }
+    if (sub === 'regenerate') {
+      validateCommand(positionals.length === 2 ? 2 : 3, []);
+      const tweetId = positionals[2];
+      if (tweetId !== undefined && !/^[0-9]{1,25}$/.test(tweetId)) throw new Error('Expected a numeric tweet ID.');
+      return { globals, action: 'queue.regenerate', displayKind: 'queue.regenerate', params: tweetId ? { tweetId } : {} };
+    }
+    if (sub === 'regeneration' || sub === 'advance') {
+      validateCommand(2, []);
+      const action = sub === 'advance' ? 'queue.advance' : 'queue.regeneration';
+      return { globals, action, displayKind: action, params: {} };
+    }
     if (sub === 'refill') {
       validateCommand(2, ['count']);
       return {
@@ -452,6 +465,16 @@ export function parseCliArgs(argv: string[], cwd = process.cwd()): ParsedCliComm
     };
   }
 
+  if (group === 'compare' && sub === 'benchmark') {
+    validateCommand(2, []);
+    return { globals, action: 'compare.benchmark', displayKind: 'compare.benchmark', params: {} };
+  }
+  if (group === 'compare' && sub === 'record') {
+    validateCommand(2, ['choices-json']);
+    const choices = JSON.parse(single('choices-json') || 'null');
+    if (!Array.isArray(choices) || !choices.length) throw new Error('Expected a nonempty --choices-json array.');
+    return { globals, action: 'compare.record', displayKind: 'compare.record', params: { choices } };
+  }
   if (group === 'compare' && sub === 'next') {
     validateCommand(2, ['job-id']);
     const jobId = single('job-id');

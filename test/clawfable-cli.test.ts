@@ -218,3 +218,16 @@ describe('clawfable CLI', () => {
     });
   });
 });
+
+it('separates regeneration, progression, receipts and private preferences', () => {
+  expect(parseCliArgs(['queue','regenerate','13013'])).toMatchObject({action:'queue.regenerate',params:{tweetId:'13013'}});
+  expect(parseCliArgs(['queue','regenerate'])).toMatchObject({action:'queue.regenerate',params:{}});
+  expect(() => parseCliArgs(['queue','regenerate','oops'])).toThrow();
+  expect(() => parseCliArgs(['queue','regenerate','123','--confirm-post'])).toThrow();
+  expect(parseCliArgs(['queue','regeneration'])).toMatchObject({action:'queue.regeneration'});
+  expect(parseCliArgs(['queue','advance'])).toMatchObject({action:'queue.advance'});
+  expect(parseCliArgs(['compare','benchmark'])).toMatchObject({action:'compare.benchmark'});
+  const choices = [{dimension:'premise',topic:'fixture',text:'a specific cost'}];
+  expect(parseCliArgs(['compare','record','--choices-json',JSON.stringify(choices)])).toMatchObject({action:'compare.record',params:{choices}});
+  expect(() => parseCliArgs(['compare','record','--choices-json','{}'])).toThrow();
+});

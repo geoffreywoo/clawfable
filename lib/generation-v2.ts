@@ -1,4 +1,6 @@
-import { hasConcreteConsequence, hasUnbackedPremise, hasEmptyAnalogy } from './editorial-specificity';
+import { hasUnbackedPremise } from './editorial-specificity';
+import { continuousSelectionScore } from './editorial-selection-score';
+export { continuousSelectionScore } from './editorial-selection-score';
 import { effectiveExplorationRate } from './content-style';
 import { seededBanditRandom } from './bandit-sampling';
 import type { EditorialSteeringGuidance } from './editorial-steering';
@@ -19,7 +21,7 @@ import { ORIGINAL_PRODUCTION_VERSION, ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINA
 import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import { buildSubjectPacket, type SubjectPacket } from './subject-packet';
 import { attributedSourceClaim, EXPIRED_ORIGINAL_RECEIPT_MESSAGE, isCurrentSourceEvidence, sourceEvidenceWindow } from './source-validity';
-import { GenerationJobSession, claimGenerationJob, jobFingerprint, GENERATION_JOB_VERSION, retireGenerationCanary } from './generation-job';
+import { GenerationJobSession, claimGenerationJob, claimChallengeJob, jobFingerprint, GENERATION_JOB_VERSION, retireGenerationCanary } from './generation-job';
 import { editorialRejectionCodes, normalizeCandidateDisposition } from './candidate-disposition';
 import { PUBLISHING_V2_GEOFFREY_AI_AMBITION } from './publishing-quality-policy';
 import { EFFICIENT_GENERATION_POLICY, REPAIR_DECISION_SCHEMA, parseRepairDecision, canRepairDraft, preservesRepairDecision, substantiveBriefDigest, claimGenerationBriefs, failedBriefKeys, recordBriefAttempts, qualityGenerationPauseUntil, type RepairDecision } from './generation-efficiency';
@@ -634,6 +636,7 @@ export interface GenerationWritingConstraintsV2 {
 export interface GenerateTweetBatchV2Input {
   agentId: string;
   durableGeneration?: boolean;
+  queueChallenge?: import('./queue-challenge').QueueChallenge;
   jobSession?: GenerationJobSession;
   /** Internal explicit executor for the standalone original pipeline. */
   originalModelCall?: typeof trackedGenerate;
@@ -7577,20 +7580,6 @@ function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleCon
 type ApprovedContender = Pick<DraftCandidate, 'id' | 'content' | 'diagnosticCodes' | 'editorialDecision' | 'rewardPrediction' | 'scoreProvenance' | 'localPriorWeight' | 'globalPriorWeight'>
   & { generationProvider?: string | null; ideaId?: string | null };
 
-/** Selection is separate from the prediction and its training features. With
- * no validated outcome model, avoid treating a small prior difference as
- * evidence of a better post. Use the same scale for the entire tournament. */
-export function continuousSelectionScore(editorial: number, outcome: number, content: string, diagnostics: string[], calibrated: boolean) {
-  const editorialWeight = calibrated ? .20 : .45;
-  const consequenceBonus = hasConcreteConsequence(content) ? .025 : 0;
-  // Count a canned line once, even when both checks detect the same problem.
-  // A single noisy classifier flag cannot demote an otherwise native joke.
-  const canned = diagnostics.includes('generated_writing_pattern') && diagnostics.includes('final_cringe_risk');
-  const diagnosticPenalty = hasEmptyAnalogy(content) || canned ? .055 : 0;
-  const selectionScore = editorialWeight * editorial + (1 - editorialWeight) * outcome + consequenceBonus - diagnosticPenalty;
-  return { selectionScore, editorialWeight, consequenceBonus, diagnosticPenalty };
-}
-
 /** Compare approved copy on one critic scale. The original assessment and training vector stay bound to the draft. */
 function compareApprovedContenders<T>(entries: T[], describe: (entry: T) => ApprovedContender, tournament: boolean, model?: OutcomeCalibrator) {
   const contenders = entries.map(entry => {
@@ -8785,7 +8774,9 @@ export async function generateTweetBatchV2(input: GenerateTweetBatchV2Input): Pr
   // full tweet records here only duplicates an unused history snapshot on
   // every Redis CAS write, eventually exceeding its 10 MiB request limit.
   const snapshot = JSON.parse(JSON.stringify({...input,allTweets:[],onTrace:undefined,onArtifacts:undefined,jobSession:undefined,originalModelCall:undefined,originalEditorialContext:undefined}));
-  const job = await claimGenerationJob(input.agentId,snapshot,policy,Date.now(),current=>{
+  const job = input.queueChallenge
+    ? await claimChallengeJob(input.agentId, input.queueChallenge.runId, snapshot, policy)
+    : await claimGenerationJob(input.agentId,snapshot,policy,Date.now(),current=>{
     const saved=current.input as GenerateTweetBatchV2Input;
     // A change to the legacy efficient runner is not a reason to regenerate
     // durable paid work. Reuse only the same author/model; claim invalidates

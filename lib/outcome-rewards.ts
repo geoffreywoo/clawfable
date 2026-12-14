@@ -11,7 +11,7 @@ import { extractCandidateFeatureTags } from './tweet-features';
 import { percentileOutcomeScore } from './outcome-calibrator';
 import { endorsementGatedSpreadEngagement, isMaturePerformance } from './performance-signals';
 import { deriveMaturePerformanceReward } from './performance-rewards';
-import { isUnverifiedRemovalSignal } from './learning-evidence';
+import { isEditorialLearningSignal } from './learning-evidence';
 import { assessAccountTaste, assessTechnicalCredibility } from './account-taste';
 
 export interface EditDeltaSummary {
@@ -196,10 +196,7 @@ function signalBaseReward(signal: LearningSignal): Partial<RewardBreakdown> {
     case 'copied_not_posted':
       return { copySignal: 0.18 };
     case 'deleted_from_queue':
-      // A wholesale operator queue refresh is not a targeted editorial
-      // rejection; honor the soft-archive marker so one bulk refresh does not
-      // mass-punish every arm that happened to be queued.
-      return { deletionPenalty: signal.metadata?.softArchive === true ? -0.2 : -0.78 };
+      return { deletionPenalty: -0.78 };
     case 'deleted_from_x':
       return { deletionPenalty: -0.96 };
     case 'reply_generated':
@@ -212,8 +209,6 @@ function signalBaseReward(signal: LearningSignal): Partial<RewardBreakdown> {
       return {};
     case 'tweet_like_failed':
       return {};
-    case 'x_post_rejected':
-      return { postingOutcome: -0.72 };
     case 'x_post_succeeded':
       return { postingOutcome: 0.32 };
     case 'taste_more_like_this':
@@ -305,7 +300,7 @@ export function buildOutcomeEpisode({
 
   const seenSignalIds = new Set<string>();
   const uniqueSignals = signals.filter((signal) => {
-    if (isUnverifiedRemovalSignal(signal)) return false;
+    if (!isEditorialLearningSignal(signal)) return false;
     if (!signal.id) return true;
     if (seenSignalIds.has(signal.id)) return false;
     seenSignalIds.add(signal.id);

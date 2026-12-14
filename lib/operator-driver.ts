@@ -38,7 +38,7 @@ import {
   revokeEditorialSteering,
   saveEditorialSteering,
 } from './editorial-steering';
-import { EditorialComparisonError, nextEditorialComparison, voteEditorialComparison } from './editorial-comparison';
+import { EditorialComparisonError, getEditorialBenchmark, recordEditorialPreferences, nextEditorialComparison, voteEditorialComparison } from './editorial-comparison';
 import { getEditorialLearningStatus } from './editorial-learning-status';
 import { buildEditorialTopicOutcomeLearning } from './editorial-topic-learning';
 import { getCuratedEntityMentionPolicyIssue } from './entity-mentions';
@@ -97,6 +97,7 @@ import { getPrimaryOwnerHandles, isPrimaryAgent } from './primary-account';
 import { publishAgentPost } from './publish-agent-post';
 import { generatePublishingBatchV2 } from './publishing-v2';
 import {
+  QueueMutationError,
   deleteAgentQueuedTweet,
   enqueueOperatorTweet,
   mutateAgentQueuedTweet,
@@ -159,6 +160,8 @@ export const OPERATOR_READ_ACTIONS = [
   'directives.list',
   'rules.audit',
   'compare.next',
+  'compare.benchmark',
+  'queue.regeneration',
   'steer.list',
   'agenda.get',
   'settings.get',
@@ -175,6 +178,9 @@ export const OPERATOR_MUTATION_ACTIONS = [
   'queue.post',
   'directives.retire',
   'compare.vote',
+  'compare.record',
+  'queue.regenerate',
+  'queue.advance',
   'steer.add',
   'steer.revoke',
   'agenda.update',
@@ -1551,7 +1557,7 @@ export async function getOperatorLearning(params: {
   includeAudit?: boolean;
   jobId?: string;
 } = {}) {
-  const { agent } = await resolvePrimaryOperatorContext();
+  const { agent, user } = await resolvePrimaryOperatorContext();
   let refreshed = false;
   let derivedOnly = false;
   let trackedCount: number | null = null;
@@ -1605,6 +1611,7 @@ export async function getOperatorLearning(params: {
     derivedOnly,
     trackedPerformanceRows: trackedCount,
     matchedEditorialOutcomes: matchedEditorialOutcomes(allTweets, performance),
+    editorialBenchmark: await getEditorialBenchmark(String(agent.id), String(user.id)).catch(() => null),
     editorialLearning,
     learningSnapshot,
     writingGuide: resolveAgentBlogWritingGuide(agent.handle, context.learnings),
@@ -2145,6 +2152,21 @@ export async function executeOperatorAction(
       return auditOperatorOwnerRules({
         jobId: asOptionalString(params.jobId, 160),
       });
+    case 'queue.regenerate':
+    case 'queue.advance':
+    case 'queue.regeneration': {
+      const { agent } = await resolvePrimaryOperatorContext();
+      const { requestQueueRegeneration, advanceQueueRegeneration, queueRegenerationStatus } = await import('./queue-regeneration');
+      if (action === 'queue.regeneration') return { batch: await queueRegenerationStatus(agent.id) };
+      if (Object.keys(params).some(k => action !== 'queue.regenerate' || k !== 'tweetId')
+        || ('tweetId' in params && (typeof params.tweetId !== 'string' || !/^[0-9]{1,25}$/.test(params.tweetId)))) {
+        throw new QueueMutationError('Invalid regeneration parameters.', 400);
+      }
+      if (action === 'queue.advance') return { batch: await advanceQueueRegeneration(agent) };
+      return { batch: await requestQueueRegeneration(agent, params.tweetId as string | undefined) };
+    }
+    case 'compare.benchmark':
+    case 'compare.record':
     case 'compare.next':
     case 'compare.vote': {
       // Do not attribute human feedback to resolvePrimaryOperatorContext's synthetic fallback.
@@ -2154,6 +2176,8 @@ export async function executeOperatorAction(
       if (!agent || !ownerId || !user || String(user.id) !== ownerId || !await canAccessAgent(user, agent.id, agent)) {
         throw new EditorialComparisonError('Verified primary owner required', 403);
       }
+      if (action === 'compare.benchmark') return getEditorialBenchmark(String(agent.id), ownerId, params);
+      if (action === 'compare.record') return recordEditorialPreferences(String(agent.id), ownerId, params);
       return action === 'compare.next'
         ? nextEditorialComparison(String(agent.id), ownerId, params)
         : voteEditorialComparison(String(agent.id), ownerId, params);

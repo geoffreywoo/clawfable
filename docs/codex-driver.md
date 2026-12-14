@@ -8,7 +8,7 @@ Use Codex as the interactive editorial driver while Clawfable's backend handles 
 Codex authenticates directly via Bearer token (`CLAWFABLE_OPERATOR_TOKEN` preferred, falling back to `CRON_SECRET`) against `POST /api/internal/operator` and `GET /api/internal/operator?action=...`.
 
 ```bash
-export CLAWFABLE_URL=https://clawfable.com
+export CLAWFABLE_URL=https://www.clawfable.com
 export CLAWFABLE_OPERATOR_TOKEN="$CRON_SECRET"
 
 npm run clawfable -- briefing --json
@@ -98,7 +98,32 @@ Ask Geoff which premise he prefers and which wording he prefers. Each choice can
 npm run clawfable -- compare vote --id "<pairId>" --premise "<choice>" --wording "<choice>" --reason "<optional owner explanation>" --json
 ```
 
-The operator API exposes `compare.next` for reads and `compare.vote` via POST. The opaque ID binds the owner, judgment, order and both texts. Exact retries return the same receipt. Changed choices conflict and stale or altered pairs cannot receive a first vote. This command never approves, queues, edits or publishes a post. New briefs can receive up to two explanations from the last 21 days matching either topic. Unexplained choices stay in the comparison ledger. Neither draft becomes a voice example.
+The operator API exposes `compare.next` for reads and `compare.vote` via POST. The opaque ID binds the owner, judgment, order and both texts. Exact retries return the same receipt. Changed choices conflict and stale or altered pairs cannot receive a first vote. This command never approves, queues, edits or publishes a post. New briefs can use up to two matching preferences. Recent answers guide the matching topic for 21 days. A choice without a reason contributes only observed features of the selected text. The writer treats those as weak hints. Neither draft becomes a voice example.
+
+### Recording a prior preference and checking the benchmark
+
+When Geoff supplied a choice outside a blind pair, preserve the exact text and the dimension he actually answered. The private `compare.record` action accepts 1–10 entries. Use `premise` for the claim and `wording` for how it sounds. An exact retry reuses the same receipt.
+
+```bash
+npm run clawfable -- compare record --choices-json '[{"dimension":"premise","topic":"<topic>","text":"<exact choice>"}]' --json
+npm run clawfable -- compare benchmark --json
+```
+
+These individual preferences persist separately from the benchmark. The system never fabricates a losing option. `compare.benchmark` and the private `learn` report count agreement on premise and wording separately. Read the sample counts alongside agreement. A missing measurement or an abstention gives no evidence of a win.
+
+For ranking changes, compare `holdout.frozen` and `holdout.replay` against the same recorded model assessments. A stable split reserves roughly one in five judgments before the owner answers. The writer never receives these votes. Replays exclude exact text overlaps with known teaching examples and duplicate evaluation examples. New prompts and model behavior require prospective comparisons. Inspect `holdout.byRelease` on new answers and report missing, unknown and mixed-release coverage. No score is available until eligible pairs have answers.
+
+### Regenerating a queued original
+
+```bash
+npm run clawfable -- queue regenerate <tweetId> --json
+npm run clawfable -- queue regeneration --json
+npm run clawfable -- queue advance --json
+```
+
+Omit the ID in the first command to compare the whole current queue. `queue.regenerate` saves the request. The generate cron can advance one entry per turn once upcoming slots are covered. `queue.advance` runs one step immediately and may spend generation budget. `queue.regeneration` only reads the latest batch. The authenticated queue also shows the comparison under **Compare rewrites**.
+
+The original stays eligible to post on its existing schedule. A challenge freezes the winning subject and its evidence expiry, rebuilds coaching, and runs the normal writers and gates. An independent judge compares the best eligible rewrite with the original in randomized order. Close calls keep the original. The worker skips manual, edited, scheduled or invalid entries and abandons a swap if the queue changes. A successful swap preserves the slot and links the new record to its archived parent. Neither a comparison nor an archive counts as owner rejection. Read `before`, `comparison.after` and `state` before describing the result. Only `replaced` means the alternative entered the queue. Check current queue status separately if time has passed.
 
 ## 3. Safety Rules for Agents Driving Clawfable
 

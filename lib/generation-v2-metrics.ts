@@ -9,6 +9,7 @@ import type {
   VoiceCorpusSnapshot,
 } from './types';
 import { summarizeGenerationUsage } from './generation-usage';
+import { isEditorialLearningSignal } from './learning-evidence';
 import { PUBLISHING_V2_QUALITY_POLICY_VERSION } from './publishing-quality-policy';
 import {
   getDraftCandidates,
@@ -119,8 +120,10 @@ export function buildGenerationV2Metrics({
   const liveRunIds = new Set(completedRuns.map((run) => run.id));
   const v2TweetIds = new Set(tweets.filter((tweet) => tweet.pipelineVersion === 'v2').map((tweet) => tweet.id));
   const v2Signals = signals.filter((signal) => isV2Signal(signal, v2TweetIds));
-  const terminal = latestTerminalSignals(v2Signals);
-  const editedTweetIds = new Set(v2Signals
+  // Keep the raw signals for policy and factual incident reporting below.
+  const decisions = v2Signals.filter(isEditorialLearningSignal);
+  const terminal = latestTerminalSignals(decisions);
+  const editedTweetIds = new Set(decisions
     .filter((signal) => signal.signalType === 'edited_before_queue' || signal.signalType === 'edited_before_post')
     .map((signal) => signal.tweetId)
     .filter((id): id is string => Boolean(id)));
@@ -266,8 +269,7 @@ export function buildGenerationV2Metrics({
       unversionedFactualIncidentCount: factualIncidents.filter((signal) => !signalPolicyVersion(signal)).length,
       policyIncidentCount: policyIncidents.length,
       currentPolicyPolicyIncidentCount: currentPolicyPolicyIncidents.length,
-      deleteReasons: Object.fromEntries(v2Signals
-        .filter((signal) => signal.signalType === 'deleted_from_queue' || signal.signalType === 'deleted_from_x')
+      deleteReasons: Object.fromEntries(deletes
         .reduce((counts, signal) => {
           const key = String(signal.metadata?.feedbackReasonCode || 'unclassified');
           counts.set(key, (counts.get(key) || 0) + 1);

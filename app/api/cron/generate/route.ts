@@ -31,6 +31,17 @@ export async function GET(request: NextRequest) {
     const [activeQueued, postLog] = await Promise.all([inspectPublishableOriginalQueue(agent), getPostLog(agent.id, 400)]);
     const reserve = forecastUpcomingPostingSlots(agent.id, postLog, activeQueued, settings.minQueueSize, settings.postsPerDay);
     let requestedSlots = reserve.refillableSlots;
+    // A challenge never displaces a missing queue slot or takes over a normal job.
+    // Process one checkpointed entry per tick. Existing drafts stay postable.
+    if (requestedSlots === 0) {
+      const { queueRegenerationStatus, advanceQueueRegeneration } = await import('@/lib/queue-regeneration');
+      const batch = await queueRegenerationStatus(agent.id);
+      if (batch?.entries.some(entry => entry.state === 'pending')) {
+        const advanced = await advanceQueueRegeneration(agent);
+        return NextResponse.json({ results: [{ agentId: agent.id, queued: 0, reserveFull: true,
+          regenerationPending: advanced?.entries.filter(e => e.state === 'pending').length || 0 }] });
+      }
+    }
     let preemptiveBreakingRefill = false;
     if (requestedSlots === 0 && activeQueued.length < settings.minQueueSize + 1 && !activeQueued.some(tweet => Boolean(tweet.storyClusterId))) {
       const now = Date.now();

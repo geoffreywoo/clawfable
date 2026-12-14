@@ -27,6 +27,37 @@ function learningSignal(overrides: Partial<LearningSignal>): LearningSignal {
 }
 
 describe('buildPersonalizationMemory', () => {
+  it('reinterprets historical reasons without mutating their evidence or losing accepted edit hints', () => {
+    const obsolete = 'Operator wants more elevated technical depth.';
+    const raw = learningSignal({
+      signalType: 'deleted_from_queue',
+      reason: 'too technical. this is already happening',
+      metadata: { tasteComplaint: true, userProvidedReason: true, technicalElevationRequested: true,
+        preferenceHint: obsolete, preferenceHints: obsolete + '\nFor AI and robotics, demand more aggressive forecasts.' },
+    });
+    const memory = buildPersonalizationMemory({
+      feedback: [{
+        rating: 'down', reason: 'too technical', intentSummary: 'go deeper technically', tweetText: 'sample',
+        generatedAt: new Date().toISOString(), userProvidedReason: true,
+      }],
+      signals: [raw,
+        learningSignal({ signalType: 'edited_before_post', metadata: { preferenceHint: 'Use tighter openings.' } }),
+        learningSignal({ signalType: 'deleted_from_queue', reason: 'more technical', inferred: true }),
+        learningSignal({ signalType: 'approved_without_edit', reason: 'more technical' }),
+      ],
+      remixPatterns: [], directiveRules: [], learnings: null, performanceHistory: [], banditPolicy: null,
+      voiceProfile: { tone: 'direct', topics: [], antiGoals: [], communicationStyle: '', summary: '' },
+    });
+
+    expect(memory.operatorHiddenPreferences).toContain('Use tighter openings.');
+    const guidance = memory.operatorHiddenPreferences.join(' ');
+    expect(guidance).toContain('plainer language');
+    expect(guidance).toContain('current evidence');
+    expect(guidance).not.toMatch(/technical depth|aggressive forecasts/);
+    expect(memory.neverDoThisAgain).toEqual(['too technical']);
+    expect(raw.metadata).toMatchObject({ preferenceHint: obsolete, technicalElevationRequested: true });
+  });
+
   it('keeps approval explanations out of negative memory', () => {
     const memory = buildPersonalizationMemory({ feedback: [{ tweetText: 'Example', rating: 'up',
       generatedAt: new Date().toISOString(), reason: 'More named technical examples.' }], signals: [], remixPatterns: [],

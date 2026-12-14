@@ -96,13 +96,33 @@ export async function claimGenerationJob(agentId: string, input: unknown, policy
     return {value, result: value};
   });
 }
+// An operator challenge has its own immutable job key. It cannot claim, replace
+// or acknowledge the scheduler's active job, even when both are mid-generation.
+export const isChallengeRun = (id: string) => /^generation-job-regenerate-[0-9a-f-]{36}$/.test(id);
+export async function claimChallengeJob(agentId: string, id: string, input: unknown, policy: string, now = Date.now()) {
+  if (!isChallengeRun(id)) throw new Error('invalid_challenge_job');
+  return mutateAiOperationalState<GenerationJob, GenerationJob | null>(agentId, `generation-job:${id}`, current => {
+    if (current && (current.id !== id || current.policy !== policy || current.expiresAt <= now
+      || current.nextAttemptAt > now || current.status === 'failed' || current.status === 'queued'
+      || (current.owner && current.leaseUntil > now))) return { value: current, result: null, skip: true };
+    const value: GenerationJob = {
+      ...(current || { id, version: GENERATION_JOB_VERSION, policy, input, createdAt: now, expiresAt: now + 24*3600_000,
+        stage: 'subject_ready', blocker: null, nextAttemptAt: 0, failures: 0, checkpoints: {} }),
+      status: current?.status === 'assessed' ? 'assessed' : 'running', revision: (current?.revision || 0) + 1,
+      owner: randomUUID(), leaseUntil: now + 300_000,
+    };
+    return { value, result: value };
+  });
+}
+
 export async function updateGenerationJob(agentId: string, job: Pick<GenerationJob,'id'|'owner'>, update: (current: GenerationJob) => GenerationJob, now = Date.now()): Promise<GenerationJob> {
-  const saved = await mutateAiOperationalState<GenerationJob, GenerationJob>(agentId, GENERATION_JOB_NAMESPACE, current => {
+  const isolated = isChallengeRun(job.id);
+  const saved = await mutateAiOperationalState<GenerationJob, GenerationJob>(agentId, isolated ? `generation-job:${job.id}` : GENERATION_JOB_NAMESPACE, current => {
     if (!current || current.id !== job.id || current.owner !== job.owner || current.leaseUntil <= now) throw new Error('generation_lease_lost');
     const value = {...update(current),revision:(current.revision || 0)+1};
     return {value, result:value};
   });
-  await archiveGenerationJob(agentId,saved);
+  if (!isolated) await archiveGenerationJob(agentId,saved);
   return saved;
 }
 export class GenerationJobSession {

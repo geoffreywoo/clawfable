@@ -443,6 +443,7 @@ export async function publishAgentPost(
         rewardDelta: -0.75,
         reason: message,
         metadata: metadataWithStyleMode(existingTweet, {
+          evidenceCategory: 'operational',
           draftExperimentId: existingTweet?.draftExperimentId ?? null,
           creativeLane: existingTweet?.creativeLane ?? null,
           experimentHoldout: existingTweet?.experimentHoldout === true,

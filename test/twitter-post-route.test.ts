@@ -521,6 +521,24 @@ describe('twitter post route', () => {
     expect((await getTweet(draft.id))?.status).toBe('draft');
   });
 
+  it('records a failed reply dispatch as an operational event rather than an owner rejection', async () => {
+    const agent = { id: 'reply-failure', handle: 'writer', isConnected: 1, apiKey: 'key', apiSecret: 'secret',
+      accessToken: 'token', accessSecret: 'secret', xUserId: 'official-owner' };
+    mocks.requireAgentAccess.mockResolvedValue({ agent, user: { id: 'owner' } });
+    const content = 'I want the box of spare parts included in the warranty.';
+    const draft = await createTweet({ agentId: agent.id, content, type: 'reply', status: 'draft', topic: 'repair',
+      contentProvenance: 'operator_written', quoteTweetId: null, quoteTweetAuthor: null,
+      followupForTweetId: 'reply-root', scheduledAt: null, xTweetId: null });
+    mocks.replyToTweet.mockRejectedValueOnce(new Error('Reply target is unavailable'));
+    const response = await POST(new Request('http://localhost/api/post', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content, tweetId: draft.id }),
+    }) as any, { params: Promise.resolve({ id: agent.id }) });
+    expect(response.status).toBe(500);
+    expect((await getLearningSignals(agent.id))[0]).toMatchObject({
+      signalType: 'reply_rejected', metadata: { evidenceCategory: 'operational' },
+    });
+  });
+
   it.each([
     ['dispatched', 'same', 409, 'original_dispatch_pending'],
     ['dispatched', 'ad-hoc', 409, 'original_dispatch_pending'],

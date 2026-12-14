@@ -1,3 +1,4 @@
+import { premiseSelectionScore } from './editorial-selection-score';
 import { buildOriginalPremiseJudgePrompt, matchesPremiseSteering } from './original-premise-judgment';
 import { hasConcreteConsequence } from './editorial-specificity';
 import {
@@ -43,7 +44,8 @@ import { jobFingerprint, queuedOriginalSiblingIds } from './generation-job';
 import { stableResearchId } from './research-utils';
 import type { DraftCandidate, IdeaCandidate, GenerationModelCallTrace, GenerationRunTrace, SemanticBlock, SourceDocument } from './types';
 import type { RankedPublishingCandidate } from './publishing-candidate';
-import { claimEditorialSteeringForJob, completeEditorialSteeringJob, type EditorialSteeringGuidance } from './editorial-steering';
+import { compareQueueChallenge } from './queue-challenge';
+import { activeEditorialSteering, claimEditorialSteeringForJob, completeEditorialSteeringJob, type EditorialSteeringGuidance } from './editorial-steering';
 import { selectApprovedEditExamples } from './learning-loop';
 import { buildOriginalRepetitionContext } from './original-repetition';
 import { buildEditorialTopicOutcomeLearning, editorialTopicOutcomePriorFor, type EditorialTopicOutcomeLearning } from './editorial-topic-learning';
@@ -95,15 +97,10 @@ export function rankOriginalPremises(ideas: IdeaCandidate[], subjects: Subject[]
     const diagnosticPenalty = .05 * Math.min(3, idea.diagnosticCodes?.length || 0);
     const freshSourceBoost = brief?.evidenceMode === 'verified_source' && brief.sourceDocumentIds.length > 0
       ? .08 * bounded(brief.freshnessScore, .5) : 0;
-    const local = Math.max(0, Math.min(1,
-      .30 * generator + .24 * novelty + .23 * consequence + .15 * steering + .08 * topicP90
-      - prescriptivePenalty - diagnosticPenalty + freshSourceBoost,
-    ));
     const vote = comparison?.scores.get(idea.id);
-    const score = vote === undefined ? local : .60 * local + .40 * vote;
-    return { ...idea, premiseRanking: { generator, novelty, consequence, steering, topicP90,
-      prescriptivePenalty, diagnosticPenalty, freshSourceBoost, score,
-      ...(vote !== undefined ? { comparison: vote, comparisonProvider: comparison!.provider, comparisonModel: comparison!.model } : {}) } };
+    const features = { generator, novelty, consequence, steering, topicP90, prescriptivePenalty, diagnosticPenalty,
+      freshSourceBoost, ...(vote !== undefined ? { comparison: vote, comparisonProvider: comparison!.provider, comparisonModel: comparison!.model } : {}) };
+    return { ...idea, premiseRanking: { ...features, score: premiseSelectionScore(features) } };
   }).sort((a, b) => b.premiseRanking.score - a.premiseRanking.score || b.identityScore - a.identityScore || a.id.localeCompare(b.id));
 }
 
@@ -122,6 +119,11 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
   const session = input.jobSession!;
   const startedAt = Date.now(), deadlineAt = startedAt + 240_000;
   const runId = session.job.id;
+  const commit = process.env.VERCEL_GIT_COMMIT_SHA || '';
+  const build = /^[a-f0-9]{40}$/.test(commit) ? commit.slice(0, 12) : 'unknown';
+  const previousBuild = session.job.checkpoints.editorialRelease;
+  const editorialRelease = (previousBuild && previousBuild !== build)
+    || (!previousBuild && session.job.checkpoints.originalProductionVersion) ? 'mixed' : build;
   const continuous = input.agentId === '13' && input.durableGeneration === true;
   const tournament = continuous && usesTournamentRouting();
   let writers: AiModelTarget[] = [];
@@ -151,7 +153,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
   const policy = continuous ? { qualityPolicyVersion: ORIGINAL_EDITORIAL_POLICY_VERSION, finalCriticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION } : getGenerationPolicyVersions(input.voiceProfile, 'original');
   let ideas: IdeaCandidate[] = [], drafts: DraftCandidate[] = [];
   let trace: GenerationRunTrace = {
-    schemaVersion: 2, id: runId, agentId: input.agentId, pipelineVersion: 'v2',
+    schemaVersion: 2, id: runId, agentId: input.agentId, pipelineVersion: 'v2', editorialRelease,
     generationPolicyVersion: tournament ? TOURNAMENT_ROUTING_POLICY : ORIGINAL_PRODUCTION_VERSION, qualityPolicyVersion: policy.qualityPolicyVersion,
     voiceCorpusVersion: input.learnings?.voiceCorpus?.snapshotId || null, mode: input.mode || 'live', surface: 'original',
     triggerId: input.triggerId || null, idempotencyKey: input.idempotencyKey || null, parentIdeaId: null, parentDraftId: null,
@@ -188,7 +190,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
     originalModelCall: async (stage, options) => call(stage, { ...options, timeoutMs: 90_000 }),
   };
   await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, originalProductionVersion: ORIGINAL_PRODUCTION_VERSION,
-    originalRoutingPolicy: activeAiModelPolicy() } }));
+    originalRoutingPolicy: activeAiModelPolicy(), editorialRelease } }));
   try {
     if (input.entitlement?.eligible !== true) throw new Error('payment_required');
     if (input.learnings?.voiceCorpus?.active !== true) throw new Error('voice_not_ready');
@@ -202,12 +204,14 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
       getIdeaCandidates(input.agentId, 300), getDynamicIdeaSeeds(input.agentId),
     ]));
     const [documents, stories, , recentIdeas, rawSeeds] = context;
-    const [currentTweets, blocks, knownDrafts] = await Promise.all([
+    const [liveTweets, blocks, knownDrafts] = await Promise.all([
       getTweets(input.agentId), getSemanticBlocks(input.agentId), getDraftCandidates(input.agentId, 1000),
     ]);
+    const target = input.queueChallenge;
+    const currentTweets = target ? liveTweets.filter(row => row.id !== target.tweetId) : liveTweets;
     input = { ...input, allTweets: currentTweets, recentPosts: [...new Set([
       ...currentTweets.filter(tweet => tweet.status === 'posted' || tweet.status === 'deleted_from_x').map(tweet => tweet.content),
-      ...input.recentPosts,
+      ...input.recentPosts.filter(text => !target || text !== target.content),
     ])] };
     assessmentInput.allTweets = input.allTweets; assessmentInput.recentPosts = input.recentPosts;
     const validate = async (subjects: Subject[], selectedIdea?: IdeaCandidate) => {
@@ -365,7 +369,8 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         const priorWinningPostIds = [...new Set(subjectsForContext.map(subject => subject.priorWinningPostId).filter((id): id is string => Boolean(id)))];
         const priorWinningPostId = priorWinningPostIds[0] ?? null;
         return buildOriginalRepetitionContext({
-          tweets, performance, agentId: input.agentId, priorWinningPostId, priorWinningPostIds,
+          tweets: target ? tweets.filter(row => row.id !== target.tweetId) : tweets,
+          performance, agentId: input.agentId, priorWinningPostId, priorWinningPostIds,
           query: [...ideasForContext.map(item => item.publicMove || item.claim), ...evaluations.map(entry => entry.draft.content)].join('\n'),
           now: Date.now(), viralLikesThreshold: input.analysis?.engagementPatterns?.viralThreshold,
         });
@@ -376,6 +381,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
       hasBlindThirdPartyCritic: Boolean(tournament && resolveTournamentBlindCriticTarget(writers.map(writer => writer.provider))),
       loadSubjects: async () => {
         const steering = await session.checkpoint('editorial_steering', async () => {
+          if (target) return (await activeEditorialSteering(input.agentId)).filter(row => row.scope !== 'one_off');
           try { return await claimEditorialSteeringForJob(input.agentId, runId); }
           catch {
             // Optional coaching availability cannot disable an otherwise funded
@@ -406,9 +412,9 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
           voiceProfile: input.voiceProfile, analysis: input.analysis, learnings: input.learnings, style: input.style,
           trending: input.trending, allTweets: input.allTweets, signals: input.signals, blocks, recentIdeas,
           seedRotationKey: runId, dynamicIdeaSeeds, durable: true, topicOutcomeLearning, agentId: input.agentId, performance: performance || [] });
-        const combined = rankOriginalSubjects(build, { runId, requestedTopic: input.requestedTopic, durable: true, steering,
+        const combined = target ? [target.brief] : rankOriginalSubjects(build, { runId, requestedTopic: input.requestedTopic, durable: true, steering,
           style: input.style, voiceProfile: input.voiceProfile });
-        const subjects = await prepareSubjects(combined.slice(0, 2), false, steering, topicOutcomeLearning, performance || []);
+        const subjects = await prepareSubjects(combined.slice(0, 2), Boolean(target), steering, topicOutcomeLearning, performance || []);
         const contextIds = [...new Set(subjects.flatMap(subject => subject.editorialContext.editorialSteering?.map(row => row.id) || []))];
         const topicSelectionId = subjects.find(subject => subject.ownerSteeringId)?.ownerSteeringId;
         // Existing receipt/status readers address this stable artifact name.
@@ -563,6 +569,14 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
           ...job.checkpoints, experimentHoldout: winner.experimentHoldout === true, styleMode: winner.styleMode || 'standard',
         } }));
       }
+    }
+    if (target && result.selected.length) {
+      if (target.runId !== runId || result.subjects.length !== 1 || result.subjects[0].id !== target.brief.id)
+        throw new Error('challenge_subject_mismatch');
+      const chosen = result.selected[0];
+      await session.checkpoint('queue_verdict', () => compareQueueChallenge(
+        target, chosen, result.subjects[0].editorialContext, options => call('copy_judgment', options),
+      ));
     }
     trace.sourceDocumentIds = [...new Set(result.subjects.flatMap(s => s.sourceDocumentIds))];
     trace.storyClusterIds = result.subjects.flatMap(s => s.storyClusterId ? [s.storyClusterId] : []);

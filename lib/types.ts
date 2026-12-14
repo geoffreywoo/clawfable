@@ -1064,6 +1064,8 @@ export interface GenerationModelCallTrace {
 }
 
 export interface GenerationRunTrace {
+  /** Commit that generated the comparison, or mixed for a cross-release resume. */
+  editorialRelease?: string;
   generationPolicyVersion?: string;
   schemaVersion: 2;
   id: string;

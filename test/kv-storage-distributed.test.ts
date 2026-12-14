@@ -300,6 +300,66 @@ describe('storage across independent server instances', () => {
     expect(outcome?.metadata?.storageRevision).toBe(2);
   });
 
+  it('keeps refresh receipts distinct, neutral and idempotent across writers and replay', async () => {
+    const server = redisServer(), storage = independentStorage(server), other = independentStorage(server);
+    await seedExperiment(server, storage);
+    const archive = { tweetId: 'tweet-1', signalType: 'deleted_from_queue' as const, surface: 'queue' as const,
+      rewardDelta: -0.2, metadata: { softArchive: true }, reason: 'Queue refresh' };
+    const first = await storage.addLearningSignal('a1', archive);
+    expect(await storage.getDraftExperiment('exp-1')).toMatchObject({
+      status: 'generated', immediateReward: null, lastSignalType: null, completedAt: null,
+    });
+    const owner = await other.addLearningSignal('a1', { ...archive, rewardDelta: -0.75, reason: 'Too generic',
+      metadata: { userProvidedReason: true } });
+    const retry = await storage.addLearningSignal('a1', archive);
+    expect(first.id).toBe(retry.id);
+    expect(owner.id).not.toBe(first.id);
+    storage.resetReadCache();
+    expect(await storage.getLearningSignals('a1')).toHaveLength(2);
+    expect((await storage.getOutcomeEvents('a1')).filter(r => r.source === 'learning_signal')).toHaveLength(2);
+    for (let n = 0; n < 2; n++) {
+      await storage.replayDerivedExperimentRewards('a1');
+      expect(await storage.getDraftExperiment('exp-1')).toMatchObject({
+        status: 'rejected', immediateReward: -0.75, lastSignalType: 'deleted_from_queue', outcomeNotes: ['Too generic'],
+      });
+    }
+  });
+
+  it('repairs an archived projection even when the legacy compact receipt lost its marker', async () => {
+    const server = redisServer(), storage = independentStorage(server);
+    await seedExperiment(server, storage);
+    const createdAt = '2026-09-02T00:00:00.000Z';
+    const reason = 'Archived in an operator-initiated full queue refresh; softer than a targeted per-draft deletion.';
+    const receipt = { id: 'old-refresh', tweetId: 'tweet-1', signalType: 'deleted_from_queue', createdAt, rewardDelta: -0.2, reason };
+    await storage.updateDraftExperiment('exp-1', { immediateReward: -0.2, status: 'rejected', completedAt: createdAt,
+      lastSignalType: 'deleted_from_queue', outcomeNotes: [reason] });
+    await server.hset('experiment:exp-1', { _rewardSignals: JSON.stringify([receipt]) });
+    const expected = { status: 'generated', immediateReward: 0, totalReward: 0, lastSignalType: null, outcomeNotes: [], completedAt: null };
+    expect(await storage.getDraftExperiment('exp-1')).toMatchObject(expected);
+    await storage.replayDerivedExperimentRewards('a1');
+    expect(await storage.getDraftExperiment('exp-1')).toMatchObject(expected);
+    expect(await storage.getLearningSignals('a1')).toEqual([]);
+  });
+
+  it('replays genuine approval rather than a later system rejection and preserves raw evidence', async () => {
+    const server = redisServer(), storage = independentStorage(server);
+    await seedExperiment(server, storage);
+    const createdAt = '2026-09-02T00:00:00.000Z';
+    const old = { id: 'refresh', tweetId: 'tweet-1', signalType: 'deleted_from_queue', rewardDelta: -0.2,
+      createdAt, reason: 'Maintenance', metadata: { softArchive: true } };
+    await storage.updateDraftExperiment('exp-1', { immediateReward: -0.2, status: 'rejected', completedAt: createdAt,
+      lastSignalType: 'deleted_from_queue', outcomeNotes: ['Maintenance'] });
+    await server.hset('experiment:exp-1', { _rewardSignals: JSON.stringify([{ ...old, metadata: {} }]) });
+    const key = 'agent:a1:signals';
+    await server.set(key, [old, { id: 'owner', tweetId: 'tweet-1', signalType: 'approved_without_edit',
+      createdAt: '2026-09-01T00:00:00.000Z', rewardDelta: 0.6 }]);
+    const original = server.strings.get(key);
+    await storage.replayDerivedExperimentRewards('a1');
+    expect(await storage.getDraftExperiment('exp-1')).toMatchObject({ status: 'approved', immediateReward: 0.6,
+      lastSignalType: 'approved_without_edit', completedAt: null, outcomeNotes: [] });
+    expect(server.strings.get(key)).toBe(original);
+  });
+
   it('replays only valid retained evidence and refuses immature or older final rewards', async () => {
     const server = redisServer(), storage = independentStorage(server);
     await seedExperiment(server, storage);

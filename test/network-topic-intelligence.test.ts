@@ -86,6 +86,58 @@ describe('followed-network topic intelligence', () => {
     mocks.getLikedTweets.mockResolvedValue([]);
   });
 
+  const now = Date.parse('2026-07-14T12:00:00.000Z');
+  const breakoutPosts = [
+    'Photonic packaging yield is the bottleneck for co-packaged optics at scale.',
+    'Co-packaged optics manufacturing remains constrained by photonic packaging yield.',
+    'Photonic packaging yield matters more for co-packaged optics than laser performance.',
+    'Low photonic packaging yield raises the cost of co-packaged optics.',
+  ].map((text, i) => ({
+    ...timelineTweet('optics-' + i, text, 250 + i),
+    authorId: 'author-id-' + i, author: 'author' + i, authorName: 'Author ' + i, authorFollowersCount: 12000, authorVerified: false,
+  }));
+
+  it('respects a successful abstention even when keywords would make a strong cluster', async () => {
+    mocks.getHomeTimeline.mockResolvedValue(breakoutPosts);
+    mocks.generateText.mockResolvedValue({ text: '{"topics":[]}' });
+    const result = await discoverNetworkTopicIntelligence(keys, 'owner', { now, extractor: extractNetworkTopicsWithAi });
+    expect(result.candidateTweets).toBe(4);
+    expect(result.topics).toEqual([]);
+    expect(result.sourceError).toBeNull();
+    expect(result.state).toMatchObject({ topics: [], sourceComplete: true, partialFailureCount: 0 });
+  });
+
+  it('records a classifier outage without turning a weak singleton into a story', async () => {
+    mocks.getHomeTimeline.mockResolvedValue(breakoutPosts.slice(0, 1));
+    const extractor = vi.fn(async () => { throw new Error('service unavailable'); });
+    const result = await discoverNetworkTopicIntelligence(keys, 'owner', { now, extractor });
+    expect(extractor).toHaveBeenCalledOnce();
+    expect(result.sourceError).toBeInstanceOf(Error);
+    expect(result.topics).toEqual([]);
+    expect(result.state).toMatchObject({ sourceComplete: false, partialFailureCount: 1 });
+  });
+
+  it('treats copies of one source with different tracking links as one observation in fallback', () => {
+    const copies = breakoutPosts.map(({ id }, i) =>
+      observation({ tweetId: id, text: breakoutPosts[0].text + ' https://example.org/' + i }));
+    const result = buildFallbackNetworkTopics(copies);
+    expect(result).toHaveLength(1);
+    expect(result[0].tweetIds).toHaveLength(1);
+    expect(result[0].confidence).toBeLessThan(.65);
+  });
+
+  it('allows corroborated fallback during an outage and exposes malformed results as degraded', async () => {
+    mocks.getHomeTimeline.mockResolvedValue(breakoutPosts);
+    mocks.generateText.mockResolvedValue({ text: '{"unexpected":true}' });
+    const result = await discoverNetworkTopicIntelligence(keys, 'owner', { now, extractor: extractNetworkTopicsWithAi });
+    expect(result.sourceError).toBeInstanceOf(Error);
+    expect(result.partialFailureCount).toBe(1);
+    expect(result.state.sourceComplete).toBe(false);
+    expect(result.topics).toHaveLength(1);
+    expect(result.topics[0].topicConfidence).toBeGreaterThanOrEqual(.65);
+    expect(result.topics[0].sourceCount).toBe(4);
+  });
+
   it('learns a specific subject from breakout posts without a predefined topic category', async () => {
     const accounts = [
       { id: 'a', name: 'Alice', username: 'alice', description: 'notes and links', followersCount: 20000, verified: false },

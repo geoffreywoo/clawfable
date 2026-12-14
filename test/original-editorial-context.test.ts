@@ -13,6 +13,7 @@ import type { SubjectPacket } from '@/lib/subject-packet';
 import { buildAntiFundPortfolioContext, getAntiFundPortfolioCompany } from '@/lib/antifund-portfolio';
 import { buildOriginalRepetitionContext } from '@/lib/original-repetition';
 import { originalModelContext } from '@/lib/original-prompts';
+import { observeChoice } from '@/lib/editorial-preferences';
 import { buildOriginalPremiseJudgePrompt } from '@/lib/original-premise-judgment';
 import { parseSoulMd } from '@/lib/soul-parser';
 import publicHistory from './fixtures/original-repetition-public-history-20261022.json';
@@ -411,6 +412,34 @@ describe('independent premise comparison', () => {
     expect(context.acceptedEdits).toBeUndefined();
     expect(context.supportedFacts).not.toContain('test explanation');
     expect(context.voiceExamples).not.toContain('test explanation');
+  });
+
+  it('projects independent owner choices only to matching subjects, without source text, inferred reasons or mixed dimensions', () => {
+    const premise = 'The chain opens twenty branches while the landlord captures most of the profit.';
+    const wording = 'if your cart is empty, you already voted';
+    const ownerComparisons = [
+      { id: 'private-premise', topicA: 'retail', chosenTraits: [observeChoice('premise', 'retail', premise)] },
+      { id: 'private-wording', topicA: 'labor', chosenTraits: [observeChoice('wording', 'labor', wording)] },
+    ];
+    const context = build({ editorialTopic: 'economics', subject: { ...subject, subject: 'Labor incentives in retail' }, ownerComparisons });
+    const writer = originalModelContext(context);
+    expect(writer.ownerComparisons?.map(row => row.chosenTraits?.[0].dimension)).toEqual(['premise', 'wording']);
+    expect(JSON.stringify(writer)).toContain('conditional opening');
+    expect(JSON.stringify(writer)).toContain('who captures the economic benefit');
+    for (const text of [premise, wording, 'private-premise', 'private-wording', '"reason":']) {
+      expect(JSON.stringify(writer)).not.toContain(text);
+    }
+    expect(context.acceptedEdits).toBeUndefined();
+    expect(context.supportedFacts).toEqual(subject.supportedFacts);
+    const a = { ...brief('a'), editorialContext: context };
+    const { prompt } = buildOriginalPremiseJudgePrompt([a], [idea('a')]);
+    expect(prompt).toContain('who captures the economic benefit');
+    expect(prompt).not.toContain('conditional opening');
+    expect(build({ editorialTopic: 'laboratory productivity', ownerComparisons }).ownerComparisons).toBeUndefined();
+    const onlyWording = build({ editorialTopic: 'labor', ownerComparisons });
+    expect(onlyWording.ownerComparisons?.map(row => row.id)).toEqual(['private-wording']);
+    expect(JSON.parse(buildOriginalPremiseJudgePrompt([{ ...a, editorialContext: onlyWording }], [idea('a')]).prompt).ownerComparisons)
+      .toBeUndefined();
   });
 
   it('preserves the previous prompt for a frozen job without the new policy marker', () => {

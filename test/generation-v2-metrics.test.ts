@@ -19,6 +19,36 @@ function signal(tweetId: string, signalType: LearningSignal['signalType'], creat
 }
 
 describe('Generation V2 metrics', () => {
+  it('keeps real decisions, including those followed by refreshes, and excludes suspected removals', () => {
+    const before = '2026-07-29T12:00:00.000Z';
+    const after = '2026-07-30T12:00:00.000Z';
+    const signals = [
+      signal('kept', 'approved_without_edit', before),
+      signal('kept', 'deleted_from_queue', after, { softArchive: true }),
+      signal('posted', 'edited_before_queue', before, { evidenceCategory: 'selection' }),
+      signal('posted', 'x_post_succeeded', after),
+      signal('owner', 'deleted_from_queue', before, { feedbackReasonCode: 'bad_premise' }),
+      signal('owner', 'deleted_from_queue', after, { evidenceCategory: 'operational' }),
+      { ...signal('missing', 'deleted_from_x', after), inferred: true },
+      { ...signal('removed', 'deleted_from_x', after, { verifiedRemoval: true }), inferred: true },
+      ...Array.from({ length: 30 }, (_, index) => signal(String(index), 'deleted_from_queue', after, { softArchive: true })),
+    ];
+    const report = buildGenerationV2Metrics({ runs: [], ideas: [], drafts: [], tweets: [], signals, performance: [], now });
+    expect(report.sample.terminalQueueDecisions).toBe(4);
+    expect(report.gates.acceptanceSampleReady).toBe(false);
+    expect(report.quality).toMatchObject({ cleanAcceptance: .5, userDeleteRate: .5, editRate: 0 });
+    expect(report.quality.deleteReasons).toEqual({ bad_premise: 1, unclassified: 1 });
+    expect(signals).toHaveLength(38);
+  });
+
+  it('reports no acceptance or deletion rate for a refresh-only window', () => {
+    const report = buildGenerationV2Metrics({ runs: [], ideas: [], drafts: [], tweets: [], performance: [], now,
+      signals: [signal('archived', 'deleted_from_queue', now.toISOString(), { softArchive: true })] });
+    expect(report.sample.terminalQueueDecisions).toBe(0);
+    expect(report.quality).toMatchObject({ cleanAcceptance: null, userDeleteRate: null, editRate: null });
+    expect(report.quality.deleteReasons).toEqual({});
+  });
+
   it('computes clean acceptance from terminal content decisions and excludes technical delivery failures', () => {
     const run = {
       schemaVersion: 2,

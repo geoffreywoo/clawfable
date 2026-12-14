@@ -30,7 +30,7 @@ vi.mock('@/lib/twitter-client', () => ({
   decodeKeys: mocks.decodeKeys,
 }));
 
-import { refreshAgentTopicIntelligence } from '@/lib/topic-intelligence-refresh';
+import { refreshAgentTopicIntelligence, retainQualifiedTopicPackets } from '@/lib/topic-intelligence-refresh';
 
 const agent = {
   id: 'agent-1',
@@ -56,6 +56,39 @@ const topic = {
   timestamp: new Date().toISOString(),
   tweetCount: 2,
 };
+
+describe('topic packet retention', () => {
+  const now = Date.parse('2026-07-14T12:00:00Z');
+  const old = { ...topic, discoveryMethod: 'followed_network' as const, networkTopicId: 'network-example',
+    observedAt: new Date(now - 3_600_000).toISOString(), topicConfidence: .9 };
+  const incoming = { ...old, observedAt: new Date(now).toISOString() };
+
+  it('chooses the strongest current packet without assigning it a new observation clock', () => {
+    const weaker = { ...incoming, topicConfidence: .75, category: 'renamed', headline: 'weaker signal' };
+    const uncertain = { ...incoming, topicConfidence: .99, topicUncertainty: 'high' as const };
+    expect(retainQualifiedTopicPackets([old], [weaker, uncertain], now)).toEqual([old]);
+    expect(retainQualifiedTopicPackets([old], [weaker, incoming], now)).toEqual([incoming]);
+    expect(retainQualifiedTopicPackets([old], [weaker], now + 23 * 3_600_000)).toEqual([weaker]);
+  });
+
+  it('prevents a flood of weak new topics from crowding out better current packets', () => {
+    const weak = Array.from({ length: 20 }, (_, index) => ({
+      ...incoming, networkTopicId: 'new-' + index, category: 'subject ' + index, topicConfidence: .46,
+    }));
+    const result = retainQualifiedTopicPackets([old], weak, now);
+    expect(result).toHaveLength(20);
+    expect(result).toContain(old);
+  });
+
+  it('preserves distinct current publisher stories and rejects stale or future network observations', () => {
+    const publisher = { ...topic, discoveryMethod: 'publisher_feed' as const,
+      timestamp: new Date(now - 30 * 3_600_000).toISOString() };
+    const second = { ...publisher, headline: 'Another discovery in the same category' };
+    const stale = { ...incoming, observedAt: new Date(now - 24 * 3_600_000).toISOString() };
+    const future = { ...incoming, observedAt: new Date(now + 360_000).toISOString() };
+    expect(retainQualifiedTopicPackets([old], [stale, future, publisher, second], now)).toEqual([old, publisher, second]);
+  });
+});
 
 describe('automatic topic-intelligence refresh', () => {
   beforeEach(() => {

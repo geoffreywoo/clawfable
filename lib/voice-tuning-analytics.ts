@@ -1,4 +1,5 @@
 import type { LearningSignal, Tweet, TweetPerformance } from './types';
+import { isEditorialLearningSignal } from './learning-evidence';
 
 export type VoiceSentiment = 'positive' | 'neutral' | 'spicy' | 'negative';
 
@@ -166,6 +167,7 @@ function signalOutcomeBuckets(
   };
 
   for (const signal of signals) {
+    if (!isEditorialLearningSignal(signal)) continue;
     const tweet = (
       (signal.tweetId ? tweetById.get(String(signal.tweetId)) : null) ||
       (signal.xTweetId ? tweetByXId.get(String(signal.xTweetId)) : null)
@@ -180,7 +182,7 @@ function signalOutcomeBuckets(
     if (['approved_without_edit', 'edited_before_queue', 'edited_before_post'].includes(signal.signalType)) {
       bucket.approvals += 1;
     }
-    if (['deleted_from_queue', 'deleted_from_x', 'reply_rejected', 'x_post_rejected'].includes(signal.signalType)) {
+    if (['deleted_from_queue', 'deleted_from_x', 'reply_rejected'].includes(signal.signalType)) {
       bucket.rejections += 1;
     }
     if (['deleted_from_queue', 'deleted_from_x'].includes(signal.signalType)) {

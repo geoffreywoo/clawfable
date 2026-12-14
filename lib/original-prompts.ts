@@ -85,8 +85,10 @@ export function originalModelContext(context: OriginalEditorialContext, options:
     author: context.author, subject: context.subject, contentMode: context.contentMode,
     ...(context.premiseJudgePolicy === 'owner-briefs-1' ? { premiseJudgePolicy: context.premiseJudgePolicy } : {}),
     ...(context.ownerComparisons?.length ? {
-      ownerComparisons: context.ownerComparisons.map(({ topicA, topicB, premise, wording, reason }) =>
-        ({ topicA, topicB, premise, wording, reason })),
+      ownerComparisons: context.ownerComparisons.map(({ topicA, topicB, premise, wording, reason, chosenTraits }) =>
+        ({ topicA, topicB, premise, wording, reason, ...(chosenTraits?.length ? {
+          chosenTraits, use: 'Weak evidence only. Observed features of a chosen option are not owner explanations. Apply premise to ideas and wording to style. Never copy, treat as facts, or infer a permanent rule.',
+        } : {}) })),
     } : {}),
     forecastExpectations: context.forecastExpectations,
     ownerRestrictions: context.ownerRestrictions.map(rule => rule.text),

@@ -705,27 +705,45 @@ export async function refreshQueuedTweetsForCurrentQualityPolicy(
   };
 }
 
+// Virtual replacement uses the same posting gates as a real queued draft.
+// Ignore only the displaced draft. All other topics, evidence and holds apply.
+export async function replacementClearsPostingGates(agent: Agent, before: Tweet, replacement: Tweet): Promise<boolean> {
+  const context = await buildGenerationContext(agent, { negativeLimit: 10, directiveLimit: 10 });
+  const history = context.allTweets.filter(t => t.id !== before.id && t.id !== replacement.id);
+  const candidate: Tweet = { ...replacement, status: 'queued' };
+  const repetitionHistory = await liveRepetitionHistory(agent.id, history, [candidate]);
+  const projected = { ...context, allTweets: history, repetitionHistory };
+  const { valid } = await rescoreQueuedTweetsForCurrentPolicy(agent, [candidate], projected, { readOnly: true });
+  const prior = getCommittedTweetCopyMemoryV2(history, { limit: 50 });
+  const fuzzy = repetitionAwareFuzzyHistory(candidate, prior, repetitionHistory);
+  return valid.length === 1 && isAutopostableQueuedTweetForAgent(agent, candidate)
+    && !isNearDuplicate(candidate.content, fuzzy, 0.55).isDuplicate
+    && clearsQueuedPostPreflight(agent, candidate, prior, projected);
+}
+
 export interface QueueRegenerationResult {
+  regeneration?: import('./queue-regeneration').RegenerationBatch;
   archived: number;
   generatedNow: number;
   postsPerDay: number;
   minQueueSize: number;
 }
 
-/**
- * Operator-initiated hard queue refresh: archives every queued draft (with a
- * mild negative learning signal and full audit trail), optionally updates the
- * posting cadence, then starts a refill through the normal autopilot path so
- * fresh drafts are ranked by current rules. refillQueue generates at most 2
- * drafts per call by design; the 10-minute autopilot cron keeps refilling
- * until the queue reaches minQueueSize.
- */
+/** Durable originals compete for their existing slot. Legacy queues use the old refill path. */
 export async function regenerateAgentQueue(
   agent: Agent,
   options: { postsPerDay?: number } = {},
 ): Promise<QueueRegenerationResult> {
   const now = new Date().toISOString();
   const queued = await getQueuedTweets(agent.id);
+  if (String(agent.id) === '13') {
+    const { requestQueueRegeneration } = await import('./queue-regeneration');
+    const regeneration = queued.length ? await requestQueueRegeneration(agent) : undefined;
+    const settings = typeof options.postsPerDay === 'number' && Number.isFinite(options.postsPerDay)
+      ? await updateProtocolSettings(agent.id, { postsPerDay: clampPostsPerDay(options.postsPerDay) })
+      : await getProtocolSettings(agent.id);
+    return { archived: 0, generatedNow: 0, postsPerDay: settings.postsPerDay, minQueueSize: settings.minQueueSize, regeneration };
+  }
 
   await Promise.all(queued.map((tweet) => updateTweet(tweet.id, {
     status: 'quarantined',
@@ -742,8 +760,8 @@ export async function regenerateAgentQueue(
       tweetId: tweet.id,
       signalType: 'deleted_from_queue',
       surface: 'queue',
-      rewardDelta: -0.2,
-      reason: 'Archived in an operator-initiated full queue refresh; softer than a targeted per-draft deletion.',
+      rewardDelta: 0,
+      reason: 'Archived for a queue refresh without editorial rejection.',
       metadata: { softArchive: true },
     });
   }

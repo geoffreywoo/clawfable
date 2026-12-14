@@ -8,7 +8,7 @@ import type { PortfolioCompanyGenerationContext, VoiceCorpusAuthorshipProvenance
 import type { VerifiedEntityMention } from './entity-mentions';
 import { isGeoffreyVoiceProfile } from './account-taste';
 import { GEOFFREY_SUPPRESSED_AUTONOMOUS_COMPANIES, GEOFFREY_PREFERRED_AUTONOMOUS_COMPANIES } from './geoffrey-company-amplification';
-import type { EditorialComparisonGuidance } from './editorial-comparison';
+import { preferenceForBrief, type EditorialComparisonGuidance } from './editorial-preferences';
 import type { EditorialSteeringGuidance } from './editorial-steering';
 import type { ApprovedEditExample } from './learning-loop';
 import type { EditorialSpreadComparison } from './editorial-topic-learning';
@@ -336,14 +336,13 @@ export function buildOriginalEditorialContext(input: {
       context.acceptedEdits = next;
   }
   const topic = (input.editorialTopic || input.subject.subject).trim().toLowerCase();
-  // Use only the human explanation and labels for a topic in this pair. The draft text
-  // stays in the candidate store. These comparisons never become accepted edits or voice anchors.
-  const topicKey = (value: string) => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  // Keep the scope local to the brief, never borrowing details from the
+  // unchosen arm. No raw comparison enters voice anchors or supported facts.
   for (const row of input.ownerComparisons || []) {
     if ((context.ownerComparisons?.length || 0) >= 2) break;
-    if (!row.reason.trim() || row.reason.length > 280 || ![row.topicA, row.topicB].some(key => topicKey(key) === topicKey(topic))) continue;
-    const { id, topicA, topicB, premise, wording, reason } = row;
-    const next = [...context.ownerComparisons || [], { id, topicA, topicB, premise, wording, reason }];
+    const scoped = preferenceForBrief(row, topic, input.subject.subject);
+    if (!scoped) continue;
+    const next = [...context.ownerComparisons || [], scoped];
     if (modelCharacters({ ...context, ownerComparisons: next }) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
       context.ownerComparisons = next;
   }

@@ -1,5 +1,5 @@
 import { OUTCOME_CALIBRATOR_VERSION, type OutcomeCalibrator } from './outcome-calibrator';
-import { isOperationalLearningSignal, isUnverifiedRemovalSignal } from './learning-evidence';
+import { isEditorialLearningSignal, isOperationalLearningSignal } from './learning-evidence';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { normalizeSourceBrief } from './source-brief';
 import { normalizeCandidateDisposition } from './candidate-disposition';
@@ -950,6 +950,10 @@ export async function deleteAgent(id: string): Promise<void> {
   // Cascade: learning ledgers, voice coaching, and autopilot state
   await kvDel(KEYS.agentSignals(id));
   await kvDel(KEYS.agentAcceptedEdits(id));
+  for (const name of ['editorial-preferences-1','editorial-benchmark-1','queue-regeneration-1']) {
+    await kvDel(`agent:${id}:ai:${name}`);
+    await kvDel(`agent:${id}:ai:${name}:cas_revision`);
+  }
   await kvDel(`agent:${id}:ai:editorial-comparisons-1`);
   await kvDel(`agent:${id}:ai:editorial-comparisons-1:cas_revision`);
   await kvDel(KEYS.agentOutcomeEvents(id));
@@ -1237,6 +1241,77 @@ export async function getQueueVersion(agentId: string): Promise<number> {
   const parsed = typeof raw === 'string' ? Number(raw) : raw;
   return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : 0;
 }
+
+// Swap two persisted hashes and the queue position in one transaction. The
+// post lock spans the final preflight. The second fence catches concurrent edits.
+const REPLACE_QUEUE_SLOT = `
+local lock = redis.call("GET",KEYS[5])
+if not lock or cjson.decode(lock).owner ~= ARGV[1] then return 0 end
+if (redis.call("GET",KEYS[4]) or "0") ~= ARGV[2] then return 0 end
+local function matches(k, expected, status)
+  if redis.call("HGET",k,"status") ~= status then return false end
+  for name,val in pairs(expected) do
+    if redis.call("HGET",k,name) ~= val then return false end
+  end
+  for _,name in ipairs({"xTweetId","postedAt","quarantinedAt","scheduledAt"}) do
+    local val = redis.call("HGET",k,name)
+    if val and val ~= "" and val ~= "null" then return false end
+  end
+  return true
+end
+local before = cjson.decode(ARGV[3])
+local after = cjson.decode(ARGV[4])
+if not matches(KEYS[1],before,"queued") or not matches(KEYS[2],after,"draft") then return 0 end
+local index = -1
+for i,id in ipairs(redis.call("LRANGE",KEYS[3],0,-1)) do
+  if id == after.id then return 0 end
+  if id == before.id then
+    if index >= 0 then return 0 end
+    index = i - 1
+  end
+end
+if index < 0 then return 0 end
+redis.call("LSET",KEYS[3],index,after.id)
+redis.call("HSET",KEYS[1],"status","quarantined","preQuarantineStatus","queued","quarantinedAt",ARGV[5],"quarantineReason",ARGV[6])
+redis.call("HSET",KEYS[2],"status","queued","approvedAt",ARGV[5])
+redis.call("INCR",KEYS[4])
+return 1
+`;
+
+export async function replaceQueueSlot(before: Tweet, after: Tweet, owner: string, version: number, reason: string): Promise<boolean> {
+  const id = before.agentId;
+  if (!Number.isSafeInteger(version) || version < 0 || version >= Number.MAX_SAFE_INTEGER) return false;
+  if (after.agentId !== id || before.id === after.id || !owner || !before.draftCandidateId || !after.draftCandidateId
+      || !before.generationRunId || !after.generationRunId) return false;
+  const keys = [KEYS.tweet(before.id), KEYS.tweet(after.id), KEYS.agentQueue(id), KEYS.agentQueueVersion(id), KEYS.agentAutopilotLock(id)];
+  const bind = (t: Tweet) => ({ id: String(t.id), agentId: String(t.agentId), content: t.content, type: 'original',
+    draftCandidateId: t.draftCandidateId!, generationRunId: t.generationRunId! });
+  const now = new Date().toISOString();
+  const client = await getKvClient();
+  try {
+    if (client) return Number(await client.eval(REPLACE_QUEUE_SLOT, keys,
+      [owner, String(version), JSON.stringify(bind(before)), JSON.stringify(bind(after)), now, reason])) === 1;
+    // In-memory fallback has no awaits between the fence and the write.
+    const [oldKey, newKey, queueKey, versionKey, lockKey] = keys;
+    if (isMemExpired(lockKey) || (memStore.get(lockKey) as AutopilotLock)?.owner !== owner
+      || String(memStore.get(versionKey) ?? '0') !== String(version)) return false;
+    const rows = (memStore.get(queueKey) || []) as string[];
+    const matches = (current: Tweet, expected: Tweet, status: string) => current?.status === status &&
+      !current.xTweetId && !current.postedAt && !current.scheduledAt && !current.quarantinedAt &&
+      Object.entries(bind(expected)).every(([field, value]) => current[field] === value);
+    const oldRow = memStore.get(oldKey) as Tweet, newRow = memStore.get(newKey) as Tweet;
+    if (!matches(oldRow, before, 'queued') || !matches(newRow, after, 'draft')
+      || rows.filter(t => t === before.id).length !== 1 || rows.includes(after.id)) return false;
+    memStore.set(oldKey, { ...oldRow, status: 'quarantined', preQuarantineStatus: 'queued', quarantinedAt: now, quarantineReason: reason });
+    memStore.set(newKey, { ...newRow, status: 'queued', approvedAt: now });
+    memStore.set(queueKey, rows.map(t => t === before.id ? after.id : t));
+    memStore.set(versionKey, version + 1);
+    return true;
+  } finally {
+    keys.forEach(invalidateAllNamespaces);
+  }
+}
+
 
 export async function getQueuedTweets(agentId: string): Promise<Tweet[]> {
   const ids = await kvLrange(KEYS.agentQueue(agentId), 0, -1);
@@ -2208,7 +2283,7 @@ export async function createDraftExperiment(
 
 export async function getDraftExperiment(id: string): Promise<DraftExperiment | null> {
   const experiment = await kvHgetall<DraftExperiment>(KEYS.draftExperiment(String(id)));
-  return experiment ? normalizeDraftExperiment(experiment) : null;
+  return experiment ? readRewardProjection(experiment).experiment : null;
 }
 
 async function getDraftExperiments(agentId: string, limit = 100): Promise<DraftExperiment[]> {
@@ -2230,8 +2305,7 @@ export async function updateDraftExperiment(
 }
 
 function rewardEligibleSignal(signal: LearningSignal): boolean {
-  return Number.isFinite(signal.rewardDelta)
-    && !(signal.signalType === 'deleted_from_x' && signal.inferred === true && signal.metadata?.verifiedRemoval !== true);
+  return Number.isFinite(signal.rewardDelta) && isEditorialLearningSignal(signal);
 }
 
 function experimentStatusFromSignal(signal: LearningSignal): DraftExperiment['status'] | undefined {
@@ -2283,6 +2357,48 @@ function signalRewardUpdates(existing: DraftExperiment, signals: LearningSignal[
   };
 }
 
+/** Read old projections without turning a queue refresh into a lasting rejection.
+ * Older compact receipts dropped the softArchive flag. Prefer a matching raw
+ * event. Outside the bounded ledger, only recognize the exact system receipt. */
+function readRewardProjection(raw: DraftExperiment, canonical: LearningSignal[] = []) {
+  const existing = normalizeDraftExperiment(raw);
+  const saved = (raw as DraftExperiment & { _rewardSignals?: string | LearningSignal[] })._rewardSignals;
+  const receipts: LearningSignal[] | undefined = typeof saved === 'string' ? JSON.parse(saved) : saved;
+  const restored = receipts?.map(row => {
+    const full = canonical.find(s => s.id === row.id && s.createdAt === row.createdAt && s.storageRevision === row.storageRevision);
+    if (full) return full;
+    if (row.signalType === 'deleted_from_queue' && row.rewardDelta === -0.2
+      && row.reason === 'Archived in an operator-initiated full queue refresh; softer than a targeted per-draft deletion.') {
+      return { ...row, metadata: { ...row.metadata, softArchive: true } };
+    }
+    return row;
+  });
+  const ignored = [...(restored || []), ...canonical].filter(row => !isEditorialLearningSignal(row));
+  if (!ignored.length) return { experiment: existing, receipts: restored };
+  const invalidTerminal = ['rejected', 'deleted'].includes(existing.status) && ignored.some(row =>
+    experimentStatusFromSignal(row) === existing.status
+    && (!existing.completedAt || existing.completedAt === row.createdAt)
+    && (!existing.lastSignalType || existing.lastSignalType === row.signalType));
+  const notes = new Set(ignored.flatMap(row => [row.reason, row.metadata?.preferenceHint]));
+  const base: DraftExperiment = {
+    ...existing,
+    ...(invalidTerminal ? {
+      status: existing.finalReward !== null ? 'measured' : existing.xTweetId ? 'posted' : 'generated',
+      completedAt: null, lastSignalType: null,
+    } : {}),
+    outcomeNotes: (existing.outcomeNotes || []).filter(note => !notes.has(note)),
+  };
+  const eligible = normalizeRewardSignals([...(restored || []), ...canonical]);
+  const updated = signalRewardUpdates(base, eligible);
+  const keepTerminal = !invalidTerminal && ['rejected', 'deleted'].includes(existing.status);
+  return {
+    experiment: { ...base, ...updated,
+      ...(keepTerminal ? { status: existing.status, completedAt: existing.completedAt, lastSignalType: existing.lastSignalType } : {}),
+      _rewardSignals: JSON.stringify(eligible) },
+    receipts: eligible,
+  };
+}
+
 async function updateDraftExperimentFromSignal(
   agentId: string,
   signal: LearningSignal,
@@ -2294,9 +2410,7 @@ async function updateDraftExperimentFromSignal(
   const updatedAt = new Date().toISOString();
   await mutateStoredValue<Record<string, unknown>, void>(KEYS.draftExperiment(tweet.draftExperimentId), (raw) => {
     if (!raw) return { value: {}, result: undefined, skip: true };
-    const existing = normalizeDraftExperiment(raw as unknown as DraftExperiment);
-    const storedSignals = typeof raw._rewardSignals === 'string'
-      ? JSON.parse(raw._rewardSignals) as LearningSignal[] : raw._rewardSignals as LearningSignal[] | undefined;
+    const { experiment: existing, receipts: storedSignals } = readRewardProjection(raw as unknown as DraftExperiment, seeds);
     const signals = normalizeRewardSignals([...(storedSignals || seeds), signal]);
     const updated = normalizeDraftExperiment({
       ...existing, ...signalRewardUpdates(existing, signals), tweetId: tweet.id,
@@ -2319,7 +2433,7 @@ async function updateDraftExperimentFromPerformance(agentId: string, entry: Twee
     if (!raw || (typeof raw._performanceCheckedAt === 'string' && raw._performanceCheckedAt >= entry.checkedAt)) {
       return { value: raw || {}, result: undefined, skip: true };
     }
-    const experiment = normalizeDraftExperiment(raw as unknown as DraftExperiment);
+    const { experiment } = readRewardProjection(raw as unknown as DraftExperiment);
     const terminal = experiment.status === 'deleted' || experiment.status === 'rejected';
     const updated = normalizeDraftExperiment({
       ...experiment, xTweetId: entry.xTweetId || experiment.xTweetId,
@@ -2361,18 +2475,13 @@ export async function replayDerivedExperimentRewards(agentId: string): Promise<{
     )).sort((left, right) => right.checkedAt.localeCompare(left.checkedAt))[0];
     await mutateStoredValue<Record<string, unknown>, void>(KEYS.draftExperiment(experiment.id), (raw) => {
       if (!raw) return { value: {}, result: undefined, skip: true };
-      const existing = normalizeDraftExperiment(raw as unknown as DraftExperiment);
-      const storedSignals = typeof raw._rewardSignals === 'string'
-        ? JSON.parse(raw._rewardSignals) as LearningSignal[] : raw._rewardSignals as LearningSignal[] | undefined;
+      const { experiment: existing, receipts: storedSignals } = readRewardProjection(raw as unknown as DraftExperiment, relatedSignals);
       // Preserve live evidence arriving while replay was reading its inputs.
       const retained = normalizeRewardSignals([...relatedSignals, ...(storedSignals || []).filter((entry) => (
         Number(entry.storageRevision || 0) > snapshotSignalRevision
         || (!entry.storageRevision && entry.createdAt >= replayStartedAt)
       ))]);
-      const hasUnverifiedRemoval = relatedSignals.some((entry) => entry.signalType === 'deleted_from_x' && !rewardEligibleSignal(entry));
-      const hasVerifiedRemoval = retained.some((entry) => entry.signalType === 'deleted_from_x');
-      const preserveTerminal = ['rejected', 'deleted'].includes(existing.status)
-        && !(existing.status === 'deleted' && hasUnverifiedRemoval && !hasVerifiedRemoval);
+      const preserveTerminal = ['rejected', 'deleted'].includes(existing.status);
       const newerLiveMeasurement = Boolean(raw._performanceCheckedAt)
         && raw._performanceCheckedAt !== (experiment as unknown as Record<string, unknown>)._performanceCheckedAt;
       const rewards = mature ? mature.actionRewards || computeActionRewards(mature) : null;
@@ -3226,7 +3335,12 @@ function isAcceptedEdit(signal: LearningSignal): boolean {
 
 function revokesEdit(signal: LearningSignal): boolean {
   return !!signal.tweetId && ['deleted_from_queue', 'deleted_from_x', 'taste_less_like_this'].includes(signal.signalType)
-    && !isUnverifiedRemovalSignal(signal) && !isOperationalLearningSignal(signal);
+    && isEditorialLearningSignal(signal);
+}
+
+// A later refresh cannot replace a targeted deletion or its outcome receipt.
+function isQueueHousekeeping(signal: LearningSignal): boolean {
+  return signal.signalType === 'deleted_from_queue' && isOperationalLearningSignal(signal);
 }
 
 function boundedEditArchive(edits: LearningSignal[]): LearningSignal[] {
@@ -3270,6 +3384,7 @@ export async function addLearningSignal(
     createdAt,
     ...signal,
   };
+  if (isQueueHousekeeping(full)) full.id += ':operational';
 
   await retainAcceptedEdits(agentId, full);
   const ninetyDaysAgo = Date.now() - 90 * 24 * 60 * 60 * 1000;
@@ -3278,7 +3393,8 @@ export async function addLearningSignal(
     const pruned = existing.filter((entry) => new Date(entry.createdAt).getTime() > ninetyDaysAgo);
     const replacesPrior = UNIQUE_SIGNAL_TYPES.has(full.signalType) && Boolean(full.tweetId);
     const isSameSignal = (entry: LearningSignal) => entry.id === full.id
-      || (replacesPrior && entry.signalType === full.signalType && entry.tweetId === full.tweetId);
+      || (replacesPrior && entry.signalType === full.signalType && entry.tweetId === full.tweetId
+        && isQueueHousekeeping(entry) === isQueueHousekeeping(full));
     const newer = pruned.find((entry) => isSameSignal(entry) && entry.createdAt > full.createdAt);
     if (newer) return { value: existing, result: newer, skip: true };
     const sameOperation = pruned.find((entry) => entry.id === full.id

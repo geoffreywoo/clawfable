@@ -9,6 +9,7 @@ import {
 } from './kv-storage';
 import { discoverCurrentTrends, type TrendingTopic } from './trending';
 import { decodeKeys } from './twitter-client';
+import { NETWORK_TOPIC_RETENTION_CONFIDENCE } from './network-topic-intelligence';
 
 export interface AgentTopicIntelligenceRefresh {
   topics: TrendingTopic[];
@@ -21,17 +22,42 @@ export interface AgentTopicIntelligenceRefresh {
   error: unknown | null;
 }
 
+function observedTime(topic: TrendingTopic): number {
+  return Date.parse(topic.observedAt || topic.timestamp);
+}
+
+function currentObservation(topic: TrendingTopic, now: number): boolean {
+  const observed = observedTime(topic);
+  return Number.isFinite(observed) && observed <= now + 300_000 && now - observed < 24 * 3600_000;
+}
+
 export function retainQualifiedTopicPackets(previous: TrendingTopic[], fresh: TrendingTopic[], now = Date.now()): TrendingTopic[] {
-  const current = (topic: TrendingTopic) => {
-    const observed = Date.parse(topic.observedAt || topic.timestamp || '');
-    return Number.isFinite(observed) && observed <= now + 300_000 && now-observed < 24*3600_000;
-  };
-  const qualified = (topic: TrendingTopic) => (topic.topicConfidence || 0) >= .65;
-  const key = (topic: TrendingTopic) => topic.category.trim().toLowerCase();
-  const incoming = fresh.filter(topic=>topic.discoveryMethod !== 'followed_network' || current(topic));
-  const retained = previous.filter(topic=>current(topic) && qualified(topic)
-    && !incoming.some(next=>key(next)===key(topic) && qualified(next)));
-  return [...retained,...incoming.filter(topic=>!retained.some(old=>key(old)===key(topic)))].slice(0,20);
+  const networkPacket = (topic: TrendingTopic) => topic.discoveryMethod === 'followed_network'
+    || (!topic.discoveryMethod && Boolean(topic.networkTopicId || topic.topicConfidence != null));
+  const qualified = (topic: TrendingTopic) => (topic.topicConfidence || 0) >= NETWORK_TOPIC_RETENTION_CONFIDENCE
+    && topic.topicUncertainty !== 'high';
+  // Publisher feeds already apply their own freshness and deduplication rules.
+  // A shared category is not evidence that two publisher stories are identical.
+  const publishers = fresh.filter((topic) => !networkPacket(topic));
+  const incoming = fresh.filter((topic) => networkPacket(topic) && currentObservation(topic, now));
+  const retained = previous.filter((topic) => networkPacket(topic) && currentObservation(topic, now) && qualified(topic));
+  const candidates = [...incoming, ...retained].sort((a, b) =>
+    Number(qualified(b)) - Number(qualified(a))
+    || (b.topicConfidence || 0) - (a.topicConfidence || 0)
+    || observedTime(b) - observedTime(a));
+
+  // Keep the whole winning observation, including its original freshness clock.
+  // A renamed subject can still carry the same stable network identifier.
+  const labels = new Set<string>();
+  const ids = new Set<string>();
+  const winners = candidates.filter((topic) => {
+    const label = topic.category.trim().toLowerCase();
+    if (labels.has(label) || (topic.networkTopicId && ids.has(topic.networkTopicId))) return false;
+    labels.add(label);
+    if (topic.networkTopicId) ids.add(topic.networkTopicId);
+    return true;
+  });
+  return [...winners.filter(qualified), ...publishers, ...winners.filter((topic) => !qualified(topic))].slice(0, 20);
 }
 
 function hasConnection(agent: Agent): boolean {
@@ -57,7 +83,7 @@ export async function refreshAgentTopicIntelligence(
   const cachedTopics = Array.isArray(snapshot?.data) ? snapshot.data as TrendingTopic[] : [];
   if (!options.force && snapshot?.isFresh) {
     return {
-      topics: cachedTopics,
+      topics: retainQualifiedTopicPackets([], cachedTopics),
       attempted: false,
       refreshed: false,
       busy: false,

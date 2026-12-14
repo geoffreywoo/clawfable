@@ -1984,3 +1984,78 @@ it('reserves the consequence bonus for a decision with an object or a concrete d
   expect(ranked.find(row => row.id === '0')!.premiseRanking.consequence).toBeCloseTo(.52);
   expect(ranked.find(row => row.id === '1')!.premiseRanking.consequence).toBeCloseTo(.87);
 });
+
+it('compares a pinned incumbent in an isolated durable job and atomically promotes a clear winner', async () => {
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  vi.stubEnv('OPENAI_API_KEY', 'offline-openai');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'offline-fable');
+  vi.stubEnv('GEMINI_API_KEY', 'offline-carbon');
+  const input = await setup('13');
+  const agent = { id: '13', handle: 'geoffwoo' } as any;
+  const { createTweetFromGeneratedCandidate } = await import('@/lib/tweet-persistence');
+  const { requestQueueRegeneration, advanceQueueRegeneration } = await import('@/lib/queue-regeneration');
+  const gate = await import('@/lib/automation-entitlement');
+  const context = await import('@/lib/generation-context');
+  const spies = [
+    vi.spyOn(gate, 'assertAgentAutomationEntitlement').mockResolvedValue(input.entitlement!),
+    vi.spyOn(storageStore, 'getProtocolSettings').mockResolvedValue({ durableGenerationEnabled: true } as any),
+    vi.spyOn(storageStore, 'getAnalysis').mockResolvedValue(input.analysis),
+    vi.spyOn(context, 'buildGenerationContext').mockImplementation(async () => ({ ...input, allTweets: await storageStore.getTweets('13') } as any)),
+  ];
+  const normal = harness.generate.getMockImplementation()!;
+  let rewrite = false;
+  let before = '';
+  let ballot: any;
+  harness.generate.mockImplementation(async (options: GenerateTextOptions) => {
+    const target = options.modelChain?.[0] || { provider: 'openai', model: 'gpt-6-astra' };
+    const payload = JSON.parse(options.prompt);
+    if (options.task === 'idea_judgment') {
+      return { ...target, text: JSON.stringify({ scores: payload.premises.map((p: any) => ({id:p.id, score:.8})) }) };
+    }
+    if (options.task === 'copy_judgment' && payload.A) {
+      ballot = payload;
+      return { ...target, text: JSON.stringify({ winner: payload.A === before ? 'B' : 'A', sameSubject:true, reason:'Sharper, specific detail.' }) };
+    }
+    const response = await normal(options);
+    if (options.task === 'tweet_writing') {
+      const parsed = JSON.parse(response.text);
+      const phrases = rewrite
+        ? ['my dinner party guest list is whoever helped cook.', 'if you chopped the onions you get the good chair.', 'pasta for whoever brought a bottle.']
+        : ['the best dinner is an empty calendar.', 'i want a night with no invitations.', 'a reservation for nobody sounds great.'];
+      parsed.drafts.forEach((draft: any, i: number) => { draft.content = phrases[i]; });
+      return { ...response, ...target, text: JSON.stringify(parsed) };
+    }
+    return { ...response, ...target };
+  });
+  try {
+    const [winner] = await generateOriginalProduction(input);
+    expect(winner).toBeDefined();
+    const original = await createTweetFromGeneratedCandidate('13', winner, { status: 'queued' });
+    const scheduler = await getGenerationJob('13');
+    before = original.content;
+    input.recentPosts = [before];
+    rewrite = true;
+    const start = await requestQueueRegeneration(agent, original.id);
+    expect(start.entries[0].state).toBe('pending');
+    expect((await requestQueueRegeneration(agent, original.id)).id).toBe(start.id);
+    expect((await storageStore.getTweet(original.id))?.status).toBe('queued');
+    const requests = harness.briefRequests.length;
+    const result = await advanceQueueRegeneration(agent);
+    expect(result?.entries[0]).toMatchObject({ state: 'replaced', before, reason:'Sharper, specific detail.' });
+    expect([ballot.A,ballot.B]).toContain(before);
+    expect(JSON.stringify(ballot)).not.toContain(original.draftCandidateId!);
+    expect(harness.briefRequests.length).toBe(requests);
+    expect(harness.normalizationCalls.at(-1).recentPosts).not.toContain(before);
+    expect(await getGenerationJob('13')).toEqual(scheduler);
+    const replacement = await storageStore.getTweet(result!.entries[0].replacementId!);
+    expect(replacement).toMatchObject({ status: 'queued', parentTweetId: original.id, parentDraftCandidateId: original.draftCandidateId });
+    expect(getGeneratedPublishIssue(replacement!, { agentId: '13', accountHandle: 'geoffwoo' })).toBeNull();
+    expect(await storageStore.getTweet(original.id)).toMatchObject({status: 'quarantined'});
+    const calls = harness.generate.mock.calls.length;
+    expect(await advanceQueueRegeneration(agent)).toEqual(result);
+    expect(harness.generate).toHaveBeenCalledTimes(calls);
+  } finally {
+    spies.forEach(spy => spy.mockRestore());
+    vi.unstubAllEnvs();
+  }
+});
