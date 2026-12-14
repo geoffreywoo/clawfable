@@ -255,14 +255,40 @@ function storyPhrases(content: string): string[] {
   return phrases;
 }
 
+type StorySource = Pick<StoryCopy, 'storyClusterId' | 'networkTopicId'>;
+type PriorStory = StorySource & { status: TweetStatus; postedAt?: string | null; xTweetId?: string | null };
+
+// buildTopicId hashes the full headline after the entity slug. Two headlines
+// can therefore identify the same release. Only collapse slugs with a specific
+// major/minor version, never all news about the same company.
+function versionedNetworkEntity(id?: string | null): string | undefined {
+  return id?.match(/^network-([a-z][a-z0-9-]*?-\d{1,2}-\d{1,2}(?:-[a-z0-9]+)*)-[a-z0-9]{1,6}$/)?.[1];
+}
+
+export function sameOriginalSource(candidate: StorySource, prior: StorySource): boolean {
+  if (candidate.storyClusterId && prior.storyClusterId) return candidate.storyClusterId === prior.storyClusterId;
+  if (!candidate.networkTopicId || !prior.networkTopicId) return false;
+  if (candidate.networkTopicId === prior.networkTopicId) return true;
+  const entity = versionedNetworkEntity(candidate.networkTopicId);
+  return !!entity && entity === versionedNetworkEntity(prior.networkTopicId);
+}
+
+function activeStory(prior: PriorStory, now: number): boolean {
+  return prior.status === 'queued' || !!prior.xTweetId && date(prior.postedAt) <= now
+    && date(prior.postedAt) >= now - RECENT_STORY_MS;
+}
+
+export function matchesRecentOriginalSource(candidate: StorySource, history: Tweet[], now: number): boolean {
+  return history.some(prior => prior.type === 'original' && !prior.quarantinedAt
+    && activeStory(prior, now) && sameOriginalSource(candidate, prior));
+}
+
 function recentStoryMatch(candidate: StoryCopy, now: number) {
   const phrases = new Set(storyPhrases(candidate.content));
-  return (prior: StoryCopy & { status: TweetStatus; postedAt?: string | null; xTweetId?: string | null }) => {
-    if (prior.status !== 'queued' && !(prior.xTweetId && date(prior.postedAt) <= now
-      && date(prior.postedAt) >= now - RECENT_STORY_MS)) return false;
-    // A specific research story outranks a broader network label.
-    if (candidate.storyClusterId && prior.storyClusterId) return candidate.storyClusterId === prior.storyClusterId;
-    if (candidate.networkTopicId && candidate.networkTopicId === prior.networkTopicId) return true;
+  return (prior: StoryCopy & PriorStory) => {
+    if (!activeStory(prior, now)) return false;
+    if (sameOriginalSource(candidate, prior)) return true;
+    if (candidate.storyClusterId && prior.storyClusterId) return false;
     return phrases.size > 0 && storyPhrases(prior.content).some(phrase => phrases.has(phrase));
   };
 }

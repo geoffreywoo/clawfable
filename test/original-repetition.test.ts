@@ -152,6 +152,25 @@ describe('recent story spacing', () => {
     expect(assessOriginalRepetition({ context: context([prior]), content, storyClusterId: candidate.storyClusterId,
       networkTopicId: candidate.networkTopicId, assessment }).issue).toBeNull();
   });
+
+  it.each([
+    { scenario: 'second label for the same release', from: 'network-gpt-6-3-astra-154nsf', to: 'network-gpt-6-3-astra-bmubel', blocked: true },
+    { scenario: 'new release', from: 'network-gpt-6-3-astra-154nsf', to: 'network-gpt-6-4-astra-bmubel', blocked: false },
+    { scenario: 'same vendor only', from: 'network-anthropic-154nsf', to: 'network-anthropic-bmubel', blocked: false },
+    { scenario: 'distinct stories', from: 'network-gpt-6-3-astra-154nsf', to: 'network-gpt-6-3-astra-bmubel', blocked: false,
+      priorStory: 'workflow-evals', nextStory: 'lab-contract' },
+  ])('checks versioned network aliases at assessment and dispatch for $scenario', ({ from, to, blocked, priorStory, nextStory }) => {
+    const prior = tweet('13009', 0.4, { networkTopicId: from, storyClusterId: priorStory,
+      content: 'if you need a quarter to change the workflow, you failed the ai eval' });
+    const candidate = approved('next', 'the first lab willing to insure its own mistakes gets the contract.', {
+      networkTopicId: to, storyClusterId: nextStory,
+    });
+    const decision = assessOriginalRepetition({ context: context([prior]), assessment,
+      content: candidate.content, networkTopicId: to, storyClusterId: nextStory });
+    expect(decision.proof?.assessment.verdict).toBe('fresh');
+    expect(decision.issue).toEqual(blocked ? expect.stringContaining('already queued or was covered') : null);
+    expect(getOriginalRepetitionPublishIssue(candidate, [prior], NOW)).toEqual(blocked ? expect.stringContaining('13009') : null);
+  });
 });
 
 describe('recent published comparison coverage', () => {

@@ -2862,6 +2862,40 @@ describe('Tweet Generation V2', () => {
     expect(writingPrompt.verifiedEntityMentionPolicy.instruction).toContain('Never begin the post with @');
   });
 
+  it('rotates past a re-labelled versioned network release while preserving a different release', () => {
+    const prior = {
+      id: '13009', type: 'original', status: 'posted', xTweetId: 'x-13009', topic: 'GPT-6.3 Astra and capabilities',
+      networkTopicId: 'network-gpt-6-3-astra-154nsf', postedAt: '2026-12-13T18:10:47.044Z',
+      createdAt: '2026-12-13T18:00:00.000Z', content: 'if you need a quarter to change the workflow, you failed the ai eval',
+    } as Tweet;
+    const signal = (id: number, networkTopicId: string, category: string, model: string) => ({
+      id, networkTopicId, headline: category, category, source: '@network', relevanceScore: 92,
+      timestamp: '2026-12-13T20:00:00.000Z', tweetCount: 2, sourceType: 'x' as const, sourceCount: 2,
+      discoveryMethod: 'followed_network' as const, networkMomentumScore: 0.86, operatorEngagementScore: 0.94,
+      topicConfidence: 0.9, topicUncertainty: 'low' as const, semanticDomain: 'ai_compute' as const,
+      entities: [model, 'OpenAI'], isPrimarySource: false,
+      topTweet: { id: networkTopicId + '-post', text: category, likes: 900, author: 'builder' },
+    });
+    const original = signal(3, prior.networkTopicId!, 'OpenAI workflow evaluations', 'GPT-6.3 Astra');
+    const alias = signal(1, 'network-gpt-6-3-astra-bmubel', 'OpenAI enterprise pricing', 'GPT-6.3 Astra');
+    const next = signal(2, 'network-gpt-6-4-astra-a3j28n', 'OpenAI research agents', 'GPT-6.4 Astra');
+    const plan = (allTweets: Tweet[], trending: Array<typeof alias>) => buildGenerationBriefsV2({
+      agentId: '13', count: 2, durable: true, stories: [], documents: [], allTweets, trending,
+      voiceProfile: { ...voiceProfile, summary: voiceProfile.summary + ' Account topic policy for @geoffwoo.' },
+      analysis: { engagementPatterns: { topTopics: ['AI', 'startups', 'markets'] } } as any,
+      learnings: null, style: { autonomyMode: 'balanced', trendMixTarget: 25, trendTolerance: 'moderate',
+        exploration: { underusedTopics: [] } } as any,
+      now: new Date('2026-12-13T21:00:00.000Z'),
+    }).map(brief => brief.networkTopicId);
+    expect(plan([], [original])).toContain(original.networkTopicId);
+    expect(plan([], [alias])).toContain(alias.networkTopicId);
+    expect(plan([], [original, alias]).filter(id => id?.startsWith('network-gpt-6-3-astra-'))).toHaveLength(1);
+    expect(plan([prior], [alias])).not.toContain(alias.networkTopicId);
+    expect(plan([{ ...prior, status: 'queued', postedAt: null, xTweetId: null }], [alias])).not.toContain(alias.networkTopicId);
+    expect(plan([{ ...prior, postedAt: '2026-12-10T18:10:47.044Z' }], [alias])).toContain(alias.networkTopicId);
+    expect(plan([prior], [next])).toContain(next.networkTopicId);
+  });
+
   it('treats a named IPO timing comparison as a complete direct-prediction brief', () => {
     const input = {
       count: 2,

@@ -9,7 +9,7 @@ import { ORIGINAL_PROMPT_VERSION, originalModelContext, originalTakeMode } from 
 import { authoredVoiceInstruction } from './authored-voice-policy';
 import { assessSourceCopy, bindSourceCopyAssessment, SOURCE_COPY_ASSESSMENT_VERSION, SOURCE_COPY_JUDGMENT_SCHEMA, SOURCE_COPY_JUDGE_GUIDANCE, type SourceCopyAssessment } from './source-copy-assessment';
 import { createOriginalAssessmentReceipt, getOriginalAssessmentReceiptIssue } from './original-assessment-receipt';
-import { buildOriginalRepetitionContext, assessOriginalRepetition, compactOriginalRepetitionContext, matchesOriginalCopy, matchesRecentOriginalStory, isProactiveReturnWinner, hasRequiredReturnProof, parseOriginalRepetitionAssessment, type OriginalRepetitionComparator, type OriginalRepetitionContext } from './original-repetition';
+import { buildOriginalRepetitionContext, assessOriginalRepetition, compactOriginalRepetitionContext, matchesOriginalCopy, matchesRecentOriginalStory, matchesRecentOriginalSource, sameOriginalSource, isProactiveReturnWinner, hasRequiredReturnProof, parseOriginalRepetitionAssessment, type OriginalRepetitionComparator, type OriginalRepetitionContext } from './original-repetition';
 import { finalCopyRejectionCodes } from './final-copy-policy';
 import { originalModelRequestKey, runOriginalModelStage } from './original-model-stage';
 import { EDITORIAL_PRINCIPLES as DURABLE_EDITORIAL_CONTRACT, editorialAssessmentRequest, EDITORIAL_ASSESSMENT_SCHEMA, parseEditorialAssessment, candidateEditorialDecision, editorialHash, type EditorialAssessment } from './editorial-contract';
@@ -2571,6 +2571,9 @@ export function buildGenerationBriefsV2({
     if (durable) {
       const linked = storyCandidates.find(story => story.sourceDocumentIds.some(id =>
         documents.some(document => document.id === id && document.metadata.trendTopicId === signal.id)));
+      const source = { networkTopicId: signal.id, storyClusterId: linked?.id };
+      if (briefs.some(brief => sameOriginalSource(source, brief))
+        || matchesRecentOriginalSource(source, committedTweets, now.getTime())) continue;
       if (linked) {
         appendStory(linked, signal.id);
         continue;
