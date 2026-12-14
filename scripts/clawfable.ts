@@ -169,6 +169,8 @@ export function getCliHelpText(): string {
     '  directives list [--all]',
     '  directives retire (--id <id1[,id2]> | --all-active) --reason "..." [--no-purge-legacy]',
     '  rules audit [--job-id id]',
+    '  compare next [--job-id id]',
+    '  compare vote --id pairId --premise A|B|neither --wording A|B|neither [--reason "..."]',
     '  steer list',
     '  steer add --kind topic|take|copy --scope one_off|standing --instruction "..." [--topic "..."] [--idea-id id] [--draft-id id] [--expires-at ISO] [--request-id id]',
     '  steer revoke --id recordId [--request-id id]',
@@ -448,6 +450,21 @@ export function parseCliArgs(argv: string[], cwd = process.cwd()): ParsedCliComm
         ...(single('job-id') ? { jobId: single('job-id') } : {}),
       },
     };
+  }
+
+  if (group === 'compare' && sub === 'next') {
+    validateCommand(2, ['job-id']);
+    const jobId = single('job-id');
+    return { globals, action: 'compare.next', displayKind: 'compare.next', params: jobId === undefined ? {} : { jobId } };
+  }
+  if (group === 'compare' && sub === 'vote') {
+    validateCommand(2, ['id', 'premise', 'wording', 'reason']);
+    const id = single('id'), premise = single('premise'), wording = single('wording'), reason = single('reason');
+    if (!id || ![premise, wording].every(label => ['A', 'B', 'neither'].includes(label || ''))) {
+      throw new Error('compare vote requires --id and separate --premise and --wording choices (A, B or neither).');
+    }
+    return { globals, action: 'compare.vote', displayKind: 'compare.vote',
+      params: { id, premise, wording, ...(reason !== undefined ? { reason } : {}) } };
   }
 
   if (group === 'steer') {

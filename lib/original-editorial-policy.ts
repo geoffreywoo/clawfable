@@ -2,6 +2,8 @@ import { isPrescriptiveDraft } from './shape-signature';
 import { candidateEditorialDecision, deterministicEditorialBlockers, editorialHash, parseEditorialAssessment, type EditorialAssessment, type EditorialHardBlocker } from './editorial-contract';
 import { isValidOriginalRepetitionProof, type OriginalRepetitionProof } from './original-repetition';
 
+// Invalidate derived selections on deployment while retaining raw paid stages.
+export const ORIGINAL_PRODUCTION_VERSION = 'simple-original-5';
 export const ORIGINAL_EDITORIAL_POLICY_VERSION = 'original-editorial-policy-3';
 export const ORIGINAL_EDITORIAL_CRITIC_VERSION = 'original-editorial-critic-3';
 /** Provisional product cutoff, not an owner-calibrated probability. */
@@ -14,7 +16,7 @@ export function breakoutTakeRankScore(
   diagnosticCodes: string[] = [],
 ): number {
   const { voice, substance, interest, originality, conviction, shapeNovelty } = assessment.dimensions;
-  if (voice.score < .78 || substance.score < .72) return -Infinity;
+  if (voice.score < .78 || substance.score < .72 || interest.score < .60 || originality.score < .55) return -Infinity;
   const hedgePenalty = isPrescriptiveDraft(content) ? .15 : 0;
   const shapePenalty = diagnosticCodes.includes('shape_repeat') ? .08 : 0;
   return .26 * interest.score + .22 * originality.score + .18 * (conviction?.score ?? assessment.editorialScore)

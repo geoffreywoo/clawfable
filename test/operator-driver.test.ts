@@ -70,6 +70,17 @@ describe('codex operator driver engine', () => {
     resetReadCache();
   });
 
+  it('binds comparison access to the stored primary owner and rejects caller identity and fallback users', async () => {
+    const { agent } = await seedPrimaryFixture();
+    createdAgentIds.push(agent.id);
+    expect(await executeOperatorAction('compare.next')).toEqual({ comparison: null });
+    await expect(executeOperatorAction('compare.next', { agentId: 'foreign' })).rejects.toMatchObject({ status: 400 });
+    await expect(executeOperatorAction('compare.vote', { id: 'a'.repeat(64), premise: 'A', wording: 'B' })).rejects.toMatchObject({ status: 404 });
+    await addAgentToUser('missing-owner', agent.id);
+    await expect(executeOperatorAction('compare.next')).rejects.toMatchObject({ status: 403 });
+    await expect(executeOperatorAction('compare.vote', {})).rejects.toMatchObject({ status: 403 });
+  });
+
   it('builds briefing cleanly without leaking X OAuth credentials', async () => {
     const { agent } = await seedPrimaryFixture();
     createdAgentIds.push(agent.id);

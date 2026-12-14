@@ -84,6 +84,22 @@ npm run clawfable -- --env-file .env.local briefing
    npm run clawfable -- soul approve --reason "Matches recent voice edits"
    ```
 
+### Comparing publication outcomes
+
+`learn --json` includes `matchedEditorialOutcomes` for the latest 20 generated originals and the preceding 20. Each post contributes its first stored measurement from 18 hours up to 20 hours after publication. The report shows coverage and pooled likes, reposts, bookmarks and profile clicks per thousand impressions. Each metric uses only rows where it was available. A missing reading stays missing, including when a post was removed or is still young. These rates describe distribution and stay separate from owner preferences.
+
+### Optional blind comparisons
+
+Run `npm run clawfable -- compare next --json` on request. Add `--job-id <jobId>` to limit the search. The authenticated operator returns two distinct premises and drafts from one recent live judgment, without scores, provider names or winner labels. A null comparison means no eligible unanswered pair is available. Reading a pair records nothing.
+
+Ask Geoff which premise he prefers and which wording he prefers. Each choice can be `A`, `B` or `neither`. **Only record his explicit choices**. Never infer answers from silence, engagement, approval or the model’s scores. Pass a reason only if he supplies one, up to 280 characters.
+
+```bash
+npm run clawfable -- compare vote --id "<pairId>" --premise "<choice>" --wording "<choice>" --reason "<optional owner explanation>" --json
+```
+
+The operator API exposes `compare.next` for reads and `compare.vote` via POST. The opaque ID binds the owner, judgment, order and both texts. Exact retries return the same receipt. Changed choices conflict and stale or altered pairs cannot receive a first vote. This command never approves, queues, edits or publishes a post. New briefs can receive up to two explanations from the last 21 days matching either topic. Unexplained choices stay in the comparison ledger. Neither draft becomes a voice example.
+
 ## 3. Safety Rules for Agents Driving Clawfable
 
 - **Never run `queue post --confirm-post` without explicit Geoff confirmation** for that specific post (and always run dry-run `queue post` or `check` first).

@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GenerationJob } from '@/lib/generation-job';
 
-const mocks = vi.hoisted(() => ({ active: vi.fn(), archived: vi.fn(), runs: vi.fn(), tweets: vi.fn(), performance: vi.fn(), steering: vi.fn() }));
+const mocks = vi.hoisted(() => ({ active: vi.fn(), archived: vi.fn(), runs: vi.fn(), tweets: vi.fn(), performance: vi.fn(), corpus: vi.fn(), steering: vi.fn() }));
 vi.mock('@/lib/generation-job', () => ({ getGenerationJob: mocks.active, getGenerationJobRecord: mocks.archived }));
-vi.mock('@/lib/kv-storage', () => ({ getGenerationRuns: mocks.runs, getTweets: mocks.tweets, getPerformanceHistory: mocks.performance }));
+vi.mock('@/lib/kv-storage', () => ({ getGenerationRuns: mocks.runs, getTweets: mocks.tweets, getPerformanceHistory: mocks.performance, getVoiceCorpusSnapshot: mocks.corpus }));
 vi.mock('@/lib/editorial-steering', () => ({ getEditorialSteering: mocks.steering }));
 
 import { buildEditorialLearningStatus, getEditorialLearningStatus, retainedEditorialJobIds } from '@/lib/editorial-learning-status';
@@ -41,6 +41,16 @@ describe('editorial learning evidence projection', () => {
     expect(report.interpretation.consumedIsNotPublication).toBe(true);
   });
 
+  it('reports comparison IDs per frozen subject without disclosing private owner reasons', () => {
+    const row = subject('compared');
+    const report = project({ jobs: [job(undefined, { subjects_ready: [{ ...row, editorialContext: {
+      ...row.editorialContext, ownerComparisons: [{ id: 'fixture-comparison', reason: 'private explanation' }],
+    } }, subject('other')] })] });
+    expect(report.jobs[0].subjects[0]).toMatchObject({ ownerComparisonIds: ['fixture-comparison'], acceptedEditSignalIds: [] });
+    expect(report.jobs[0].subjects[1]).not.toHaveProperty('ownerComparisonIds');
+    expect(JSON.stringify(report)).not.toContain('private explanation');
+  });
+
   it('uses completed paid artifacts rather than dispatch IDs or callHistory and omits raw payloads', () => {
     const key = `call:tweet_writing:${'a'.repeat(64)}`;
     const report = project({ jobs: [job(undefined, {
@@ -51,7 +61,7 @@ describe('editorial learning evidence projection', () => {
       subjects_ready: [subject('first', ['s-a'])],
     })] });
     expect(report.jobs[0].stages.map(stage => [stage.stage, stage.completed])).toEqual([
-      ['idea_generation', false], ['tweet_writing', true], ['copy_judgment', false],
+      ['idea_generation', false], ['idea_judgment', false], ['tweet_writing', true], ['copy_judgment', false],
     ]);
     expect(report.jobs[0].stageContextBinding).toBe('completed_receipts_and_frozen_context_reported_separately');
     expect(JSON.stringify(report)).not.toMatch(/internal-secret|private provider output|resp_private/);
@@ -131,13 +141,13 @@ describe('editorial learning evidence projection', () => {
     expect(report.currentResolverPreview.selectedCharacters).toBe(2800);
   });
 
-  it('reports exact frozen voice IDs and hashes without returning example bodies', () => {
+  it.each(['subject_register', 'breakout'])('reports exact frozen %s voice IDs and hashes without returning example bodies', selectionReason => {
     const report = project({ jobs: [job(undefined, { subjects_ready: [{ id: 'voice-subject', editorialContext: {
       contextVersion: 'original-editorial-context-3', authoredVoicePolicy: 'authored-voice-primary-1', voiceExamples: ['private original author sample'],
-      exampleRefs: [{ id: '2110000000000000001', provenance: 'timeline_unmatched', authorshipAttestationId: 'owner-attestation', selectionReason: 'subject_register' }],
+      exampleRefs: [{ id: '2110000000000000001', provenance: 'timeline_unmatched', authorshipAttestationId: 'owner-attestation', selectionReason }],
     } }] })] });
     expect(report.jobs[0].subjects[0].voiceReferences).toEqual([expect.objectContaining({ id: '2110000000000000001',
-      provenance: 'timeline_unmatched', authorshipAttestationId: 'owner-attestation', selectionReason: 'subject_register', characters: 30,
+      provenance: 'timeline_unmatched', authorshipAttestationId: 'owner-attestation', selectionReason, characters: 30,
       contentHash: expect.stringMatching(/^[a-f0-9]{64}$/) })]);
     expect(JSON.stringify(report)).not.toContain('private original author sample');
     expect(report.jobs[0].subjects[0].authoredVoicePolicy).toBe('authored-voice-primary-1');
@@ -147,7 +157,24 @@ describe('editorial learning evidence projection', () => {
 describe('shared account-owned read service', () => {
   beforeEach(() => {
     vi.clearAllMocks(); mocks.active.mockResolvedValue(job()); mocks.runs.mockResolvedValue([]); mocks.tweets.mockResolvedValue([]);
-    mocks.performance.mockResolvedValue([]); mocks.steering.mockResolvedValue([]); mocks.archived.mockResolvedValue(null);
+    mocks.performance.mockResolvedValue([]); mocks.corpus.mockResolvedValue(null); mocks.steering.mockResolvedValue([]); mocks.archived.mockResolvedValue(null);
+  });
+  it('counts only verified complete matching external originals in the same topic cohort as the worker', async () => {
+    const measurements = Array.from({ length: 9 }, (_, index) => ({
+      xTweetId: String(1000 + index), content: 'An independent owner observation about grid capacity ' + index,
+      source: 'timeline', topic: 'energy', postedAt: new Date(now - 86400000).toISOString(),
+      checkedAt: new Date(now).toISOString(), likes: 10, retweets: 1, replies: 0, impressions: 500, engagementRate: 2,
+      hasMedia: index === 5, isTextComplete: index !== 6,
+    }));
+    mocks.performance.mockResolvedValue(measurements);
+    mocks.corpus.mockResolvedValue({ agentId: 'agent-a', snapshotId: 'corpus', entries: measurements.map((row, index) => ({
+      ...row, provenance: 'attested_owner_external', dictionAuthorshipAttestationId: 'statement', content: index === 7 ? 'A different caption.' : row.content,
+      dispositions: index === 8 ? ['excluded'] : ['diction_anchor'],
+    })) });
+    const report = await getEditorialLearningStatus('agent-a', {}, now);
+    expect(report.topicOutcomeLearning.baseline.postCount).toBe(5);
+    expect(report.topicOutcomeLearning.topics[0]).toMatchObject({ topic: 'energy', sampleCount: 5, humanPosts: 5 });
+    expect(JSON.stringify(report)).not.toContain('An independent owner observation');
   });
   it('bounds retained history, deduplicates resumes and reads only the requested account namespace', async () => {
     const runs = [...Array.from({ length: 12 }, (_v, i) => ({ id: `generation-job-${i}`, agentId: 'agent-a', surface: 'original' })),

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import {
   assessOriginalRepetition, buildOriginalRepetitionContext, compactOriginalRepetitionContext, getOriginalRepetitionPublishIssue,
-  isValidOriginalRepetitionProof, parseOriginalRepetitionAssessment, slimWriterRepetitionContext,
+  hasNewOriginalDevelopment, isValidOriginalRepetitionProof, parseOriginalRepetitionAssessment, slimWriterRepetitionContext,
 } from '@/lib/original-repetition';
 import type { OriginalRepetitionContext, OriginalRepetitionProof } from '@/lib/original-repetition';
 import type { Tweet, TweetPerformance } from '@/lib/types';
@@ -139,6 +139,111 @@ describe('recent story spacing', () => {
     expect(getOriginalRepetitionPublishIssue(second, [posted], NOW + 1)).toBeNull();
     expect(assessOriginalRepetition({ context: context([posted]), content: second.content,
       networkTopicId, assessment }).issue).toContain('already queued or was covered');
+  });
+
+  const fidelity = [
+    'Fidelity should pay the customer a late fee if their paperwork is complete and it misses its own distribution deadline.',
+    'Fidelity: i’d use ai to check distribution paperwork before submission, not write nicer explanations after a rejection.',
+    'Fidelity stock distributions: can the recipient sell or transfer the shares?\n\nthat’s when i’d call it done. not when the shares first appear in the account.',
+  ];
+  const reseller = [
+    'bullish on inference demand, pickier on resellers. if your biggest customer gets a better deal straight from your supplier, growth gives them more reason to cut you out.',
+    'if i’m buying gpu capacity by the year and reselling it by the second, i want to get paid for the price risk, not just the api.',
+  ];
+  it.each([
+    ['12917', fidelity[0], fidelity[1]], ['12917', fidelity[0], fidelity[2]],
+    ['12921', fidelity[1], fidelity[2]], ['12965', reseller[0], reseller[1]],
+  ])('holds the subject of #%s after a renamed brief and without IDs or a legacy proof', (id, previous, content) => {
+    const prior = tweet(id, .5, { content: previous, networkTopicId: 'network-old' });
+    const copy = { content, networkTopicId: 'network-new' };
+    expect(assessOriginalRepetition({ ...copy, context: context([prior]), assessment }).issue).toContain('48 hours');
+    const candidate = approved('next', content, copy);
+    expect(getOriginalRepetitionPublishIssue(candidate, [candidate, prior], NOW)).toContain(id);
+    const legacy = { ...copy, contentProvenance: 'generated_v2', generationSurface: 'original' } as const;
+    expect(getOriginalRepetitionPublishIssue(legacy, [prior], NOW)).toContain(id);
+    expect(getOriginalRepetitionPublishIssue(legacy, [prior], NOW + 2 * DAY)).toBeNull();
+    expect(getOriginalRepetitionPublishIssue({ ...legacy, contentProvenance: 'operator_written' }, [prior], NOW)).toBeNull();
+  });
+
+  it.each([
+    ['AI', 'any job that bans ai tools owes you career hazard pay', '“i don’t understand any of this” should be a perfectly good prompt for an ai tutor.'],
+    ['AI infrastructure', reseller[0], 'nobody is ripping out the whole rack for an inference asic startup that only has a faster chip'],
+    ['AI', fidelity[0], 'Fidelity should let customers bring their own security key when they change phones.'],
+  ])('keeps unrelated %s judgments available', (topic, previous, content) => {
+    const shared = { topic, networkTopicId: 'network-ai-7bm34u' };
+    const prior = tweet('previous', .1, { content: previous, ...shared });
+    expect(assessOriginalRepetition({ ...shared, context: context([prior]), content, assessment }).issue).toBeNull();
+    expect(getOriginalRepetitionPublishIssue(approved('next', content, shared), [prior], NOW)).toBeNull();
+  });
+
+  it('does not confuse separate judgments from the same broad AI safety discussion across jobs', () => {
+    const broad = { topic: 'AI safety and development', networkTopicId: 'network-samplelab-a12b3c', storyClusterId: null };
+    const prior = tweet('earlier', .01, { ...broad, content: 'which AI safety review estimates the cost of delaying a clinical trial?' });
+    const content = 'a human reviewer needs to recognize a model error before signing off on its work.';
+    expect(assessOriginalRepetition({ ...broad, context: context([prior]), content, assessment }).issue).toBeNull();
+    expect(getOriginalRepetitionPublishIssue(approved('later', content, broad), [prior], NOW)).toBeNull();
+  });
+
+  it('holds verified owner originals immediately without treating early readings as mature proof', () => {
+    const recent = tweet('external', .2, { content: fidelity[0] });
+    const early = performance(recent, { source: 'timeline', tweetId: '', authorshipProvenance: 'attested_owner_external',
+      checkedAt: new Date(NOW).toISOString() });
+    const prior = buildOriginalRepetitionContext({ tweets: [], performance: [early], query: 'Fidelity', now: NOW });
+    expect(prior.comparators[0]).toMatchObject({ authorship: 'owner_human', reuseEligible: false });
+    expect(assessOriginalRepetition({ content: fidelity[2], context: prior, assessment }).issue).toContain('48 hours');
+  });
+
+  it('allows only a later verified document with a new fact used by the copy at all stages', () => {
+    const storyClusterId = 'battery-project';
+    const prior = tweet('older', .5, { content: 'The developer filed for a license to operate the Riverbend battery project.', storyClusterId,
+      assessmentReceipt: { evidence: [{ sourceDocumentId: 'old-doc', contentHash: 'original' }] } as Tweet['assessmentReceipt'] });
+    const content = 'Riverbend received regulatory approval for grid exports. I’d buy the first contract.';
+    const publishedAt = new Date(NOW - 3600_000).toISOString();
+    const update = { sourceDocumentId: 'new-doc', publishedAt, claim: 'Riverbend received regulatory approval for grid exports.' };
+    const brief = { storyClusterId, content, evidenceMode: 'verified_source', evidence: [update] };
+    expect(hasNewOriginalDevelopment(brief, prior, NOW)).toBe(true);
+    const commentary = 'Two industry analysts like the new Riverbend plan.';
+    expect(hasNewOriginalDevelopment({ ...brief, content: commentary, evidence: [{ ...update, claim: commentary }] }, prior, NOW)).toBe(false);
+    const decision = assessOriginalRepetition({ ...brief, context: context([prior]), assessment });
+    expect(decision.issue).toBeNull();
+    for (const invalid of [{ ...update, sourceDocumentId: 'old-doc' }, { ...update, claim: prior.content },
+      { ...update, publishedAt: prior.postedAt! }, { ...update, publishedAt: new Date(NOW + 1).toISOString() }]) {
+      expect(assessOriginalRepetition({ ...brief, evidence: [invalid], context: context([prior]), assessment }).issue).toContain('48 hours');
+    }
+    expect(assessOriginalRepetition({ ...brief, evidenceMode: 'operator_opinion', context: context([prior]), assessment }).issue).toContain('48 hours');
+    const ref = { ...update, id: 'new', content: update.claim, kind: 'research_source' as const,
+      verifiedAt: publishedAt, expiresAt: new Date(NOW + 3600_000).toISOString(), title: 'Approval',
+      publisher: 'Grid regulator', trustTier: 'primary' as const, url: 'https://example.org/approval' };
+    const candidate = withProof(tweet('new', 0, { storyClusterId, content, generationEvidenceReferences: [ref] }), decision.proof!);
+    candidate.assessmentReceipt!.evidence = [{ sourceDocumentId: 'new-doc', contentHash: 'bound' }];
+    expect(getOriginalRepetitionPublishIssue(candidate, [prior], NOW)).toBeNull();
+    expect(getOriginalRepetitionPublishIssue(candidate, [{ ...prior, status: 'queued' }], NOW)).toContain('queued');
+    expect(getOriginalRepetitionPublishIssue(candidate, [prior], NOW + 3600_000)).toContain('48 hours');
+    candidate.assessmentReceipt!.evidence = [];
+    expect(getOriginalRepetitionPublishIssue(candidate, [prior], NOW)).toContain('48 hours');
+  });
+
+  it('binds a one-off direction to named prior originals without releasing repeated copy or later collisions', () => {
+    const prior = tweet('covered', .3, { content: copies[0] });
+    const topic = 'branded street interviews';
+    const direction = { id: 'one', kind: 'topic', scope: 'one_off', topic, instruction: 'Revisit branded street interviews.',
+      ownerUserId: 'owner', provenance: 'explicit_authenticated_owner' } as const;
+    const input = { content: copies[1], context: context([prior]), assessment, topic,
+      operatorTopicContext: { ownerRequestedTopic: topic }, ownerSteeringId: direction.id,
+      editorialContext: { editorialSteering: [direction] } };
+    const decision = assessOriginalRepetition(input);
+    expect(decision.issue).toBeNull();
+    expect(decision.proof?.directedRevisitIds).toEqual(['covered']);
+    const candidate = withProof(tweet('directed', 0, { content: copies[1] }), decision.proof!);
+    expect(getOriginalRepetitionPublishIssue(candidate, [prior], NOW)).toBeNull();
+    expect(getOriginalRepetitionPublishIssue(candidate, [prior, { ...prior, id: 'late', content: copies[2] }], NOW)).toContain('late');
+    expect(isValidOriginalRepetitionProof({ ...decision.proof, directedRevisitIds: [] })).toBe(false);
+    expect(assessOriginalRepetition({ ...input, content: prior.content }).issue).toContain('48 hours');
+    expect(assessOriginalRepetition({ ...input, editorialContext: undefined }).issue).toContain('48 hours');
+    expect(assessOriginalRepetition({ ...input, editorialContext: { editorialSteering: [{ ...direction, scope: 'standing' }] } }).issue).toContain('48 hours');
+    expect(assessOriginalRepetition({ ...input, editorialContext: { editorialSteering: [{ ...direction, instruction: 'Avoid this topic.' }] } }).issue).toContain('48 hours');
+    expect(assessOriginalRepetition({ ...input, ownerSteeringId: undefined, topic: 'AI', operatorTopicContext: { ownerRequestedTopic: 'AI' } }).issue).toContain('48 hours');
+    expect(assessOriginalRepetition({ ...input, assessment: { ...assessment, verdict: 'repeat', matchedTweetIds: [prior.id] } }).issue).toContain('repeats');
   });
 
   it('reserves a specific story, not AGI, a network umbrella, or a broad phrase', () => {

@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, it, expect } from 'vitest';
-import { buildOriginalEditorialContext } from '@/lib/original-editorial-context';
+import { buildOriginalEditorialContext, originalAuthorIdentity } from '@/lib/original-editorial-context';
+import { originalModelContext } from '@/lib/original-prompts';
 import { DEFAULT_TONE, parseSoulMd, parseSoulMdWithAudit } from '@/lib/soul-parser';
 
 describe('parseSoulMd', () => {
@@ -177,7 +178,7 @@ I am a bot. Never use hashtags. Avoid corporate speak. Do not post memes.`;
       expect(profile.antiGoals.length).toBeGreaterThan(0);
     });
 
-    it('caps anti-goals at 4', () => {
+    it('keeps every anti-goal, including a short rule, a wrapped exception and further restrictions', () => {
       const soul = `# SOUL.md
 ## Anti-Goals
 - engagement bait
@@ -185,9 +186,18 @@ I am a bot. Never use hashtags. Avoid corporate speak. Do not post memes.`;
 - thread spam
 - clickbait headlines
 - corporate jargon
-- emoji overuse`;
-      const profile = parseSoulMd('ManyAnti', soul);
-      expect(profile.antiGoals.length).toBeLessThanOrEqual(4);
+- No X
+- Never name customers
+  unless they have publicly confirmed the relationship.
+
+## Avoid
+- Never describe any ${'unverified '.repeat(30)}claim as a fact.`;
+      const { profile, audit } = parseSoulMdWithAudit('ManyAnti', soul);
+      expect(profile.antiGoals).toHaveLength(8);
+      expect(profile.antiGoals.slice(4, 7)).toEqual(['corporate jargon', 'No X', 'Never name customers unless they have publicly confirmed the relationship.']);
+      expect(profile.antiGoals[7]).toMatch(/claim as a fact\.$/);
+      expect(audit.truncatedItems).toEqual([]);
+      expect(parseSoulMd('Inline', '# SOUL.md\nNever A. Never B. Never C. Never D. Never E.').antiGoals).toHaveLength(5);
     });
 
     it('does not replace anti-goals with a nested positive checklist', () => {
@@ -272,7 +282,7 @@ Do not optimize for: engagement bait`;
 
       expect(profile.tone).toBe('direct');
       expect(profile.communicationStyle).toBe(
-        'write blunt, compressed posts that land one sharp judgment: no warm-up, no throat-clearing, no closing slogan',
+        'Write blunt, compressed posts that land one sharp judgment: no warm-up, no throat-clearing, no closing slogan.',
       );
       expect(profile.topics).toHaveLength(8);
       expect(profile.topics).not.toContain('minerals');
@@ -305,6 +315,17 @@ Do not optimize for: engagement bait`;
         ],
       });
       expect(editorial.ownerRestrictions.length).toBeGreaterThanOrEqual(4);
+      const model = originalModelContext(editorial);
+      expect(model.author.ownerThesis).toContain('compound faster than markets');
+      expect(model.author.ownerThesis).toContain('value rotates to what stays scarce');
+      const reversed = parseSoulMd('Geoffrey Woo', goldenSoul.replace('faster than markets', 'slower than markets'), 'geoffwoo');
+      expect(originalAuthorIdentity(profile)).not.toEqual(originalAuthorIdentity(reversed));
+      const changed = originalModelContext(buildOriginalEditorialContext({
+        voiceProfile: reversed, subject: { ...editorial.subject, version: 'subject-packet-1', supportedFacts: [], unverifiedContext: null,
+          interest: { kind: 'durable_interest', relevance: 1 } }, contentMode: 'opinion', voiceExamples: [],
+      }));
+      expect(changed.author.ownerThesis).toContain('compound slower than markets');
+      expect(changed.author.ownerThesis).not.toMatch(/faster than markets|Anti-goals/);
     });
 
     it('audits ignored headings, un-headed label blocks, stale learned sections, excludes negative sections from topics, and preserves whole words & decimals in fallback rules', () => {

@@ -51,13 +51,27 @@ it.each([
   expect(assessRollingShapeDiversity(String(draft), history).diagnosticCodes).toEqual(['shape_repeat']);
 });
 
-it('never marks declarative_thesis or short_punch as saturated or shape_repeat', () => {
-  const shortHistory = Array(5).fill('cheap tokens tax attention.');
-  const declHistory = Array(5).fill('the transformer costs more to move across the street than it does to run.');
-  expect(assessRollingShapeDiversity('cheap tokens tax attention.', shortHistory).diagnosticCodes).toEqual([]);
-  expect(assessRollingShapeDiversity('the transformer costs more to move across the street than it does to run.', declHistory).diagnosticCodes).toEqual([]);
-  expect(getSaturatedShapes(shortHistory)).toEqual([]);
-  expect(getSaturatedShapes(declHistory)).toEqual([]);
+it.each([
+  ['cheap tokens tax attention.', 'short_punch'],
+  ['the transformer costs more to move across the street than it does to run.', 'declarative_thesis'],
+])('softly diversifies broad openings after three of five for %s', (text, opening) => {
+  expect(assessRollingShapeDiversity(text, Array(2).fill(text)).diagnosticCodes).toEqual([]);
+  for (const count of [3, 4, 5]) {
+    const history = Array(count).fill(text);
+    expect(assessRollingShapeDiversity(text, history).diagnosticCodes).toEqual(['shape_repeat']);
+    expect(getSaturatedShapes(history)).toEqual([opening]);
+  }
+});
+
+it.each([
+  "i'd give a team taking that long a failing grade.",
+  "i don't want fund ii to be bigger than fund i.",
+  'i want the factories here.',
+  'i wish i had bought it sooner.',
+  'i want to see the real invoice.',
+  'stop paying per seat. hire the engineer.',
+])('preserves a personal choice or judgment in %s', text => {
+  expect(isPrescriptiveDraft(text)).toBe(false);
 });
 
 it.each(['the united states has tariffs.', 'insurance claims take time.', 'earnings reports are due.',
@@ -81,11 +95,11 @@ it.each(["it's distribution, not intelligence.", 'rent, not just power.', 'land,
 it('identifies prescriptive drafts, line shapes, two-beat saturation, and saturated shapes', () => {
   expect(isPrescriptiveDraft('i want an ai pager.\nmostly so meetings end on time.')).toBe(true);
   expect(isPrescriptiveDraft('put the meter on the desk.\nevery bill shrinks after that.')).toBe(true);
-  expect(isPrescriptiveDraft('labs hate the benchmark. i want to see the real invoice.')).toBe(true);
-  expect(isPrescriptiveDraft('ai founders: build for someone doing the job for the first time.')).toBe(true);
-  expect(isPrescriptiveDraft('mineral startups: show me the customer.')).toBe(true);
-  expect(isPrescriptiveDraft('cheaper homework help is too small a goal.\n\nbuild a whole curriculum.')).toBe(true);
-  expect(isPrescriptiveDraft('labs hate the benchmark, i want to see the invoice.')).toBe(true);
+  expect(isPrescriptiveDraft('labs hate the benchmark. i want to see the real invoice.')).toBe(false);
+  expect(isPrescriptiveDraft('ai founders: build for someone doing the job for the first time.')).toBe(false);
+  expect(isPrescriptiveDraft('mineral startups: show me the customer.')).toBe(false);
+  expect(isPrescriptiveDraft('cheaper homework help is too small a goal.\n\nbuild a whole curriculum.')).toBe(false);
+  expect(isPrescriptiveDraft('labs hate the benchmark, i want to see the invoice.')).toBe(false);
   expect(isPrescriptiveDraft("don't bet against the power grid.")).toBe(false);
   expect(isPrescriptiveDraft('ship the robot, then raise.')).toBe(false);
   expect(isPrescriptiveDraft("i'd rather pay for power capacity now.")).toBe(false);
@@ -95,7 +109,7 @@ it('identifies prescriptive drafts, line shapes, two-beat saturation, and satura
   const twoBeatHistory = ['first claim.\nfirst reason.', 'second claim.\nsecond reason.', 'third claim.\nthird reason.'];
   expect(assessRollingShapeDiversity('fresh premise.\nstill two beats.', twoBeatHistory).diagnosticCodes).toContain('shape_repeat');
   expect(assessRollingShapeDiversity('claim line.\nsecond line.\nthird micro beat.', twoBeatHistory).diagnosticCodes).toContain('shape_repeat');
-  const longEssay = 'a'.repeat(100) + '\n' + 'b'.repeat(100) + '\n' + 'c'.repeat(100);
+  const longEssay = 'why does this matter? ' + 'a'.repeat(100) + '\n' + 'b'.repeat(100) + '\n' + 'c'.repeat(100);
   expect(assessRollingShapeDiversity(longEssay, twoBeatHistory).diagnosticCodes).not.toContain('shape_repeat');
   expect(assessRollingShapeDiversity('who pays the rent?', Array(4).fill('who sets the price?')).diagnosticCodes).toEqual(['shape_repeat_formulaic_streak']);
   expect(getSaturatedShapes([...twoBeatHistory, "i'd pay for a better agent", 'bet on rent, not the rack.']))

@@ -1,4 +1,4 @@
-import { EDITORIAL_ASSESSMENT_SCHEMA, GROUNDED_TAKE_ASSESSMENT, editorialHash, editorialPrompt, parseEditorialAssessment, type EditorialAssessment, type EditorialContext } from './editorial-contract';
+import { CONSEQUENCE_ASSESSMENT, EDITORIAL_ASSESSMENT_SCHEMA, GROUNDED_TAKE_ASSESSMENT, editorialHash, editorialPrompt, parseEditorialAssessment, type EditorialAssessment, type EditorialContext } from './editorial-contract';
 import { GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
 import type { originalAssessmentContext } from './generation-v2';
 
@@ -29,10 +29,11 @@ export const INDEPENDENT_EDITORIAL_BATCH_INSTRUCTION = 'Each candidate has its o
 
 export function editorialBatchRequest(items: EditorialBatchItem[], model: string) {
   const empty: EditorialContext = { contentMode: 'opinion', ownerGuidance: [], supportedFacts: [], unresolvedClaims: [], voiceExamples: [], previousPremises: [] };
+  const rubric = items.every(item => item.context.originalEditorialContext.premiseJudgePolicy) ? CONSEQUENCE_ASSESSMENT : GROUNDED_TAKE_ASSESSMENT;
   const groundedTake = items.some(item => item.context.originalEditorialContext.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION);
   const agiInstruction = items.some(item => item.context.originalEditorialContext.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION)
     ? ` Only for candidates marked ${SECOND_ORDER_AGI_POLICY_VERSION}: ${SECOND_ORDER_AGI_RANKING}` : '';
-  const system = `${editorialPrompt('final', empty, 'batch').system}\n${INDEPENDENT_EDITORIAL_BATCH_INSTRUCTION}${groundedTake ? ` ${GROUNDED_TAKE_ASSESSMENT}` : ''}${agiInstruction}`;
+  const system = `${editorialPrompt('final', empty, 'batch').system}\n${INDEPENDENT_EDITORIAL_BATCH_INSTRUCTION}${groundedTake ? ` ${rubric}` : ''}${agiInstruction}`;
   const payload = editorialBatchPayload(items);
   return { system, prompt: JSON.stringify(payload), requestKey: editorialHash([EDITORIAL_BATCH_VERSION, model, system, payload]),
     jsonSchema: { type: 'object', additionalProperties: false, required: ['assessments'], properties: {

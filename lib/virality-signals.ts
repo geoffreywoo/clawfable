@@ -1,3 +1,4 @@
+import { hasEmptyAnalogy } from './editorial-specificity';
 import { logLift, measuredSpreadLift, type HumanSpreadBaseline } from './human-spread';
 import type {
   ActionRewardBreakdown,
@@ -141,6 +142,7 @@ export function assessFormulaicCadence(content: string): FormulaicCadenceAssessm
     if (pattern.test(text)) hits.push(label);
   }
 
+  if (hasEmptyAnalogy(text)) hits.push('analogy-without-consequence');
   if (abstractPowerWords.length >= 3 && !hasConcreteAnchor) hits.push('abstract-stack-without-proof');
   if (abstractPowerWords.length >= 5) hits.push('abstract-word-pileup');
 

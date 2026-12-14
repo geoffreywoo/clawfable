@@ -1,3 +1,5 @@
+import { editorialTweet } from './fixtures/original-editorial-receipt';
+import { mutateAgentQueuedTweet } from '@/lib/queue-mutations';
 import { useCurrentPortfolioFixtureDate } from './fixtures/portfolio-registry-clock';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { addLearningSignal, createAgent, createTweet, getLearningSignals, getTweet, getTweets, mutateAiOperationalState, updateTweet } from '@/lib/kv-storage';
@@ -495,6 +497,28 @@ describe('twitter post route', () => {
     expect(unchangedTweet?.status).toBe('queued');
     expect(unchangedTweet?.content).toBe(tweet.content);
     expect(signals).toEqual([]);
+  });
+
+  it('rechecks an unchanged generated draft at manual queue promotion and under the post lock', async () => {
+    const agent = { id: '13', handle: 'geoffwoo', isConnected: 1, apiKey: 'key', apiSecret: 'secret',
+      accessToken: 'token', accessSecret: 'secret', xUserId: 'official-owner' };
+    const context = { agent, user: { id: 'owner' } };
+    mocks.requireAgentAccess.mockResolvedValue(context);
+    const row = { topic: 'AI', storyClusterId: 'manual-coverage' };
+    const draft = await createTweet(editorialTweet({ ...row, status: 'draft',
+      content: 'The retired generator has better access to the grid than a new data center.' }));
+    const prior = await createTweet({ agentId: agent.id, type: 'original', status: 'posted', ...row,
+      quoteTweetId: null, quoteTweetAuthor: null, scheduledAt: null,
+      content: 'I would buy the power contract before buying the plant.', xTweetId: 'x-existing' });
+    await expect(mutateAgentQueuedTweet(context as any, draft.id, { status: 'queued' }))
+      .rejects.toMatchObject({ status: 409, code: 'original_repetition' });
+    const response = await POST(new Request('http://localhost/api/post', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: draft.content, tweetId: draft.id }),
+    }) as any, { params: Promise.resolve({ id: agent.id }) });
+    expect(await response.json()).toMatchObject({ code: 'original_repetition', error: expect.stringContaining(prior.id) });
+    expect(response.status).toBe(409);
+    expect(mocks.postTweet).not.toHaveBeenCalled();
+    expect((await getTweet(draft.id))?.status).toBe('draft');
   });
 
   it.each([

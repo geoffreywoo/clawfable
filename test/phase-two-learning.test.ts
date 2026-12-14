@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { deriveMaturePerformanceRewards } from '@/lib/performance-rewards';
 import { buildHumanBaseline } from '@/lib/human-spread';
 import { buildOutcomeEpisode, computePerformanceLiftReward } from '@/lib/outcome-rewards';
 import { computeActionRewards } from '@/lib/virality-signals';
@@ -33,6 +34,38 @@ const bot = (id: number, likes: number, overrides: Partial<TweetPerformance> = {
 const baselineRows = () => Array.from({ length: 20 }, (_, i) => measurement(i, 73));
 
 describe('human-relative spread and breakout learning', () => {
+  it('uses only mature, verified owner originals and never fills a sparse reference with unverified posts', () => {
+    const invalid: Partial<TweetPerformance>[] = [
+      { authorshipProvenance: undefined }, { authorshipProvenance: 'timeline_unmatched' },
+      { source: 'manual', authorshipProvenance: 'unknown' }, { source: 'manual', authorshipProvenance: 'codex_assisted' },
+      { source: 'manual', authorshipProvenance: 'known_clawfable_generated' }, { source: 'autopilot' }, { tweetId: 'app-linked' },
+      { hasMedia: true }, { mediaExperimentType: 'image' }, { referenceType: 'quoted' }, { referencedTweetId: 'other' },
+      { followupForTweetId: 'followup' }, { isTextComplete: false }, { draftExperimentId: 'draft' }, { experimentBatchId: 'batch' },
+      { voiceCorpusDispositions: ['negative'] }, { voiceCorpusDispositions: ['excluded'] }, { voiceCorpusDispositions: ['mechanics_only'] },
+      { content: 'RT @owner some very long copied words' }, { content: 'https://example.org/' }, { replies: -1 },
+    ];
+    const noise = invalid.map((props, i) => measurement(i, 9000, props));
+    const human = [measurement(100, 20), measurement(101, 30, { source: 'manual', authorshipProvenance: 'operator_composed' })];
+    expect(buildHumanBaseline([...noise, ...human], now)).toEqual(buildHumanBaseline(human, now));
+    expect(buildHumanBaseline(human, now)).toMatchObject({ sampleCount: 2, p50: 25 });
+    expect(buildHumanBaseline(noise, now)).toMatchObject({ sampleCount: 0, p50: 20, p90: 60 });
+    expect(buildHumanBaseline(noise, now, { avgLikes: 5, avgRetweets: 1 })).toMatchObject({ sampleCount: 0, p50: 9, p90: 27 });
+    const newerMismatch = { ...human[0], checkedAt: iso(1), authorshipProvenance: 'unknown' as const };
+    expect(buildHumanBaseline([...human, newerMismatch], now)).toMatchObject({ sampleCount: 1, p50: 30 });
+  });
+
+  it('keeps an early peak in a collapsed history row out of the mature owner reference', () => {
+    const owner = measurement(1, 30), candidate = bot(2, 31);
+    const early = { ...owner, checkedAt: iso(2.9), likes: 9000 };
+    const collapsed = [{ ...owner, likes: early.likes }, candidate];
+    vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime(now);
+    try {
+      const mature = deriveMaturePerformanceRewards(collapsed, [early, owner, candidate]);
+      expect(mature[1].actionRewards).toEqual(deriveMaturePerformanceRewards([owner, candidate])[1].actionRewards);
+      expect(mature[1].actionRewards).not.toEqual(deriveMaturePerformanceRewards(collapsed)[1].actionRewards);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('compares every bot to mature human percentiles, preserves the tail and ignores prepublication risk', () => {
     const humans = baselineRows();
     const history = [...Array.from({ length: 80 }, (_, i) => bot(100 + i, 15)), ...humans,

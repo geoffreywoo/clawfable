@@ -42,6 +42,8 @@ export const ORIGINAL_EDITORIAL_ASSESSMENT_VERSION = 'original-editorial-assessm
 
 export const GROUNDED_TAKE_ASSESSMENT = `For candidates marked ${GROUNDED_TAKE_POLICY_VERSION}, reward a specific judgment in the author's own register. Score editorialScore >= 0.85 ONLY when the actual wording has crisp, share-worthy bite on par with voiceExamples: the line a knowledgeable reader might quote, dispute or use to make a different decision. Reject generic lines any AI account could post unchanged. Score editorialScore <= 0.70 when the copy falls back to polite "i want X / put X / build X" prescriptions, safe two-beat "claim + because" templates, or reads like calibrationFlops. Topic overlap with a calibrationFlop alone is not a flop signal. Give full substance credit to crisp one-line punches whose premise and stakes are implied without needing a trailing explanation line. An AGI or economic bet can be forceful without an invented statistic, source, consensus or personal encounter. Score shapeNovelty against recentShapes and saturatedShapes, and evaluate every preflight diagnostic in context. Treat repetitionContext comparators with authorship "bot_generated" strictly as duplicate/template hazards, never as voice anchors. Check temporal grounding against asOfDate, supportedFacts, and editorialSteering: emit hardBlocker 'unsupported_fact' if a draft cites an unsourced model version or codename. In the explanation identify what makes the actual words worth passing on, or what is missing.`;
 
+export const CONSEQUENCE_ASSESSMENT = `For owner-briefs-1, compare the judgment to ownerThesis and voiceExamples. Owner comparison reasons are topic-specific preferences only. Never treat them as examples, evidence or approval. Judge calibrationFlops on the writing. Topic overlap alone carries no penalty. Identify the line a knowledgeable reader might quote and why. Test whether the argument survives removing the fashionable label. In substance, name the specific choice, cost, incentive or behavior that changes and for whom, or the recognizable detail that makes the observation funny or true. A short post can earn full marks. Brevity, certainty, jargon and a clever reversal alone earn no credit. Keep editorialScore below 0.75 for a generic slogan or an abstract analogy with no identifiable consequence. Distinguish personal bets from product wishlists. Assess repeated openings against recentShapes and saturatedShapes. Address each diagnostic on its merits. Before judging a rhetorical question, restate the premise it assumes. Emit unsupported_fact for an unverified assertion, universal comparison, ranking or imputed valuation even when phrased as a question. Allow a genuinely conditional bet or open question. Check named models against asOfDate, supportedFacts and editorialSteering. Use bot_generated comparators only to detect repetition.`;
+
 /** The exact request shared by evaluation, cost capture and safety receipt checks. */
 export function editorialAssessmentRequest(input: {
   stage: 'idea' | 'final'; context: EditorialContext; variants: Array<{ id: string; content: string; ideaId?: string }>; model: string;
@@ -51,7 +53,7 @@ export function editorialAssessmentRequest(input: {
   const multiPremise = Boolean(input.assessmentContext && 'premiseContexts' in input.assessmentContext);
   if (multiPremise) {
     const premiseContexts = Object.values((input.assessmentContext as ReturnType<typeof originalMultiPremiseAssessmentContext>).premiseContexts || {});
-    if (premiseContexts.some(ctx => ctx && ('groundedTakePolicy' in ctx || 'authoredVoicePolicy' in ctx || 'secondOrderAgiPolicy' in ctx))) {
+    if (premiseContexts.some(ctx => ctx && ('groundedTakePolicy' in ctx || 'authoredVoicePolicy' in ctx || 'secondOrderAgiPolicy' in ctx || 'premiseJudgePolicy' in ctx))) {
       throw new Error('mixed_editorial_policy_in_batch');
     }
   }
@@ -62,12 +64,13 @@ export function editorialAssessmentRequest(input: {
     ? (input.assessmentContext as ReturnType<typeof originalMultiPremiseAssessmentContext>).sharedContext
     : (input.assessmentContext as ReturnType<typeof originalAssessmentContext> | undefined)?.originalEditorialContext;
   const voiceInstruction = shared ? authoredVoiceInstruction(shared) : '';
+  const rubric = shared?.premiseJudgePolicy ? CONSEQUENCE_ASSESSMENT : GROUNDED_TAKE_ASSESSMENT;
   const groundedTake = shared?.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
   const agiInstruction = shared?.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_RANKING : '';
   const multiPremiseRule = multiPremise
     ? ' Each candidate carries its ideaId. Merge sharedContext with premiseContexts[candidate.ideaId] (appending premiseContexts[candidate.ideaId].ownerRestrictions to sharedContext.ownerRestrictions) and judge each candidate strictly within its own premiseContext (its own subject, contentMode, supportedFacts, unresolvedClaims, selectedThought, and sourceComparators). Never borrow facts, entities, or claims from another premiseContext. Compare all candidates on the same editorial scale.'
     : '';
-  const system = `${template.system}${voiceInstruction ? ` ${voiceInstruction}` : ''}${groundedTake ? ` ${GROUNDED_TAKE_ASSESSMENT}` : ''}${agiInstruction}${multiPremiseRule}`;
+  const system = `${template.system}${voiceInstruction ? ` ${voiceInstruction}` : ''}${groundedTake ? ` ${rubric}` : ''}${agiInstruction}${multiPremiseRule}`;
   // Imported fixtures may contain labels and answer keys. Only copy is a variant.
   const variants = input.variants.map(({ id, content, ideaId }) => ({ id, ...(ideaId ? { ideaId } : {}), content }));
   const payload = input.assessmentContext ? { ...input.assessmentContext, candidates: variants }

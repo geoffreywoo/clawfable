@@ -17,6 +17,7 @@ import {
   getTweets,
   getDraftCandidates,
   getPerformanceHistory,
+  getVoiceCorpusSnapshot,
   addPerformanceEntry,
   getLearnings,
   saveLearnings, weeklyOutcomeCalibrator,
@@ -727,10 +728,11 @@ export async function checkPerformance(
   );
   for (const xid of replyXIds) ourXIds.add(xid);
 
-  const analysis = await getAnalysis(agent.id);
+  const [analysis, corpus, [followerSnapshot]] = await Promise.all([
+    getAnalysis(agent.id), getVoiceCorpusSnapshot(agent.id), getFollowerSnapshots(agent.id, 1),
+  ]);
   const viralThreshold = analysis?.engagementPatterns?.viralThreshold || 30;
-  const performanceBaseline = buildHumanBaseline(existing);
-  const [followerSnapshot] = await getFollowerSnapshots(agent.id, 1);
+  const performanceBaseline = buildHumanBaseline(withEditorialProvenance(agent.id, existing, corpus));
 
   // Collect new checkpoints plus bounded classification and metric-migration
   // backlogs. Fresh snapshots let later runs move through old rows without
@@ -982,11 +984,11 @@ export async function buildLearnings(
     inhibitedRemovalSignalCount: rawSignals.length - verifiedSignals.length,
   };
 
-  const fitWeekly = async (snapshot: ReturnType<typeof buildVoiceCorpusSnapshot>) => {
+  const fitWeekly = async (measurements: TweetPerformance[]) => {
     if (agent.id !== '13' || !(await getProtocolSettings(agent.id)).durableGenerationEnabled) return existingLearnings?.outcomeCalibrator;
     const now = Date.now();
     return weeklyOutcomeCalibrator(agent.id, now, () => fitOutcomeCalibrator(
-      buildCalibratorSamples(withEditorialProvenance(agent.id, rawHistory, snapshot), allTweets, now),
+      buildCalibratorSamples(measurements, allTweets, now),
       { fittedAt: new Date(now).toISOString() }));
   };
   if (history.length === 0) {
@@ -1000,7 +1002,7 @@ export async function buildLearnings(
       curation: manualExampleCuration,
     });
     const emptyLearnings: AgentLearnings = {
-      outcomeCalibrator: await fitWeekly(voiceCorpusSnapshot),
+      outcomeCalibrator: await fitWeekly([]),
       learningDerivation,
       agentId: agent.id,
       updatedAt: new Date().toISOString(),
@@ -1054,8 +1056,11 @@ export async function buildLearnings(
   await saveVoiceCorpusSnapshot(agent.id, voiceCorpusSnapshot);
   history = applyVoiceCorpusMetadata(history, voiceCorpusSnapshot);
 
+  // Collapsing checkpoints can carry an early peak forward. Derive the owner
+  // reference from the actual measurements used by calibration.
+  const measurements = withEditorialProvenance(agent.id, rawHistory, voiceCorpusSnapshot);
   const performanceBaseline = buildPerformanceSignalBaseline(history);
-  history = deriveMaturePerformanceRewards(history).map((entry) => {
+  history = deriveMaturePerformanceRewards(history, measurements).map((entry) => {
     if (typeof entry.relativeSpreadScore === 'number') return entry;
     const spread = computeRelativeSpreadSignal(entry, performanceBaseline);
     return {
@@ -1208,7 +1213,7 @@ export async function buildLearnings(
     .catch(async () => (await getLearnings(agent.id))?.insights || []);
 
   const learnings: AgentLearnings = {
-    outcomeCalibrator: await fitWeekly(voiceCorpusSnapshot),
+    outcomeCalibrator: await fitWeekly(measurements),
     learningDerivation,
     agentId: agent.id,
     updatedAt: new Date().toISOString(),

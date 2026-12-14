@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { seededBanditRandom } from '../lib/bandit-sampling';
 import {
   EDITORIAL_ASSESSMENT_SCHEMA,
-  GROUNDED_TAKE_ASSESSMENT,
+  CONSEQUENCE_ASSESSMENT,
   candidateEditorialDecision,
   editorialAssessmentRequest,
   parseEditorialAssessment,
@@ -228,7 +228,7 @@ export function computeRubricHash(): string {
   return createHash('sha256')
     .update(JSON.stringify({
       criticVersion: ORIGINAL_EDITORIAL_CRITIC_VERSION,
-      rubric: GROUNDED_TAKE_ASSESSMENT,
+      rubric: CONSEQUENCE_ASSESSMENT,
     }))
     .digest('hex')
     .slice(0, 16);

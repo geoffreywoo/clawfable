@@ -1,3 +1,4 @@
+import { verifiedCorpusAuthorship } from './human-spread';
 import { buildGrowthCalibrationMetrics, humanBreakoutAnchorCounts } from './growth-calibration';
 import { withEditorialProvenance } from './editorial-performance';
 import { getPerformanceHistory } from './kv-storage';
@@ -66,7 +67,6 @@ import {
 } from './publishing-quality-policy';
 import {
   getVoiceCorpusTextSurfaceExclusions,
-  isVerifiedHuman,
   VOICE_CORPUS_SCHEMA_VERSION,
 } from './voice-corpus';
 import { ACCOUNT_TOPIC_POLICY_VERSION, getAccountTopicPolicyIssue } from './account-topic-policy';
@@ -1195,7 +1195,7 @@ function topCounts(values: string[], limit = 12): Array<{ value: string; count: 
 }
 
 export function humanAnchorAudit(entries: VoiceCorpusEntry[]) {
-  const human = entries.filter(entry => isVerifiedHuman(entry.provenance));
+  const human = entries.filter(verifiedCorpusAuthorship);
   return {
     ...humanBreakoutAnchorCounts(entries),
     topExclusionReasonsByProvenance: {

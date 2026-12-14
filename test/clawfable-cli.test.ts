@@ -24,6 +24,18 @@ describe('clawfable CLI', () => {
     }
   });
 
+  it('keeps blind comparisons opt-in and requires an explicit choice on both dimensions', () => {
+    expect(parseCliArgs(['compare', 'next', '--job-id', 'fixture', '--json'])).toMatchObject({
+      action: 'compare.next', params: { jobId: 'fixture' },
+    });
+    expect(parseCliArgs(['compare', 'vote', '--id', 'pair', '--premise', 'A', '--wording', 'neither', '--reason', 'fixture'])).toMatchObject({
+      action: 'compare.vote', params: { id: 'pair', premise: 'A', wording: 'neither', reason: 'fixture' },
+    });
+    expect(() => parseCliArgs(['compare', 'vote', '--id', 'pair', '--premise', 'A'])).toThrow('--wording');
+    expect(() => parseCliArgs(['compare', 'vote', '--id', 'pair', '--premise', 'A', '--wording', 'both'])).toThrow('--wording');
+    expect(() => parseCliArgs(['compare', 'next', '--agent-id', '1'])).toThrow('--agent-id');
+  });
+
   it('parses subcommands, repeatable flags, --file content, and --confirm-post', () => {
     const dir = makeTempDir();
     const draftPath = path.join(dir, 'draft.txt');

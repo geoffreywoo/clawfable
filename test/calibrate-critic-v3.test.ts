@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { AUTHORED_VOICE_POLICY_VERSION } from '@/lib/authored-voice-policy';
-import { GROUNDED_TAKE_ASSESSMENT, editorialAssessmentRequest } from '@/lib/editorial-contract';
+import { CONSEQUENCE_ASSESSMENT, editorialAssessmentRequest } from '@/lib/editorial-contract';
 import { GROUNDED_TAKE_POLICY_VERSION } from '@/lib/grounded-take-policy';
 import {
   GEOFFREY_KNOWN_BAD_EVAL,
@@ -95,8 +95,8 @@ describe('calibrate-critic-v3 harness', () => {
     expect(batches1).toHaveLength(6);
     expect(batches1.map((b) => b.requestKey)).toEqual(batches2.map((b) => b.requestKey));
 
-    expect(batches1[0].system).toContain(GROUNDED_TAKE_ASSESSMENT);
-    expect(batches1[0].system).toContain('Topic overlap with a calibrationFlop alone is not a flop signal.');
+    expect(batches1[0].system).toContain(CONSEQUENCE_ASSESSMENT);
+    expect(batches1[0].system).toContain('Topic overlap alone carries no penalty.');
     expect(batches1[0].prompt).toContain('calibrationFlops');
   });
 

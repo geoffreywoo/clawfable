@@ -8,6 +8,7 @@ import type { PortfolioCompanyGenerationContext, VoiceCorpusAuthorshipProvenance
 import type { VerifiedEntityMention } from './entity-mentions';
 import { isGeoffreyVoiceProfile } from './account-taste';
 import { GEOFFREY_SUPPRESSED_AUTONOMOUS_COMPANIES, GEOFFREY_PREFERRED_AUTONOMOUS_COMPANIES } from './geoffrey-company-amplification';
+import type { EditorialComparisonGuidance } from './editorial-comparison';
 import type { EditorialSteeringGuidance } from './editorial-steering';
 import type { ApprovedEditExample } from './learning-loop';
 import type { EditorialSpreadComparison } from './editorial-topic-learning';
@@ -58,7 +59,9 @@ export interface OriginalVoiceExample {
 export interface OriginalEditorialContext extends EditorialContext {
   priorWinningPostId?: string;
   contextVersion: typeof SUPPORTED_ORIGINAL_CONTEXT_VERSIONS[number];
-  author: { accountHandle: string | null; summary: string; topics: string[] };
+  author: { accountHandle: string | null; summary: string; topics: string[]; ownerThesis?: string };
+  /** Older paid jobs must replay the exact original premise comparison request. */
+  premiseJudgePolicy?: 'owner-briefs-1';
   subject: Pick<SubjectPacket, 'subject' | 'sourceIds' | 'observedAt' | 'expiresAt' | 'permittedModes'>;
   ownerRestrictions: OriginalOwnerGuidance[];
   stylePreferences: OriginalOwnerGuidance[];
@@ -73,6 +76,7 @@ export interface OriginalEditorialContext extends EditorialContext {
   /** Optional owner preferences and whole accepted edits, frozen with this job. */
   editorialSteering?: EditorialSteeringGuidance[];
   acceptedEdits?: ApprovedEditExample[];
+  ownerComparisons?: EditorialComparisonGuidance[];
   spreadEvidence?: EditorialSpreadComparison[];
   viralityLessons?: ObservedLessons['viralityLessons'];
   frontierForecastProfile?: ObservedLessons['frontierForecastProfile'];
@@ -234,6 +238,7 @@ export function buildOriginalEditorialContext(input: {
   voiceExamples: OriginalVoiceExample[];
   editorialSteering?: EditorialSteeringGuidance[];
   acceptedEdits?: ApprovedEditExample[];
+  ownerComparisons?: EditorialComparisonGuidance[];
   spreadEvidence?: EditorialSpreadComparison[];
   viralityLessons?: ObservedLessons['viralityLessons'];
   frontierForecastProfile?: ObservedLessons['frontierForecastProfile'];
@@ -276,6 +281,7 @@ export function buildOriginalEditorialContext(input: {
   const calibrationFlops = (input.calibrationFlops || []).slice(0, 2).map(flop => ({ ...flop }));
   const context: OriginalEditorialContext = {
     contextVersion: ORIGINAL_EDITORIAL_CONTEXT_VERSION,
+    premiseJudgePolicy: 'owner-briefs-1',
     ...(input.styleMode === 'shitpoast' ? { styleMode: input.styleMode } : {}),
     ...(input.priorWinningPostId ? { priorWinningPostId: input.priorWinningPostId } : {}),
     authoredVoicePolicy: AUTHORED_VOICE_POLICY_VERSION,
@@ -284,6 +290,7 @@ export function buildOriginalEditorialContext(input: {
       secondOrderAgiPolicy: SECOND_ORDER_AGI_POLICY_VERSION,
     } : {}),
     author: { accountHandle: profile.accountHandle ? boundedText(profile.accountHandle, 'accountHandle', 160) : null,
+      ...(profile.ownerThesis?.trim() ? { ownerThesis: profile.ownerThesis.trim() } : {}),
       summary: boundedText(profile.summary, 'summary', 900), topics: unique(profile.topics).map(topic => boundedText(topic, 'topic', 120)) },
     subject: { subject: boundedText(input.subject.subject, 'subject', 1600), sourceIds: input.subject.sourceIds.map(id => boundedText(id, 'sourceId', 160)), observedAt: input.subject.observedAt,
       expiresAt: input.subject.expiresAt, permittedModes: [...input.subject.permittedModes] },
@@ -329,6 +336,17 @@ export function buildOriginalEditorialContext(input: {
       context.acceptedEdits = next;
   }
   const topic = (input.editorialTopic || input.subject.subject).trim().toLowerCase();
+  // Use only the human explanation and labels for a topic in this pair. The draft text
+  // stays in the candidate store. These comparisons never become accepted edits or voice anchors.
+  const topicKey = (value: string) => value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+  for (const row of input.ownerComparisons || []) {
+    if ((context.ownerComparisons?.length || 0) >= 2) break;
+    if (!row.reason.trim() || row.reason.length > 280 || ![row.topicA, row.topicB].some(key => topicKey(key) === topicKey(topic))) continue;
+    const { id, topicA, topicB, premise, wording, reason } = row;
+    const next = [...context.ownerComparisons || [], { id, topicA, topicB, premise, wording, reason }];
+    if (modelCharacters({ ...context, ownerComparisons: next }) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS)
+      context.ownerComparisons = next;
+  }
   const insights = {
     ...(input.viralityLessons?.length ? { viralityLessons: input.viralityLessons.slice(0, 3) } : {}),
     ...(input.frontierForecastProfile?.length ? { frontierForecastProfile: input.frontierForecastProfile.slice(0, 3) } : {}),

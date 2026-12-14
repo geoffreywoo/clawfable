@@ -5,7 +5,7 @@ import { humanAnchorAudit } from '@/lib/generation-quality-audit';
 import { buildCalibratorSamples, buildGrowthCalibrationMetrics } from '@/lib/growth-calibration';
 import { blendCalibratedOutcome, extractCalibratorFeatures, fitOutcomeCalibrator, minimumQualifiedCvAuroc, predictOutcomeCalibrator, type CalibratorSample } from '@/lib/outcome-calibrator';
 import { buildHumanBaseline, reachesBreakoutPercentile } from '@/lib/human-spread';
-import { endorsementGatedSpreadEngagement } from '@/lib/performance-signals';
+import { endorsementGatedSpreadEngagement, median, spreadPercentile } from '@/lib/performance-signals';
 import { seededBanditRandom } from '@/lib/bandit-sampling';
 import { editorialTweet } from './fixtures/original-editorial-receipt';
 import { buildBanditPolicy } from '@/lib/bandit';
@@ -37,7 +37,13 @@ const measuredTraining = archive.training.map(archived), native = archive.native
 const december = archive.decemberLowSpread.map(archived), registers = archive.registerControls.map(archived);
 const reference = archive.humanReference.map(([id, posted, checked, ...counts]) =>
   archived([id, 'timeline', '', '', posted, checked, ...counts, null, false]));
-const baseline = buildHumanBaseline(reference, NOW);
+// Keep the original count-only benchmark labels reproducible. The archive lacks
+// copy and authorship receipts, so it cannot seed a verified owner baseline.
+const avgLikes = median(reference.map(row => row.likes), 0), avgRetweets = median(reference.map(row => row.retweets), 0);
+const historicalSpreads = reference.map(row => endorsementGatedSpreadEngagement(row, { avgLikes, avgRetweets }));
+const baseline = { ...buildHumanBaseline([], NOW), avgLikes, avgRetweets, likes: avgLikes, retweets: avgRetweets,
+  sampleCount: reference.length, p50: median(historicalSpreads, 0), p75: spreadPercentile(historicalSpreads, .75),
+  p90: spreadPercentile(historicalSpreads, .90) };
 const spread = (r: TweetPerformance) => endorsementGatedSpreadEngagement(r, baseline);
 const standalone = (r: TweetPerformance) => !r.referenceType && !r.hasMedia && !/https?:\/\//.test(r.content);
 const bangers = native.filter(row => standalone(row) && reachesBreakoutPercentile(spread(row), baseline.p90));
@@ -269,7 +275,8 @@ describe('frozen @geoffwoo virality benchmark', () => {
       permutations: permutations.length, meanNullCv, meanNullHeldOut, activeNull: permutations.filter(p => p.active).length }));
   }, 60_000);
 
-  it('keeps the frozen account telemetry inactive against its full human reference', () => {
+  it('keeps frozen account telemetry inactive against the historical count-only reference', () => {
+    expect(buildHumanBaseline(reference, NOW).sampleCount).toBe(0);
     expect(baseline).toMatchObject({ sampleCount: 89, p90: 336 });
     const history = enriched(all);
     const recordedGenerated = history.filter(row => row.source === 'autopilot').map(row => ({

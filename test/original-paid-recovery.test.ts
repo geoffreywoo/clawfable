@@ -219,6 +219,22 @@ describe('bounded paid-original recovery capture', () => {
     expect(next.checkpoints.ideas_ready).toBeUndefined();
   });
 
+  it('freezes the winner’s sibling exclusions before compatible recovery removes the winner from normalization', async () => {
+    const agentId = `paid-recovery-siblings-${crypto.randomUUID()}`;
+    const session = new GenerationJobSession(agentId, (await claimGenerationJob(agentId,
+      { durableGeneration: true }, 'old-policy'))!);
+    const old = fixture(3);
+    await session.write(job => ({ ...job, status: 'queued', owner: null, leaseUntil: 0,
+      checkpoints: { ...old.checkpoints, selectedIdeas: ['idea-0'], queuedIdeas: ['idea-0'],
+        reserveIdeas: ['idea-1', 'idea-2'] } }));
+    const next = (await claimGenerationJob(agentId, {}, 'new-policy', Date.now(), () => true))!;
+    expect(next.checkpoints[ORIGINAL_PAID_RECOVERY_KEY]).toMatchObject({
+      excludedIdeaIds: ['idea-0', 'idea-2'],
+      entries: [{ idea: { id: 'idea-1' } }, { idea: { id: 'idea-2' }, drafts: old.checkpoints['drafts_ready:idea-2'] }],
+    });
+    expect(next.checkpoints.queuedIdeas).toEqual(['idea-0']);
+  });
+
   it('records successful queue acknowledgements without confusing attempted or rejected queue insertions', async () => {
     const agentId = `paid-recovery-queued-${crypto.randomUUID()}`;
     const session = new GenerationJobSession(agentId, (await claimGenerationJob(agentId, {}, 'policy'))!);

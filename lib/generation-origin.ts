@@ -1,3 +1,4 @@
+import { hasUnbackedPremise } from './editorial-specificity';
 import type { Tweet } from './types';
 import { getOriginalAssessmentReceiptIssue, hasCurrentProductionEditorialReceipt } from './original-assessment-receipt';
 import {
@@ -56,6 +57,10 @@ export function getGeneratedPublishIssue(
   if (assessmentIssue) return assessmentIssue;
   if (tweet.pipelineVersion === 'v2') {
     const productionEditorial = hasCurrentProductionEditorialReceipt(tweet, { agentId: options.agentId });
+    if (productionEditorial && tweet.content && hasUnbackedPremise(tweet.content,
+      tweet.assessmentReceipt?.evidence?.length ? tweet.sourceEvidenceTexts : [])) {
+      return 'The original assumes an unsupported factual premise.';
+    }
     const qualityPolicyVersion = getPublishingV2QualityPolicyVersion(
       tweet.generationSurface,
       options.accountHandle,

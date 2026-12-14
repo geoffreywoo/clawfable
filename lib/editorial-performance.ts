@@ -1,10 +1,10 @@
 import { getPerformanceHistory, getVoiceCorpusSnapshot } from './kv-storage';
-import { buildHumanBaseline, latestMatureMeasurements, reachesBreakoutPercentile, verifiedHumanOriginal } from './human-spread';
+import { buildHumanBaseline, latestMatureMeasurements, reachesBreakoutPercentile, verifiedHumanOriginal, withEditorialProvenance } from './human-spread';
 import { endorsementGatedSpreadEngagement } from './performance-signals';
 import { buildFrontierForecastLearningProfile } from './frontier-forecast-learning';
 import { canonicalizeLearningTopic } from './learning-topic';
 import { classifyGeoffreyTopicDomain } from './source-planner';
-import type { TweetPerformance, VoiceCorpusSnapshot } from './types';
+import type { TweetPerformance } from './types';
 
 /** Attach corpus authorship only to the exact public copy it classified. */
 export async function loadEditorialPerformance(agentId: string, limit = 5000): Promise<TweetPerformance[]> {
@@ -14,18 +14,7 @@ export async function loadEditorialPerformance(agentId: string, limit = 5000): P
   return withEditorialProvenance(agentId, rawHistory, corpus);
 }
 
-export function withEditorialProvenance(agentId: string, rawHistory: TweetPerformance[], corpus: VoiceCorpusSnapshot | null): TweetPerformance[] {
-  const history = rawHistory.filter(row => !row.agentId || row.agentId === agentId);
-  if (!corpus || corpus.agentId !== agentId) return history;
-  const byId = new Map(corpus.entries.map(entry => [entry.xTweetId, entry]));
-  return history.map(row => {
-    const entry = byId.get(row.xTweetId);
-    if (!entry) return row;
-    if (entry.content !== row.content) return { ...row, authorshipProvenance: 'unknown' };
-    return { ...row, source: entry.source || row.source, authorshipProvenance: entry.provenance,
-      voiceCorpusDispositions: entry.dispositions, voiceCorpusVersion: corpus.snapshotId };
-  });
-}
+export { withEditorialProvenance };
 
 export function observedEditorialExamples(history: TweetPerformance[], now: number) {
   const baseline = buildHumanBaseline(history, now);

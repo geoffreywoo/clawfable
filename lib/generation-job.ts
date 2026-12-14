@@ -9,6 +9,9 @@ import type { IdeaCandidate } from './types';
 
 export const GENERATION_JOB_VERSION = 'durable-original-2';
 export const GENERATION_JOB_NAMESPACE = 'generation-job';
+// A deterministic rejection after the bounded recovery, or paid invalid
+// assessment, cannot improve on replay. Preserve it in the job archive.
+const terminalCopyErrors = new Set(['copy_judgment_schema_rejected', 'copy_judgment_invalid_assessment']);
 export interface GenerationJob {
   experimentHoldout?: boolean;
   version: string;
@@ -53,7 +56,7 @@ export async function claimGenerationJob(agentId: string, input: unknown, policy
     if (current && current.leaseUntil > now && current.owner) return {value: current, result: null, skip: true};
     // A policy change or expired subject cannot reset today's account allowance.
     if (current?.blocker === 'budget_daily_exhausted' && current.nextAttemptAt > now) return {value: current, result: null, skip: true};
-    const batchCooldown = current?.status === 'failed' && ['quality_empty','no_qualified_context','budget_job_exhausted','queue_rejected'].includes(current.blocker || '');
+    const batchCooldown = current?.status === 'failed' && (terminalCopyErrors.has(current.blocker || '') || ['quality_empty','no_qualified_context','budget_job_exhausted','queue_rejected'].includes(current.blocker || ''));
     const expiredBatchCooldown = current?.status === 'failed' && (current.checkpoints.expiredIdeaIds as string[] | undefined)?.length
       && ['subject_expired', 'stale_evidence'].includes(current.blocker || '');
     if (current && current.nextAttemptAt > now && current.policy === policy && (current.expiresAt > now || batchCooldown || expiredBatchCooldown)) return {value: current, result: null, skip: true};
@@ -70,6 +73,13 @@ export async function claimGenerationJob(agentId: string, input: unknown, policy
       // policy. Preserve raw paid response checkpoints: identical stage
       // contracts replay, changed prompts buy only that affected stage.
       const paidRecovery = captureOriginalPaidRecovery(current);
+      // Normalization drops the original winner. Freeze its brief exclusion
+      // before that happens, retaining every paid draft as audit evidence.
+      if (paidRecovery && (current.input as { durableGeneration?: boolean } | null)?.durableGeneration) {
+        const queued = new Set(current.checkpoints.queuedIdeas as string[] || []);
+        const siblings = queuedOriginalSiblingIds(paidRecovery.ideas, queued);
+        paidRecovery.excludedIdeaIds = [...new Set([...paidRecovery.excludedIdeaIds, ...siblings])];
+      }
       value.status='running';value.result=undefined;value.blocker=null;value.nextAttemptAt=0;
       value.checkpoints = Object.fromEntries(Object.entries(current.checkpoints).filter(([key]) =>
         !['ideaNormalizationVersion', 'ideas_ready', 'subjects_ready', 'briefs', 'tournamentWinnerIdea'].includes(key)
@@ -155,16 +165,16 @@ export class GenerationJobSession {
     const dailyBudgetExhausted = outcome === 'budget_exhausted' && options.budgetScope === 'daily';
     const reserve = outcome === 'quality_empty' && !this.deferred && (this.job.checkpoints.reserveIdeas as string[] || []).length > 0;
     if (reserve) await this.write(current=>({...current,checkpoints:{...current.checkpoints,attemptedIdeas:[...current.checkpoints.attemptedIdeas as string[] || [],...current.checkpoints.selectedIdeas as string[] || []]}}));
-    // Anything other than a completed editorial/context decision remains
-    // resumable. New provider/storage error codes must not discard paid work.
-    const operational = !result.length && !jobBudgetExhausted && (reserve || this.deferred || !['quality_empty','no_qualified_context','payment_required','voice_not_ready','subject_expired','stale_evidence'].includes(outcome));
+    // Unknown provider/storage errors remain resumable.
+    const terminalCopyError = this.job.stage === 'copy_judgment' && terminalCopyErrors.has(outcome);
+    const operational = !result.length && !jobBudgetExhausted && !terminalCopyError && (reserve || this.deferred || !['quality_empty','no_qualified_context','payment_required','voice_not_ready','subject_expired','stale_evidence'].includes(outcome));
     await this.write(current => ({...current, result:result.length ? result : undefined,
       // Repeated provider trouble must not discard paid stages and restart
       // ideation. Keep the job resumable while it is valid, with capped backoff.
       status:result.length ? 'assessed' : operational ? 'deferred' : 'failed',
       blocker:result.length ? null : jobBudgetExhausted ? 'budget_job_exhausted' : dailyBudgetExhausted ? 'budget_daily_exhausted' : this.deferred ? 'stage_deferred' : reserve ? 'reserve_ready' : outcome,
       failures:current.failures + (operational && !this.deferred && !reserve && !dailyBudgetExhausted ? 1 : 0),
-      nextAttemptAt: result.length ? 0 : dailyBudgetExhausted ? nextAiBudgetDayAt(now) : outcome === 'malformed_output' ? current.expiresAt : now + (reserve || this.deferred ? 1000 : jobBudgetExhausted || ['quality_empty','no_qualified_context'].includes(outcome) ? 30*60_000 : Math.min(120,10*2**current.failures)*60_000),
+      nextAttemptAt: result.length ? 0 : dailyBudgetExhausted ? nextAiBudgetDayAt(now) : outcome === 'malformed_output' ? current.expiresAt : now + (reserve || this.deferred ? 1000 : jobBudgetExhausted || terminalCopyError || ['quality_empty','no_qualified_context'].includes(outcome) ? 30*60_000 : Math.min(120,10*2**current.failures)*60_000),
       owner:result.length ? current.owner : null,leaseUntil:result.length ? current.leaseUntil : 0}));
   }
 }

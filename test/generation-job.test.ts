@@ -212,6 +212,25 @@ describe('durable generation jobs',()=>{
   expect(await getGenerationJob(agentId)).toMatchObject({status:'failed',blocker:'queue_rejected',result:[{id:'draft-a'}]});
   expect((await getGenerationJob(agentId))!.nextAttemptAt).toBeGreaterThanOrEqual(before+30*60_000);
  });
+ it.each(['copy_judgment_schema_rejected', 'copy_judgment_invalid_assessment'])(
+  'archives paid work and permits a new job after a bounded cooldown for %s', async outcome => {
+   const agentId = 'job-recovery-' + crypto.randomUUID();
+   const session = new GenerationJobSession(agentId, (await claimGenerationJob(agentId, {}, 'p'))!);
+   await session.checkpoint('drafts_ready:idea', async () => [{ id: 'draft', status: 'pending_assessment' }]);
+   await session.write(job => ({ ...job, stage: 'copy_judgment', failures: 7 }));
+   const before = Date.now();
+   await session.finish([], outcome);
+   expect(session.job).toMatchObject({ status: 'failed', blocker: outcome, owner: null, leaseUntil: 0 });
+   expect(session.job.nextAttemptAt).toBeGreaterThanOrEqual(before + 30 * 60_000);
+   expect(session.job.nextAttemptAt).toBeLessThanOrEqual(Date.now() + 30 * 60_000);
+   expect(await claimGenerationJob(agentId, {}, 'p', session.job.nextAttemptAt - 1)).toBeNull();
+   const next = await claimGenerationJob(agentId, {}, 'p', session.job.nextAttemptAt + 1);
+   expect(next?.id).not.toEqual(session.job.id);
+   expect(next?.status).toBe('running');
+   expect((await getGenerationJobRecord(agentId, session.job.id))?.checkpoints['drafts_ready:idea'])
+    .toEqual([{ id: 'draft', status: 'pending_assessment' }]);
+  },
+ );
  it('does not discard paid work after repeated provider failures',async()=>{
   let job=(await claimGenerationJob('job-long-outage',{},'p'))!;
   const session=new GenerationJobSession('job-long-outage',job);

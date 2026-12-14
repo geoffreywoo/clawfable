@@ -1,6 +1,4 @@
-import { loadEditorialPerformance } from './editorial-performance';
-import { latestMatureMeasurements } from './human-spread';
-import { unionHumanOriginals } from './original-repetition';
+import { liveRepetitionHistory } from './original-publishing-history';
 import { isCurrentSourceEvidence } from './source-validity';
 import { repairTweetIndexes } from './kv-storage';
 import { durableGenerationEnabled, acknowledgeGenerationQueue, recordGenerationCanary, getGenerationCanary, getGenerationJob } from './generation-job';
@@ -373,18 +371,6 @@ export function getQueuedSourceCopyIssue(tweet: Tweet): string | null {
     : null;
 }
 
-async function liveRepetitionHistory(agentId: string, tweets: Tweet[], candidates: Array<{ assessmentReceipt?: Tweet['assessmentReceipt'] }>) {
-  // Consult external history only for returns whose frozen proof uses timeline originals.
-  const external = candidates.some(row => {
-    const proof = row.assessmentReceipt?.editorialDecision?.repetition;
-    return isValidOriginalRepetitionProof(proof) && proof.assessment.verdict === 'repeat' && (proof.history.includesExternalOriginals || proof.matchedPosts.some(p => p.tweetId.startsWith('timeline:'))
-      || proof.history.recentOriginals.some(p => p.tweetId.startsWith('timeline:'))
-      || proof.comparedPosts.some(p => p.tweetId.startsWith('timeline:')));
-  });
-  if (!external) return tweets;
-  return unionHumanOriginals(tweets, latestMatureMeasurements(await loadEditorialPerformance(agentId), Date.now()), agentId);
-}
-
 /** Only the exact historical identities approved for a spaced return bypass fuzzy checks. */
 function repetitionAwareFuzzyHistory(
   candidate: Pick<Tweet, 'content' | 'assessmentReceipt'> & { id?: string },
@@ -483,7 +469,7 @@ async function rescoreQueuedTweetsForCurrentPolicy(
   const requiredAutopostMargin = getPublishingV2AutopostQualityMargin(agent.handle);
   const currentVoiceCorpusVersion = context?.learnings?.voiceCorpus?.snapshotId || null;
   const repetitionHistory = (context as QueuedNativeVoiceContext)?.repetitionHistory || await liveRepetitionHistory(agent.id,
-    context?.allTweets || (queuedTweets.some(tweet => tweet.assessmentReceipt?.editorialDecision?.repetition) ? await getTweets(agent.id) : []), queuedTweets);
+    context?.allTweets || (queuedTweets.some(tweet => tweet.generationSurface === 'original' || tweet.assessmentReceipt?.editorialDecision?.repetition) ? await getTweets(agent.id) : []), queuedTweets);
   const needsEvidence = queuedTweets.some(t=>t.assessmentReceipt?.evidence?.length);
   const [currentSources,currentStories] = needsEvidence ? await Promise.all([getSourceDocuments(agent.id),getStoryClusters(agent.id)]) : [[],[]];
   for (const tweet of queuedTweets) {
@@ -860,7 +846,7 @@ async function validateQueuedTweetsForPosting(
   prebuiltContext?: Awaited<ReturnType<typeof buildGenerationContext>>,
 ): Promise<Tweet[]> {
   const baseContext = prebuiltContext ?? await buildGenerationContext(agent, { negativeLimit: 10, directiveLimit: 10 });
-  const nativeContext = { ...baseContext, repetitionHistory: await liveRepetitionHistory(agent.id, baseContext.allTweets, queuedTweets),
+  const nativeContext = { ...baseContext, repetitionHistory: await liveRepetitionHistory(agent.id, baseContext.allTweets || await getTweets(agent.id), queuedTweets),
     recentOriginalLog: recentLog.filter(isSuccessfulOriginalPostLogEntry) };
   const semanticHistoryContent = [...new Set([
     ...recentPostedContent,
@@ -1933,9 +1919,9 @@ export async function refillQueue(
     const contentMixHistory = [...admissionHistory];
     let repetitionHistory = [...admissionHistory];
     let includedTimeline = false;
-    const refreshReturnHistory = async (candidate: Pick<Tweet, 'assessmentReceipt'>) => {
+    const refreshReturnHistory = async (candidate: Pick<Tweet, 'assessmentReceipt' | 'contentProvenance' | 'generationSurface'>) => {
       if (includedTimeline) return;
-      const history = await liveRepetitionHistory(agent.id, repetitionHistory, [candidate]);
+      const history = await liveRepetitionHistory(agent.id, repetitionHistory, [candidate, ...allBatch]);
       includedTimeline = history !== repetitionHistory;
       repetitionHistory = history;
     };

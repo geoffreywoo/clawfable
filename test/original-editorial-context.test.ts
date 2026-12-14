@@ -13,6 +13,8 @@ import type { SubjectPacket } from '@/lib/subject-packet';
 import { buildAntiFundPortfolioContext, getAntiFundPortfolioCompany } from '@/lib/antifund-portfolio';
 import { buildOriginalRepetitionContext } from '@/lib/original-repetition';
 import { originalModelContext } from '@/lib/original-prompts';
+import { buildOriginalPremiseJudgePrompt } from '@/lib/original-premise-judgment';
+import { parseSoulMd } from '@/lib/soul-parser';
 import publicHistory from './fixtures/original-repetition-public-history-20261022.json';
 
 const profile: VoiceProfile = { accountHandle: 'geoffwoo', summary: 'Founder and investor.', topics: ['AI', 'manufacturing'], tone: 'direct', communicationStyle: 'casual; fragments are fine', antiGoals: ['Never invent personal experience.'] };
@@ -81,6 +83,18 @@ describe('stable original author identity', () => {
 });
 
 describe('one original editorial context', () => {
+  it('keeps each complete owner restriction, including the fifth, or fails before a paid call', () => {
+    const source = '# SOUL.md\n## Voice\nOpen on a decision. Leave the question open.\n## Anti-goals\n'
+      + '- Never A.\n- Never B.\n- Never C.\n- Never D.\n- Never share ' + 'a private '.repeat(40) + 'detail.';
+    const parsed = parseSoulMd('Geoffrey', source);
+    const model = originalModelContext(build({ voiceProfile: parsed }));
+    expect(model.ownerRestrictions).toEqual(parsed.antiGoals);
+    expect(model.ownerRestrictions[4]).toMatch(/detail\.$/);
+    expect(model.stylePreferences).toContain('Open on a decision. Leave the question open.');
+    expect(() => build({ voiceProfile: parseSoulMd('Geoffrey', source + 'x'.repeat(1600)) }))
+      .toThrow('original_editorial_context_limit:guidance.soul:anti-goal:4');
+  });
+
   it('isolates the real enriched-profile shape from legacy rubrics, example banks and model lessons', () => {
     const enrichedStyle = [
       'casual; fragments are fine',
@@ -330,6 +344,84 @@ describe('one original editorial context', () => {
     expect(originalModelContext(context, { fullRepetition: true }).repetitionHistory!.comparators).toHaveLength(24);
     expect(context.repetitionHistory!.comparators.some(row => row.tweetId === '12582')).toBe(true);
     expect(repetitionHistory).toEqual(originalHistory);
+  });
+});
+
+describe('independent premise comparison', () => {
+  const brief = (id: string) => ({
+    id, evidenceMode: 'operator_opinion' as const,
+    editorialContext: build({
+      voiceProfile: { ...profile, ownerThesis: 'Costs are falling faster than markets expect.' },
+      editorialSteering: [
+        { id: 'stop', instruction: 'Stop writing about airlines.', kind: 'topic', scope: 'standing', topic: 'airlines',
+          ownerUserId: 'private-owner-id', provenance: 'explicit_authenticated_owner' },
+        { id: 'prefer', instruction: 'Name the party paying for the delay.', kind: 'take', scope: 'one_off',
+          ownerUserId: 'private-owner-id', provenance: 'explicit_authenticated_owner' },
+      ],
+      ownerGuidance: [{ id: 'local', kind: 'restriction', source: 'owner_directive', text: 'Never mention client ' + id + '.' }],
+      voiceExamples: Array.from({ length: 6 }, (_, i) => example(id + i, { selectionReason: i === 5 ? 'breakout' : 'authored_range' })),
+      acceptedEdits: [{ signalId: id, before: id + ' old phrasing', after: id + ' new phrasing', lesson: 'Shorter.', createdAt: '2026-12-12' }],
+      subject: { ...subject, supportedFacts: [id + ' approved fact'] },
+    }),
+  });
+  const idea = (briefId: string) => ({ id: 'idea-' + briefId, topic: 'AI', briefId, claim: 'Power prices constrain inference.' });
+
+  it('binds all six examples, edits, restrictions and facts to the correct brief, with common steering once', () => {
+    const subjects = [brief('first'), brief('second')];
+    const { prompt, system } = buildOriginalPremiseJudgePrompt(subjects, [idea('second'), idea('first')]);
+    const body = JSON.parse(prompt);
+    expect(body.ownerThesis).toEqual(subjects[0].editorialContext.author.ownerThesis);
+    expect(system).toContain('Owner restrictions bind');
+    expect(body.editorialSteering.map((rule: any) => rule.instruction)).toEqual([
+      'Stop writing about airlines.', 'Name the party paying for the delay.',
+    ]);
+    expect(prompt).not.toContain('private-owner-id');
+    expect(body.premises.map((row: any) => row.briefId)).toEqual(['second', 'first']);
+    expect(body.voiceExamples).toBeUndefined();
+    for (const { id, editorialContext } of subjects) {
+      const input = body.briefContexts[id];
+      expect(input.voiceExamples).toEqual(editorialContext.voiceExamples);
+      expect(input.acceptedEdits).toEqual(originalModelContext(editorialContext).acceptedEdits);
+      expect(input.ownerRestrictions).toEqual(originalModelContext(editorialContext).ownerRestrictions);
+      expect(input.supportedFacts).toEqual(editorialContext.supportedFacts);
+    }
+    const single = JSON.parse(buildOriginalPremiseJudgePrompt(subjects, [idea('second')]).prompt);
+    expect(single.voiceExamples).toEqual(subjects[1].editorialContext.voiceExamples);
+    expect(single.breakoutExampleIndices).toEqual([5]);
+    expect(JSON.stringify(single)).not.toContain('first');
+    expect(() => buildOriginalPremiseJudgePrompt(subjects, [idea('missing')])).toThrow('original_premise_context_missing');
+  });
+
+  it('scopes at most two owner explanations to matching topics and strips internal references from the judge', () => {
+    const row = { id: 'private-pair-0', topicA: 'SALES', topicB: 'ai', premise: 'B' as const, wording: 'neither' as const, reason: 'test explanation' };
+    const ownerComparisons = [{ ...row, reason: ' ' }, { ...row, reason: 'a'.repeat(281) },
+      row, { ...row, id: 'private-pair-1' }, { ...row, id: 'private-pair-2' }];
+    const context = build({ editorialTopic: 'AI', ownerComparisons });
+    expect(context.ownerComparisons?.map(value => value.id)).toEqual(['private-pair-0', 'private-pair-1']);
+    expect(build({ editorialTopic: 'retail', ownerComparisons }).ownerComparisons).toBeUndefined();
+    expect(build({ editorialTopic: 'sales', ownerComparisons }).ownerComparisons).toHaveLength(2);
+    const a = { ...brief('a'), editorialContext: context };
+    const b = brief('b');
+    const { prompt } = buildOriginalPremiseJudgePrompt([a, b], [idea('a'), idea('b')]);
+    const { briefContexts } = JSON.parse(prompt);
+    expect(briefContexts.a.ownerComparisons).toEqual(originalModelContext(context).ownerComparisons);
+    expect(briefContexts.a.ownerComparisons[0]).toMatchObject({ premise: 'B', wording: 'neither', reason: 'test explanation' });
+    expect(briefContexts.b.ownerComparisons).toBeUndefined();
+    expect(prompt).not.toContain('private-pair-');
+    expect(context.acceptedEdits).toBeUndefined();
+    expect(context.supportedFacts).not.toContain('test explanation');
+    expect(context.voiceExamples).not.toContain('test explanation');
+  });
+
+  it('preserves the previous prompt for a frozen job without the new policy marker', () => {
+    const entry = brief('old');
+    delete entry.editorialContext.premiseJudgePolicy;
+    const { system, prompt } = buildOriginalPremiseJudgePrompt([entry], [idea('old')]);
+    expect(system).not.toContain('briefContexts');
+    expect(prompt).toBe(JSON.stringify({
+      authorSummary: profile.summary, voiceExamples: entry.editorialContext.voiceExamples.slice(0, 3),
+      premises: [{ id: 'idea-old', topic: 'AI', thought: idea('old').claim, evidenceMode: entry.evidenceMode }],
+    }));
   });
 });
 

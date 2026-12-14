@@ -3,7 +3,7 @@ import type { TweetPerformance } from './types';
 import { computeRelativeSpreadSignal, isMaturePerformance, type PerformanceSignalBaseline } from './performance-signals';
 import { computeActionRewards } from './virality-signals';
 
-export const PERFORMANCE_REWARD_DERIVATION_VERSION = 'human-amplification-v3';
+export const PERFORMANCE_REWARD_DERIVATION_VERSION = 'human-amplification-v4';
 
 /** Recompute derived rewards from measured metrics; never mutate stored evidence. */
 export function deriveMaturePerformanceReward(entry: TweetPerformance, baseline: PerformanceSignalBaseline): TweetPerformance {
@@ -25,7 +25,7 @@ export function deriveMaturePerformanceReward(entry: TweetPerformance, baseline:
   };
 }
 
-export function deriveMaturePerformanceRewards(history: TweetPerformance[]): TweetPerformance[] {
-  const baseline = buildHumanBaseline(history);
+export function deriveMaturePerformanceRewards(history: TweetPerformance[], measurements = history): TweetPerformance[] {
+  const baseline = buildHumanBaseline(measurements);
   return history.map((entry) => deriveMaturePerformanceReward(entry, baseline));
 }

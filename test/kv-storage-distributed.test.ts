@@ -1,4 +1,4 @@
-import { buildHumanBaseline } from '@/lib/human-spread';
+import { buildHumanBaseline, withEditorialProvenance } from '@/lib/human-spread';
 import * as learningEvidence from '@/lib/learning-evidence';
 import { normalizeSourceBrief } from '@/lib/source-brief';
 import { normalizeCandidateDisposition } from '@/lib/candidate-disposition';
@@ -113,6 +113,7 @@ function independentStorage(server: ReturnType<typeof redisServer>): typeof impo
     './performance-signals': { isMaturePerformance },
     './learning-evidence': learningEvidence,
     './performance-rewards': { deriveMaturePerformanceRewards },
+    './human-spread': { withEditorialProvenance },
     './virality-signals': { computeActionRewards, computeEarlyVelocityScore },
     './primary-account': { normalizeHandle },
     './source-brief': { normalizeSourceBrief },
@@ -340,12 +341,16 @@ describe('storage across independent server instances', () => {
       actionRewards: { total: 0.95, qualityAdjustedGrowthReward: 0.95 }, qualityAdjustedGrowthScore: 99 } as any;
     const baselineRows = ['baseline-1', 'baseline-2', 'baseline-3'].map((id) => ({
       ...target, source: 'manual', tweetId: id, xTweetId: id, draftExperimentId: undefined,
-      likes: 100, retweets: 20, quotes: 10, bookmarks: 5,
+      content: 'The factory closes at five on Fridays. ' + id, likes: 100, retweets: 20, quotes: 10, bookmarks: 5,
     }));
+    await storage.saveVoiceCorpusSnapshot('a1', { agentId: 'a1', snapshotId: 'corpus', entries: baselineRows.map(row =>
+      ({ ...row, provenance: 'operator_composed', dispositions: [] })) } as any);
     for (const entry of [target, ...baselineRows]) await storage.addPerformanceEntry('a1', entry);
     expect((await storage.getDraftExperiment('exp-1'))?.finalReward).toBe(0.95);
     const rawHistory = [...server.lists.get('agent:a1:performance')!];
-    const expectedRewards = computeActionRewards(target, buildHumanBaseline(baselineRows));
+    const reference = buildHumanBaseline(baselineRows.map(row => ({ ...row, authorshipProvenance: 'operator_composed' })));
+    expect(reference.sampleCount).toBe(3);
+    const expectedRewards = computeActionRewards(target, reference);
     const expectedReward = Number(expectedRewards.qualityAdjustedGrowthReward.toFixed(3));
     expect(expectedReward).not.toBe(0.95);
 

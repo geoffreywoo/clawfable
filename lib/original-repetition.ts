@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { Tweet, TweetPerformance, TweetStatus } from './types';
+import { isNearDuplicate } from './survivability';
+import type { EditorialSteeringGuidance } from './editorial-steering';
+import { isNegativeSteeringInstruction } from './editorial-steering-policy';
 import { significantResearchTokens } from './research-utils';
 import { latestMatureMeasurements, verifiedHumanOriginal, buildHumanBaseline, reachesBreakoutPercentile } from './human-spread';
 import { buildPerformanceSignalBaseline, endorsementGatedSpreadEngagement, computeRelativeSpreadSignal, isMaturePerformance } from './performance-signals';
@@ -82,6 +85,8 @@ export interface OriginalRepetitionComparator {
   xTweetId?: string;
   storyClusterId?: string;
   networkTopicId?: string;
+  topic?: string;
+  sourceDocumentIds?: string[];
   content: string;
   contentHash: string;
   status: TweetStatus;
@@ -216,6 +221,7 @@ export interface OriginalRepetitionProof {
   assessment: OriginalRepetitionAssessment;
   comparedPosts: OriginalRepetitionComparedPost[];
   matchedPosts: OriginalRepetitionComparedPost[];
+  directedRevisitIds?: string[];
 }
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -233,31 +239,61 @@ export function matchesOriginalCopy(context: OriginalRepetitionContext, content:
   return context.comparators.some(post => normalizedCopy(post.content) === normalized);
 }
 
-type StoryCopy = Pick<Tweet, 'content' | 'storyClusterId' | 'networkTopicId'>;
+type StoryCopy = Pick<Tweet, 'content' | 'storyClusterId' | 'networkTopicId' | 'ownerSteeringId'
+  | 'generationEvidenceReferences' | 'assessmentReceipt'> & {
+  topic?: string | null;
+  targetTopic?: string | null;
+  evidenceMode?: string;
+  evidence?: Array<{ sourceDocumentId: string; publishedAt: string; claim: string }>;
+  operatorTopicContext?: { ownerRequestedTopic?: string } | null;
+  editorialContext?: { editorialSteering?: EditorialSteeringGuidance[] };
+};
 
-// Public timeline entries and older queue rows can lack source IDs. Require
-// an intact, distinctive phrase, never a loose bag of shared topic words.
+type PriorStory = StoryCopy & Pick<Tweet, 'status' | 'postedAt' | 'sourceEvidenceTexts'> & {
+  xTweetId?: string | null;
+  sourceDocumentIds?: string[];
+};
+
+// Shared categories or ordinary advice should never reserve a whole lane.
 const BROAD_STORY_WORDS = new Set([
   'about', 'after', 'agent', 'artificial', 'before', 'build', 'building', 'company', 'could', 'every',
   'first', 'founder', 'frontier', 'general', 'intelligence', 'language', 'large', 'model', 'people',
   'should', 'startup', 'system', 'their', 'there', 'these', 'thing', 'think', 'those', 'where', 'which', 'would',
+  'agi', 'technology', 'future', 'business', 'software', 'venture', 'capital', 'investor', 'customer',
+  'market', 'product', 'robotics', 'robot', 'infrastructure', 'economics', 'pricing', 'better', 'still',
+  'development', 'safety', 'human', 'work', 'research', 'governance', 'industry', 'policy', 'trend',
 ]);
-function storyPhrases(content: string): string[] {
-  const words = (normalizedCopy(content).replace(/https?:\/\/\S+/g, ' ').match(/[a-z0-9]+/g) || [])
-    .map(word => word.replace(/^([a-z]{5,})(?:ed|(?<!s)s)$/, '$1'));
-  const phrases: string[] = [];
+
+function subjectWords(text: string): string[] {
+  return unique(significantResearchTokens(text.replace(/https?:\/\/\S+/g, ' '))
+    .map(word => word.replace(/^([a-z]{5,})ed$/, '$1'))
+    .filter(word => word.length >= 4 && !BROAD_STORY_WORDS.has(word)));
+}
+
+function storyPhrases(row: StoryCopy): Set<string> {
+  const content = normalizedCopy(row.content).replace(/https?:\/\/\S+/g, ' ');
+  const words = (content.match(/[a-z0-9]+/g) || []).map(word => word.replace(/^([a-z]{5,})(?:ed|(?<!s)s)$/, '$1'));
+  const phrases = new Set<string>();
   for (let i = 2; i < words.length; i++) {
     const phrase = words.slice(i - 2, i + 1);
     if (phrase.every(word => word.length >= 5 && !BROAD_STORY_WORDS.has(word)) && new Set(phrase).size === 3) {
-      phrases.push(phrase.join(' '));
+      phrases.add(phrase.join(' '));
     }
+  }
+  // Older rows can lack a network ID, or the network can rename the subject.
+  // Pair a named actor with a concrete transaction, never an actor alone.
+  const names = row.content.match(/(?:@\w+|\b[A-Z][a-zA-Z]{4,}\b)/g) || [];
+  const transactions = words.filter(word => /^(?:distribution|filing|merger|recall|buyback|acquisition|tender|fundraising|ipo|bankruptcy|settlement)$/.test(word));
+  for (const name of subjectWords(names.join(' '))) {
+    for (const action of transactions) if (name !== action) phrases.add(name + ' ' + action);
+  }
+  if (/\b(?:gpus?|inference|compute)\b/.test(content) && /\b(?:resell(?:ers?|ing)?|resale)\b/.test(content)) {
+    phrases.add('compute resale');
   }
   return phrases;
 }
 
 type StorySource = Pick<StoryCopy, 'storyClusterId' | 'networkTopicId'>;
-type PriorStory = StorySource & { status: TweetStatus; postedAt?: string | null; xTweetId?: string | null };
-
 // buildTopicId hashes the full headline after the entity slug. Two headlines
 // can therefore identify the same release. Only collapse slugs with a specific
 // major/minor version, never all news about the same company.
@@ -268,7 +304,12 @@ function versionedNetworkEntity(id?: string | null): string | undefined {
 export function sameOriginalSource(candidate: StorySource, prior: StorySource): boolean {
   if (candidate.storyClusterId && prior.storyClusterId) return candidate.storyClusterId === prior.storyClusterId;
   if (!candidate.networkTopicId || !prior.networkTopicId) return false;
-  if (candidate.networkTopicId === prior.networkTopicId) return true;
+  // A bare company slug can cover unrelated stories. Only reserve a
+  // specific release or multi-word subject without confirming copy overlap.
+  if (candidate.networkTopicId === prior.networkTopicId) {
+    const slug = candidate.networkTopicId.replace(/^network-/, '').replace(/-[a-z0-9]{1,6}$/, '');
+    if (subjectWords(slug.replaceAll('-', ' ')).length >= 2) return true;
+  }
   const entity = versionedNetworkEntity(candidate.networkTopicId);
   return !!entity && entity === versionedNetworkEntity(prior.networkTopicId);
 }
@@ -283,18 +324,90 @@ export function matchesRecentOriginalSource(candidate: StorySource, history: Twe
     && activeStory(prior, now) && sameOriginalSource(candidate, prior));
 }
 
-function recentStoryMatch(candidate: StoryCopy, now: number) {
-  const phrases = new Set(storyPhrases(candidate.content));
-  return (prior: StoryCopy & PriorStory) => {
+// A network ID can describe an entire company or a broad discussion. Verify
+// the same concrete subject in both posts before reserving a network cue.
+function sameNetworkSubject(candidate: StoryCopy, prior: PriorStory): boolean {
+  if (candidate.storyClusterId && prior.storyClusterId) return false;
+  const label = candidate.topic || candidate.targetTopic || '';
+  const network = candidate.networkTopicId;
+  const sameId = network && network === prior.networkTopicId;
+  if (!sameId && !(label && prior.topic && normalizedCopy(label) === normalizedCopy(prior.topic))) return false;
+  const slug = sameId ? network.replace(/^network-/, '').replace(/-[a-z0-9]{5,6}$/, '').replaceAll('-', ' ') : '';
+  const cues = subjectWords([label, prior.topic, slug].join(' '));
+  const current = new Set(subjectWords(candidate.content));
+  const previous = new Set(subjectWords(prior.content));
+  const shared = [...current].filter(word => previous.has(word));
+  return shared.some(word => cues.includes(word))
+    && (shared.length >= 2 || cues.filter(word => current.has(word) || previous.has(word)).length >= 2);
+}
+
+function sourceIds(row: StoryCopy & { sourceDocumentIds?: string[] }): string[] {
+  return row.sourceDocumentIds || row.assessmentReceipt?.evidence?.map(item => item.sourceDocumentId)
+    || (row.generationEvidenceReferences || []).flatMap(ref => ref.kind === 'research_source' && ref.sourceDocumentId ? [ref.sourceDocumentId] : []);
+}
+
+/** A new source must postdate publication and contribute a new fact actually used in this copy.
+ * A second URL, a refreshed observation or a different reaction is insufficient. */
+export function hasNewOriginalDevelopment(candidate: StoryCopy, prior: PriorStory, now: number): boolean {
+  if (!candidate.storyClusterId || prior.status !== 'posted' || !prior.xTweetId) return false;
+  const seen = sourceIds(prior);
+  const priorText = [prior.content, ...(prior.sourceEvidenceTexts || [])].join(' ');
+  const previous = new Set(subjectWords(priorText));
+  const changed = subjectWords(candidate.content).filter(word => !previous.has(word));
+  const substantiates = (id: string, publishedAt: string, claim: string) => {
+    if (!validId(id) || seen.includes(id) || !(date(publishedAt) > date(prior.postedAt) && date(publishedAt) <= now)) return false;
+    const facts = new Set(subjectWords(claim));
+    const introduced = changed.filter(word => facts.has(word));
+    const numbers = (value: string): string[] => normalizedCopy(value).match(/\b\d+(?:\.\d+)?(?:%|[a-z]+)?/g) || [];
+    const newNumber = numbers(candidate.content).some(number => numbers(claim).includes(number) && !numbers(priorText).includes(number));
+    // New adjectives, attribution, or commentary alone don't establish a development.
+    const action = introduced.some(word => /^(?:approv|reject|launch|releas|cancel|delay|withdraw|acquir|merg|sign|clos|grant|resign|appoint|open|ship|fund|rais|doubl|halt|expand|sell|sold|file|settle|reverse|revok|announc)(?:e|es|s|d|ed|ped|al|ion|ment|ing)?$/.test(word));
+    return introduced.length >= 2 && action || newNumber && introduced.length >= 1;
+  };
+  if (candidate.evidenceMode === 'verified_source') {
+    return !!candidate.evidence?.some(ref => substantiates(ref.sourceDocumentId, ref.publishedAt, ref.claim));
+  }
+  return !!candidate.generationEvidenceReferences?.some(ref => ref.kind === 'research_source'
+    && ref.sourceDocumentId && ref.publishedAt && ref.verifiedAt && date(ref.verifiedAt) <= now && date(ref.expiresAt) > now
+    && candidate.assessmentReceipt?.evidence?.some(item => item.sourceDocumentId === ref.sourceDocumentId && item.contentHash)
+    && substantiates(ref.sourceDocumentId, ref.publishedAt, ref.content));
+}
+
+// Only authenticated, one-off requests or a direct operator brief can release
+// a published subject. Scope the exception to the exact originals reviewed.
+function directedRevisits(context: OriginalRepetitionContext, candidate: StoryCopy): string[] {
+  const topic = candidate.operatorTopicContext?.ownerRequestedTopic;
+  if (!topic || topic !== candidate.topic) return [];
+  if (candidate.ownerSteeringId && !candidate.editorialContext?.editorialSteering?.some(row =>
+    row.id === candidate.ownerSteeringId && row.provenance === 'explicit_authenticated_owner'
+    && row.kind === 'topic' && row.scope === 'one_off' && row.topic === topic
+    && !isNegativeSteeringInstruction(row.instruction))) return [];
+  const content = new Set(subjectWords(candidate.content));
+  const words = subjectWords(topic).filter(word => content.has(word));
+  if (words.length < 2) return [];
+  return context.comparators.filter(post => {
+    const prior = new Set(subjectWords(post.content));
+    return post.status === 'posted' && words.filter(word => prior.has(word)).length >= 2;
+  }).map(post => post.tweetId);
+}
+
+function recentStoryMatch(candidate: StoryCopy, now: number, directed: string[] = []) {
+  const phrases = storyPhrases(candidate);
+  const ids = sourceIds(candidate);
+  return (prior: PriorStory, id: string) => {
     if (!activeStory(prior, now)) return false;
-    if (sameOriginalSource(candidate, prior)) return true;
-    if (candidate.storyClusterId && prior.storyClusterId) return false;
-    return phrases.size > 0 && storyPhrases(prior.content).some(phrase => phrases.has(phrase));
+    // A new development or direction never releases a copy duplicate.
+    if (isNearDuplicate(candidate.content, [prior.content], .72).isDuplicate) return true;
+    const sameStory = sameOriginalSource(candidate, prior);
+    if (!(sameStory || sameNetworkSubject(candidate, prior) || ids.some(source => sourceIds(prior).includes(source))
+      || phrases.size && [...storyPhrases(prior)].some(phrase => phrases.has(phrase)))) return false;
+    return !(prior.status === 'posted' && (directed.includes(id) || hasNewOriginalDevelopment(candidate, prior, now)));
   };
 }
 
 export function matchesRecentOriginalStory(context: OriginalRepetitionContext, candidate: StoryCopy): boolean {
-  return context.comparators.some(recentStoryMatch(candidate, date(context.observedAt)));
+  const matches = recentStoryMatch(candidate, date(context.observedAt), directedRevisits(context, candidate));
+  return context.comparators.some(post => matches(post, post.tweetId));
 }
 
 function comparedPost(comparator: OriginalRepetitionComparator): OriginalRepetitionComparedPost {
@@ -304,9 +417,10 @@ function comparedPost(comparator: OriginalRepetitionComparator): OriginalRepetit
 
 function contextHash(context: Pick<OriginalRepetitionContext, 'version' | 'observedAt' | 'queryHash' | 'policy' | 'history'> & {
   comparedPosts: OriginalRepetitionComparedPost[];
+  directedRevisitIds?: string[];
 }): string {
   return hash({ version: context.version, observedAt: context.observedAt, queryHash: context.queryHash,
-    policy: context.policy, history: context.history, comparedPosts: context.comparedPosts });
+    policy: context.policy, history: context.history, comparedPosts: context.comparedPosts, directedRevisitIds: context.directedRevisitIds });
 }
 
 export function parseOriginalRepetitionAssessment(value: unknown): OriginalRepetitionAssessment | null {
@@ -338,6 +452,9 @@ function isValidComparedPost(post: OriginalRepetitionComparedPost): boolean {
     && (!post.xTweetId || validId(post.xTweetId))
     && (post.storyClusterId === undefined || validId(post.storyClusterId))
     && (post.networkTopicId === undefined || validId(post.networkTopicId))
+    && (post.topic === undefined || validId(post.topic))
+    && (post.sourceDocumentIds === undefined || Array.isArray(post.sourceDocumentIds)
+      && post.sourceDocumentIds.length <= 10 && post.sourceDocumentIds.every(validId))
     && (post.authorship === undefined || ['owner_human', 'bot_generated', 'unknown'].includes(post.authorship))
     && ['queued', 'posted', 'deleted_from_x'].includes(post.status)
     && (post.postedAt === null || Number.isFinite(date(post.postedAt)))
@@ -394,6 +511,9 @@ export function isValidOriginalRepetitionProof(value: unknown): value is Origina
     || unique(proof.comparedPosts.map(post => post.tweetId)).length !== proof.comparedPosts.length
     || !Array.isArray(proof.matchedPosts) || !parseOriginalRepetitionAssessment(proof.assessment)
     || proof.assessment.verdict === 'uncertain') return false;
+  if (proof.directedRevisitIds !== undefined && (!Array.isArray(proof.directedRevisitIds)
+    || proof.directedRevisitIds.length > POLICY.maximumComparators
+    || proof.directedRevisitIds.some(id => !proof.comparedPosts.some(post => post.tweetId === id && post.status === 'posted')))) return false;
   if (proof.contextHash !== contextHash(proof)) return false;
   const matched = proof.assessment.matchedTweetIds.map(id => proof.comparedPosts.find(post => post.tweetId === id));
   if (matched.some(post => !post) || !same(matched, proof.matchedPosts)) return false;
@@ -431,6 +551,12 @@ function originalRows(tweets: Tweet[]): Tweet[] {
 function published(tweet: Tweet, now: number): boolean {
   return ['posted', 'deleted_from_x'].includes(tweet.status) && validId(tweet.xTweetId)
     && Number.isFinite(date(tweet.postedAt)) && date(tweet.postedAt) <= now;
+}
+
+/** Coverage starts at publication. Fresh owner posts need no mature performance to occupy a subject. */
+export function recentExternalOriginals(history: TweetPerformance[], now: number): TweetPerformance[] {
+  return history.filter(row => validId(row.xTweetId) && date(row.postedAt) >= now - RECENT_STORY_MS
+    && date(row.postedAt) <= date(row.checkedAt) && date(row.checkedAt) <= now && verifiedHumanOriginal(row));
 }
 
 /** Read-only public originals without an internal Tweet. Local lifecycle rows always win a join. */
@@ -527,7 +653,7 @@ export function buildOriginalRepetitionContext(input: {
   const measured = latestMatureMeasurements(input.performance.filter(row => validPerformance(row, now)
     && (!row.agentId || row.agentId === ownerId)), now);
   const measuredById = new Map(measured.map(row => [row.xTweetId, row]));
-  const rows = originalRows(unionHumanOriginals(input.tweets, measured, ownerId));
+  const rows = originalRows(unionHumanOriginals(input.tweets, [...measured, ...recentExternalOriginals(input.performance, now)], ownerId));
   const human = buildHumanBaseline(measured, now);
   const baseline = human.sampleCount >= POLICY.minimumMatureBaselinePosts ? human : buildPerformanceSignalBaseline(measured);
   const publishedRows = rows.filter(tweet => published(tweet, now)).sort((a, b) => date(b.postedAt) - date(a.postedAt) || a.id.localeCompare(b.id));
@@ -575,7 +701,10 @@ export function buildOriginalRepetitionContext(input: {
       : (tweet.id.startsWith('timeline:') || humanEntry)
         ? 'owner_human'
         : 'unknown';
+    const sources = sourceIds(tweet).filter(validId).slice(0, 10);
     return { tweetId: tweet.id, ...(tweet.xTweetId ? { xTweetId: tweet.xTweetId } : {}), content: tweet.content,
+      ...(validId(tweet.topic) ? { topic: tweet.topic } : {}),
+      ...(sources.length ? { sourceDocumentIds: sources } : {}),
       ...(validId(tweet.storyClusterId) ? { storyClusterId: tweet.storyClusterId } : {}),
       ...(validId(tweet.networkTopicId) ? { networkTopicId: tweet.networkTopicId } : {}),
       contentHash: hash(tweet.content), status: tweet.status, postedAt: Number.isFinite(date(tweet.postedAt)) ? tweet.postedAt! : null,
@@ -670,9 +799,11 @@ export function assessOriginalRepetition(input: StoryCopy & {
   }
   const comparedPosts = context.comparators.map(comparedPost);
   const matchedPosts = assessment.matchedTweetIds.flatMap(id => comparedPosts.filter(post => post.tweetId === id));
+  const directed = directedRevisits(context, input);
+  const direction = directed.length ? { directedRevisitIds: directed } : {};
   const proof: OriginalRepetitionProof = { version: ORIGINAL_REPETITION_POLICY_VERSION, observedAt: context.observedAt,
     contentHash: hash(input.content), queryHash: context.queryHash, policy: structuredClone(context.policy), history: structuredClone(context.history),
-    contextHash: contextHash({ ...context, comparedPosts }), assessment, comparedPosts, matchedPosts };
+    contextHash: contextHash({ ...context, comparedPosts, ...direction }), assessment, comparedPosts, matchedPosts, ...direction };
   let issue: string | null = null;
   if (assessment.verdict === 'uncertain') issue = 'The editorial assessment could not establish that this take is fresh or an eligible spaced viral return.';
   else if (matchedPosts.length !== assessment.matchedTweetIds.length) issue = 'The editorial assessment names an unknown previous post.';
@@ -692,18 +823,21 @@ export function hasRequiredReturnProof(candidate: Pick<Tweet, 'sourceLane' | 'pr
 
 /** Recheck approved copy against live publication lineage without buying another judgment. */
 export function getOriginalRepetitionPublishIssue(candidate: StoryCopy & Pick<Tweet, 'sourceLane' | 'priorWinningPostId'> & {
-  id?: string; assessmentReceipt?: Tweet['assessmentReceipt'];
+  id?: string; contentProvenance?: Tweet['contentProvenance']; generationSurface?: Tweet['generationSurface'];
 }, history: Tweet[], now = Date.now()): string | null {
-  // Releases do not invalidate already paid legacy queue entries retroactively.
-  // New-policy receipt creation is responsible for requiring a new proof.
-  if (storedProofValue(candidate as typeof candidate & Record<string, unknown>) === undefined)
-    return hasRequiredReturnProof(candidate) ? null : 'Spaced return requires a proof bound to its prior original.';
+  const legacy = storedProofValue(candidate as typeof candidate & Record<string, unknown>) === undefined;
+  if (legacy) {
+    if (!hasRequiredReturnProof(candidate)) return 'Spaced return requires a proof bound to its prior original.';
+    // No retrospective proof requirement. Generated originals still reserve
+    // subjects; personally written copy and other surfaces remain independent.
+    if (candidate.contentProvenance !== 'generated_v2' || candidate.generationSurface !== 'original') return null;
+  }
   const proof = storedProof(candidate as typeof candidate & Record<string, unknown>);
-  if (!proof || proof.contentHash !== hash(candidate.content)) return 'Original take comparison is missing, changed or not approved.';
+  if (!legacy && (!proof || proof.contentHash !== hash(candidate.content))) return 'Original take comparison is missing, changed or not approved.';
   if (!hasRequiredReturnProof(candidate, proof))
     return 'Spaced return requires a proven mature winner with the required spacing.';
-  if (!Number.isFinite(now) || date(proof.observedAt) > now) return 'Original take comparison has an invalid observation time.';
-  const matchingQueueIds = history.filter(tweet => tweet.status === 'queued' && tweet.content === candidate.content
+  if (!Number.isFinite(now) || proof && date(proof.observedAt) > now) return 'Original take comparison has an invalid observation time.';
+  const matchingQueueIds = history.filter(tweet => proof && tweet.status === 'queued' && tweet.content === candidate.content
     && same(storedProof(tweet as Tweet & Record<string, unknown>), proof)).map(tweet => tweet.id);
   const selfIds = candidate.id ? [candidate.id] : matchingQueueIds.length === 1 ? matchingQueueIds : [];
   const rows = originalRows(history).filter(tweet => !selfIds.includes(tweet.id));
@@ -712,14 +846,14 @@ export function getOriginalRepetitionPublishIssue(candidate: StoryCopy & Pick<Tw
   // A fresh verdict compares judgments. Two opposing takes can still replay
   // the same story. For an existing queue collision keep its first reservation.
   const self = history.find(tweet => tweet.status === 'queued' && selfIds.includes(tweet.id));
-  const sameStory = recentStoryMatch(candidate, now);
+  const sameStory = recentStoryMatch(candidate, now, proof?.directedRevisitIds);
   const collision = rows.find(row => {
     if (self && row.status === 'queued' && (date(row.createdAt) - date(self.createdAt)
       || row.id.localeCompare(self.id, undefined, { numeric: true })) > 0) return false;
-    return sameStory(row);
+    return sameStory(row, row.id);
   });
-  if (collision) return `This story is already ${collision.status === 'queued' ? 'queued' : 'covered in the past 48 hours'} by original ${collision.id}.`;
-  if (proof.assessment.verdict !== 'repeat') return null;
+  const storyIssue = collision ? `This story is already ${collision.status === 'queued' ? 'queued' : 'covered in the past 48 hours'} by original ${collision.id}.` : null;
+  if (proof?.assessment.verdict !== 'repeat') return storyIssue;
   const publishedRows = rows.filter(tweet => published(tweet, now)).sort((a, b) => date(b.postedAt) - date(a.postedAt) || a.id.localeCompare(b.id));
   const familyStates = indexFamilyStates(rows, publishedRows);
   const recent = publishedRows.slice(0, POLICY.maximumReturnsPerPosts - 1);
@@ -738,7 +872,7 @@ export function getOriginalRepetitionPublishIssue(candidate: StoryCopy & Pick<Tw
       || now - date(family.latestPostedAt) < (candidate.priorWinningPostId ? 21 : POLICY.minimumDaysBetweenReturns) * 24 * 60 * 60 * 1000
       || family.interveningOriginals < POLICY.minimumInterveningOriginals) return 'The returning take no longer clears live spacing or queue reservation.';
   }
-  return null;
+  return storyIssue;
 }
 
 export function isProactiveReturnWinner(post: OriginalRepetitionComparedPost, now: number): boolean {

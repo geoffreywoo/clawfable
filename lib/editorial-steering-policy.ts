@@ -8,9 +8,9 @@ export const EDITORIAL_STEERING_MAX_CHARS = 3200;
  * never treats "stop talking about X" as a request to prioritize X.
  */
 export function isNegativeSteeringInstruction(instruction: string): boolean {
-  const text = instruction.trim();
+  const text = instruction.trim().replace(/[’‘]/g, "'");
   if (!text) return false;
-  return /(?:^|[.!?;]\s*)(?:stop|don'?t|do not|never|avoid|no more|ban|skip|drop|quit)\b|\bi\s+(?:don'?t|do not)\s+like\b|\bno\s+(?:more|posts?\s+about)\b/i.test(text);
+  return /(?:^|[.!?;]\s*)(?:please\s+)?(?:stop|don'?t|do not|never|avoid|no more|ban|skip|drop|quit)\b|\bi\s+(?:don'?t|do not)\s+like\b|\bno\s+(?:more|posts?\s+about)\b/i.test(text);
 }
 
 /** Current unfrozen selection only; never reconstructs or changes a paid job. */

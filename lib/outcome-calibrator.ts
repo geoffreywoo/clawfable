@@ -3,7 +3,7 @@ import { seededBanditRandom } from './bandit-sampling';
 import type { EditorialAssessment } from './editorial-contract';
 
 export const CALIBRATED_OUTCOME_WEIGHT = 0.30;
-export const OUTCOME_CALIBRATOR_VERSION = 'ridge-logistic-spread-4';
+export const OUTCOME_CALIBRATOR_VERSION = 'ridge-logistic-spread-5';
 export const CALIBRATOR_FEATURE_NAMES = ['editorialScore', 'interest', 'originality', 'conviction', 'substance',
   'topicP90Prior', 'armBreakoutPrior', 'boldPosture', 'hasConcreteStake', 'hedgedOpener', 'charLenBucket'] as const;
 const boldPostures = new Set(['civilizational_bet', 'status_takedown', 'dinner_provocation', 'high_voltage_shitpoast', 'short_punch']);

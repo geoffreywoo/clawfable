@@ -86,7 +86,7 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
   const chosen = priority.find(idea => idea.id === previousSelection) || priority[0];
   if (!chosen) {
     await deps.persistIdeas?.(ideas);
-    if (ideas.some(idea => idea.status === 'pending_assessment')) throw new Error('stage_output_unavailable');
+    if (ideas.some(idea => idea.status === 'pending_assessment' && !siblings.has(idea.id))) throw new Error('stage_output_unavailable');
     if (siblings.size && (session.job.checkpoints.reserveIdeas as string[] || []).length) {
       await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, reserveIdeas: [] } }));
     }

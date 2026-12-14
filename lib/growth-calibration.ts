@@ -1,4 +1,4 @@
-import { buildHumanBaseline, latestMatureMeasurements, reachesBreakoutPercentile, verifiedHumanOriginal, type HumanSpreadBaseline } from './human-spread';
+import { buildHumanBaseline, latestMatureMeasurements, reachesBreakoutPercentile, verifiedCorpusAuthorship, verifiedHumanOriginal, type HumanSpreadBaseline } from './human-spread';
 import { editorialHash, parseEditorialAssessment } from './editorial-contract';
 import { endorsementGatedSpreadEngagement, isMaturePerformance, median, spreadPercentile } from './performance-signals';
 import { classifyDraftShapeSignature } from './shape-signature';
@@ -13,11 +13,15 @@ function isGenerated(row: { source?: TweetPerformance['source']; authorshipProve
 }
 
 export function humanBreakoutAnchorCounts(entries: VoiceCorpusEntry[]) {
-  const mature = entries.filter(entry => ['operator_composed', 'attested_owner_external'].includes(entry.provenance)
+  // Older snapshots did not retain media status. Wait for their next refresh
+  // before reporting text-only recall from a saved snapshot.
+  const mature = entries.filter(entry => entry.hasMedia === false && verifiedCorpusAuthorship(entry) && entry.source
+    && verifiedHumanOriginal({ ...entry, tweetId: entry.tweetId || '', source: entry.source, authorshipProvenance: entry.provenance,
+      voiceCorpusDispositions: entry.dispositions })
     && entry.checkedAt && isMaturePerformance({ postedAt: entry.postedAt, checkedAt: entry.checkedAt })
     && Number.isFinite(entry.spreadEngagement));
   const threshold = spreadPercentile(mature.map(row => row.spreadEngagement!), .9);
-  const breakouts = mature.filter(row => row.spreadEngagement! >= threshold);
+  const breakouts = mature.filter(row => reachesBreakoutPercentile(row.spreadEngagement!, threshold));
   const anchors = breakouts.filter(row => row.dispositions.includes('diction_anchor')).length;
   return { p90HumanAnchorRecall: breakouts.length ? anchors / breakouts.length : null,
     p90HumanPostCount: breakouts.length, p90HumanAnchorCount: anchors };
@@ -55,7 +59,7 @@ export function buildCalibratorSamples(history: TweetPerformance[], tweets: Twee
       || (receipt.assessedAt && !(Date.parse(receipt.assessedAt) <= Date.parse(row.postedAt)))) return [];
     const saved = tweet.scoreProvenance?.calibratorFeatures;
     const hasSaved = validCalibratorFeatures(saved);
-    // Keep only pre-publication topic and arm priors seen by the writer; recompute critic and text features under active v3 definitions.
+    // Keep only pre-publication topic and arm priors seen by the writer; recompute critic and text features under the current definitions.
     return [{ features: extractCalibratorFeatures({
       content: row.content,
       posture: tweet.styleMode === 'shitpoast' ? 'high_voltage_shitpoast' : (tweet.posture || row.posture),

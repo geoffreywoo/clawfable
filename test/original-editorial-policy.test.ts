@@ -38,8 +38,8 @@ function fixture(scores = [.78, .85, .8]) {
       format: 'short_punch', status: 'generated', rejectionCodes: [], generationModel: 'gpt-6-astra', generationProvider: 'openai',
     } }));
   const assessments: EditorialAssessment[] = scores.map(editorialScore => ({ editorialScore, explanation: 'Worthwhile in the author voice.',
-    hardBlockers: [], diagnostics: ['Low originality is a diagnostic.'],
-    dimensions: Object.fromEntries(EDITORIAL_DIMENSIONS.map(dimension => [dimension, { score: dimension === 'originality' ? .1 : .8,
+    hardBlockers: [], diagnostics: [],
+    dimensions: Object.fromEntries(EDITORIAL_DIMENSIONS.map(dimension => [dimension, { score: .8,
       explanation: 'Dimension diagnosis.' }])) as EditorialAssessment['dimensions'] }));
   const call = vi.fn(async (_stage, options) => ({ text: JSON.stringify({ assessments:
     JSON.parse(options.prompt).candidates.map((candidate: any) => ({ id: candidate.id, assessment: assessments[Number(candidate.id.split('-')[1])] })) }),
@@ -223,7 +223,7 @@ describe('continuous original editorial decision', () => {
     expect(evaluations.map(row => row.draft.status)).toEqual(['reserve', 'selected', 'reserve']);
     expect(selected[0].finalCriticScores).toBeNull();
     expect(selected[0].judgeBreakdown).toBeNull();
-    expect(selected[0].assessmentReceipt?.editorialDecision?.assessment.dimensions.originality.score).toBe(.1);
+    expect(selected[0].assessmentReceipt?.editorialDecision?.assessment.dimensions.originality.score).toBe(.8);
     expect(isCurrentOriginalEditorialDecision(evaluations[1].draft.editorialDecision)).toBe(true);
     expect(getGeneratedPublishIssue(selected[0], { agentId: '13', accountHandle: 'geoffwoo' })).toBeNull();
     expect(call.mock.calls[0][1].system).toContain('Do not demand a forecast');
@@ -307,7 +307,7 @@ describe('continuous original editorial decision', () => {
       expect(check(draft, [], steering).draft.rejectionCodes).toContain('generic_product_wishlist');
     }
     expect(check(draft, [], 'give me more wishlist posts').draft.rejectionCodes).not.toContain('generic_product_wishlist');
-    expect(check('cheap tokens tax attention.', ['rent is due.', 'walk home together.', 'winter is early.', 'sell the desk.']).draft.diagnosticCodes).not.toContain('shape_repeat');
+    expect(check('cheap tokens tax attention.', ['rent is due.', 'walk home together.', 'winter is early.', 'sell the desk.']).draft.diagnosticCodes).toContain('shape_repeat');
     const repeated = check('who pays the rent?', ['who owns the rack?', 'who sets the price?']);
     expect(repeated.draft.diagnosticCodes).toContain('shape_repeat');
     expect(repeated.draft.rejectionCodes).not.toContain('shape_repeat');
@@ -366,13 +366,20 @@ describe('continuous original editorial decision', () => {
     expect(codes([{ ...steering, instruction: "i'm tired of product ideas, write more agi takes" }])).toContain('generic_product_wishlist');
   });
 
-  it('ranks critic-accepted candidates outcome-first across any passing editorial gap', async () => {
+  it.each(['originality', 'interest'] as const)('holds clearly weak %s despite an enthusiastic overall score', async dimension => {
+    const { input, evaluations, assessments } = fixture([.99, .99, .99]);
+    assessments.forEach(assessment => { assessment.dimensions[dimension].score = .1; });
+    expect(await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] })).toEqual([]);
+    expect(evaluations.every(entry => entry.draft.status === 'rejected')).toBe(true);
+  });
+
+  it('protects a strong editorial lead when the predicted advantage is uncalibrated', async () => {
     const { input, evaluations, assessments } = fixture([.89, .839, .79]);
     assessments[1].dimensions.interest.score = .95;
     assessments[2].dimensions.interest.score = 1;
     const [winner] = await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] });
-    expect(winner.draftCandidateId).toBe('draft-2');
-    expect(evaluations.map(entry => entry.draft.status)).toEqual(['reserve', 'reserve', 'selected']);
+    expect(winner.draftCandidateId).toBe('draft-0');
+    expect(evaluations.map(entry => entry.draft.status)).toEqual(['selected', 'reserve', 'reserve']);
   });
 
   it.each(['opinion', 'prediction'])('keeps verified-source draft preflight strict for model mode %s', contentMode => {
@@ -385,6 +392,16 @@ describe('continuous original editorial decision', () => {
       sourceType: 'x', isPrimary: true, publisher: '@host', entities: [], claims: [{ id: 'claim', text: 'The company says a table is available.' }] }];
     expect(preflightDraft({ ...entry, documents, input, blocks: [] }).draft.rejectionCodes)
       .toEqual(expect.arrayContaining(['claim_evidence', 'source_attribution_dropped']));
+  });
+
+  it('holds an invented premise at preflight and at dispatch even under a paid approval', async () => {
+    const { input, evaluations } = fixture();
+    const draft = evaluations[1];
+    draft.draft.content = 'Why trust a study when it prices lost time at zero?';
+    const assessed = preflightDraft({ ...structuredClone(draft), documents: [], input, blocks: [] });
+    expect(assessed.draft.rejectionCodes).toContain('claim_evidence');
+    const [paid] = await qualifyContinuousOriginalDrafts({ input, evaluations: [draft], calls: [] });
+    expect(getGeneratedPublishIssue(paid, { agentId: '13', accountHandle: 'geoffwoo' })).toContain('unsupported factual premise');
   });
 
   it('keeps duplicate and unsupported factual preflight blockers', () => {
@@ -411,7 +428,7 @@ describe('continuous original editorial decision', () => {
   });
 });
 
-it('judges mixed premises against their own facts and compares every approved draft outcome-first', async () => {
+it('judges mixed premises against their own facts and uses spread to break a close comparison', async () => {
   const { input, evaluations, assessments } = fixture([.95, .92, .899]);
   const a = evaluations[0], b = evaluations[1], c = evaluations[2];
   const second = { ...a.brief, id: 'compute-subject', title: 'A metered rack', topic: 'compute', summary: 'Power changes the bill.' };
@@ -482,12 +499,14 @@ it('normalizes the editorial band with shrinkage across balanced critics and ski
         text: JSON.stringify({ assessments: ids.map((id: string) => ({ id, assessment: assessments[Number(id.slice(-1))] })) }) };
     };
     const [winner] = await qualifyContinuousOriginalDrafts({ evaluations, input: f.input, calls: [] });
-    expect(winner.draftCandidateId).toBe('draft-1');
-    expect(winner.scoreProvenance.calibratorFeatures![0]).toBe(.86);
-    expect(winner.assessmentReceipt!.editorialDecision!.assessment).toEqual(assessments[1]);
+    expect(winner.draftCandidateId).toBe('draft-2');
+    expect(winner.scoreProvenance.calibratorFeatures![0]).toBe(.93);
+    expect(winner.assessmentReceipt!.editorialDecision!.assessment).toEqual(assessments[2]);
     const comparison = winner.assessmentReceipt!.tournamentComparison!.contenders;
     const strict = comparison.find(r => r.draftId === 'draft-1')!, loose = comparison.find(r => r.draftId === 'draft-2')!;
     expect([strict.criticGroupSize, loose.criticGroupSize]).toEqual([2, 2]);
+    expect(loose.selectionScore).toBeGreaterThan(strict.selectionScore!);
+    expect(loose.editorialWeight).toBe(.45);
     expect(strict.rawOutcome).toBeLessThan(loose.rawOutcome);
     expect(strict.adjustedOutcome).toBeGreaterThan(loose.adjustedOutcome);
 
@@ -534,7 +553,7 @@ it('persists fitted probabilities on the winning draft while leaving the voice, 
   assessments[1].dimensions.voice.score = .77;
   assessments[2].dimensions.substance.score = .71;
   const [winner] = await qualifyContinuousOriginalDrafts({ input, evaluations, calls: [] });
-  expect(winner.scoreProvenance).toMatchObject({ predictionVersion: 'ridge-logistic-spread-4',
+  expect(winner.scoreProvenance).toMatchObject({ predictionVersion: 'ridge-logistic-spread-5',
     calibration: { sampleCount: 60, calibrationWeight: .30, pHitHumanP90: expect.any(Number), pBeatHumanP50: expect.any(Number) } });
   expect(winner.scoreProvenance).toEqual(evaluations[0].draft.scoreProvenance);
   const { calibration, judge, localPrior, globalPrior } = winner.scoreProvenance!;

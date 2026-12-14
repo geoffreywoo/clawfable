@@ -10,6 +10,7 @@ import { metadataWithStyleMode } from '@/lib/style-mode';
 import { assessTasteRisk } from '@/lib/virality-signals';
 import { findPostedReplyForConversation, normalizeTweetTarget } from '@/lib/reply-conversation-guard';
 import { areRepliesDisabled, REPLY_AUTOMATION_DISABLED_REASON } from '@/lib/reply-safety';
+import { originalPublishingIssue } from '@/lib/original-publishing-history';
 import { getGeneratedPublishIssue } from '@/lib/generation-origin';
 import { AutomationEntitlementError, assertAgentAutomationEntitlement, entitlementErrorResponse } from '@/lib/automation-entitlement';
 import { getAccountPublishingPolicyIssue } from '@/lib/account-publish-policy';
@@ -243,6 +244,9 @@ export async function publishAgentPost(
         return NextResponse.json({ success: true, alreadyPosted: true, localTweetId: dispatch.localTweetId,
           tweetId: dispatch.receipt.tweetId, tweetUrl: dispatch.receipt.tweetUrl });
       }
+      // Idempotent recovery above always wins over a subsequent topic hold.
+      const repetitionIssue = existingTweet && await originalPublishingIssue(existingTweet);
+      if (repetitionIssue) return NextResponse.json({ error: repetitionIssue, code: 'original_repetition' }, { status: 409 });
     }
 
     if (!dbTweetId) {

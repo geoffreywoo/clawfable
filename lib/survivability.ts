@@ -470,7 +470,9 @@ export function pickDiverseTweet(
     const urgentNews = isUrgentSourcedNews(tweet, now);
     const opening = classifyDraftShapeSignature(tweet.content || '').openingClass;
     const formulaicOpening = opening !== 'declarative_thesis' && opening !== 'short_punch';
-    const repeatedOpening = formulaicOpening && recentOpenings.length > 0 && (
+    const repeatedOpening = !formulaicOpening
+      ? recentWindowOpenings.filter(prior => prior === opening).length >= 3
+      : recentOpenings.length > 0 && (
       boldOpenings.has(opening)
         ? recentWindowOpenings.filter((prior) => prior === opening).length >= 2
         : (recentOpenings[0] === opening || recentOpenings.filter((prior) => prior === opening).length >= 2)

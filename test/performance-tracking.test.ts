@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { buildHumanBaseline } from '@/lib/human-spread';
+import { computeActionRewards } from '@/lib/virality-signals';
+
 const mocks = vi.hoisted(() => ({
   createTweet: vi.fn(),
   getAgentOwnerId: vi.fn(),
   getTweets: vi.fn(),
   getPerformanceHistory: vi.fn(),
+  getVoiceCorpusSnapshot: vi.fn(),
   addPerformanceEntry: vi.fn(),
   getLearnings: vi.fn(),
   saveLearnings: vi.fn(),
@@ -49,6 +53,7 @@ vi.mock('@/lib/kv-storage', () => ({
   getAgentOwnerId: mocks.getAgentOwnerId,
   getTweets: mocks.getTweets,
   getPerformanceHistory: mocks.getPerformanceHistory,
+  getVoiceCorpusSnapshot: mocks.getVoiceCorpusSnapshot,
   addPerformanceEntry: mocks.addPerformanceEntry,
   getLearnings: mocks.getLearnings,
   saveLearnings: mocks.saveLearnings,
@@ -120,6 +125,7 @@ describe('performance tracking X API failures', () => {
       accessSecret: 'access-secret',
     });
     mocks.getPerformanceHistory.mockResolvedValue([]);
+    mocks.getVoiceCorpusSnapshot.mockResolvedValue(null);
     mocks.getFollowerSnapshots.mockResolvedValue([]);
     mocks.getTweets.mockResolvedValue([]);
     mocks.getPostLog.mockResolvedValue([]);
@@ -181,6 +187,26 @@ describe('performance tracking X API failures', () => {
         reason: expect.stringContaining('X performance timeline read rate limited until 2026-04-07T12:20:00.000Z'),
       }),
     );
+  });
+
+  it('scores a new checkpoint against only matching owner measurements from the stored corpus', async () => {
+    const postedAt = new Date(Date.now() - 3 * 24 * 60 * 60_000).toISOString();
+    const owner = { xTweetId: 'external-owner', tweetId: '', content: 'I bought the first three machines for my factory.',
+      postedAt, checkedAt: new Date(Date.parse(postedAt) + 86400000).toISOString(),
+      source: 'timeline', topic: 'manufacturing', format: 'observation',
+      likes: 100, retweets: 4, replies: 0, impressions: 1000, quotes: 0, bookmarks: 0 };
+    const target = { ...owner, xTweetId: 'new-1', content: 'A factory waits for its first paying customer.',
+      checkedAt: postedAt, performanceCheckpoint: 'initial_15m' };
+    mocks.getPerformanceHistory.mockResolvedValue([owner, target, { ...owner, xTweetId: 'unclassified', likes: 9999 }]);
+    mocks.getVoiceCorpusSnapshot.mockResolvedValue({ agentId: agent.id, snapshotId: 'corpus',
+      entries: [{ ...owner, provenance: 'attested_owner_external', dictionAuthorshipAttestationId: 'owner-statement', dispositions: [] }] });
+    mocks.getUserTimeline.mockResolvedValue([{ id: target.xTweetId, text: target.content, createdAt: postedAt, likes: 30, retweets: 1, impressions: 350 }]);
+    expect(await checkPerformance(agent as any)).toBe(1);
+    const entry = mocks.addPerformanceEntry.mock.calls[0][1];
+    const baseline = buildHumanBaseline([{ ...owner, source: 'timeline', authorshipProvenance: 'attested_owner_external',
+      engagementRate: 10, wasViral: false }]);
+    expect(entry.actionRewards).toEqual(computeActionRewards(entry, baseline));
+    expect(entry.actionRewards).not.toEqual(computeActionRewards(entry, buildHumanBaseline([])));
   });
 
   it('retains historical classifications across later measurement checkpoints', async () => {

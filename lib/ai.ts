@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { getAiOperationalState } from './kv-storage';
+import { EDITORIAL_ASSESSMENT_SCHEMA, EDITORIAL_DIMENSIONS, parseEditorialAssessment } from './editorial-contract';
+import { parseOriginalRepetitionAssessment } from './original-repetition';
 import type { AiSpendLedger } from './ai-budget';
 import Anthropic from '@anthropic-ai/sdk';
 import { jsonSchemaOutputFormat } from '@anthropic-ai/sdk/helpers/json-schema';
@@ -719,9 +721,45 @@ function getGeminiThinkingLevel(options: GenerateTextOptions): GeminiThinkingLev
   return options.task && GOOGLE_LOW_THINKING_TASKS.has(options.task) ? 'LOW' : 'MEDIUM';
 }
 
-// Gemini can expand an exact-length array of six nested assessments into a
-// grammar too large to serve. Keep the shape, blocker and verdict enums. The
-// original critic validates the candidate set, scores and comparator IDs.
+// Only adapt the original copy critic. Other tasks and evaluation schemas
+// retain their usual provider contracts. The durable key binds the full schema.
+function googleCopyContract(options: GenerateTextOptions) {
+  if (options.task !== 'copy_judgment' || !Array.isArray(options.jsonSchema?.required)
+    || !options.jsonSchema.required.includes('assessments')) return null;
+  const list = (options.jsonSchema.properties as { assessments?: {
+    minItems?: number; maxItems?: number; items?: { properties?: {
+      id?: { enum?: string[] }; assessment?: unknown;
+      repetition?: { properties?: { matchedTweetIds?: { items?: { enum?: string[] } } } };
+    } };
+  } } | undefined)?.assessments;
+  const fields = list?.items?.properties;
+  const ids = fields?.id?.enum;
+  if (!Array.isArray(ids) || !ids.length || list.minItems !== ids.length || list.maxItems !== ids.length || !fields.assessment) return null;
+  return { ids, matches: fields.repetition ? fields.repetition.properties?.matchedTweetIds?.items?.enum ?? [] : null };
+}
+
+// Check both compact and JSON-mode results against the original server contract.
+// The later semantic checks still decide evidence, repetition and publication.
+function validGoogleCopyAssessment(text: string, contract: NonNullable<ReturnType<typeof googleCopyContract>>) {
+  let data;
+  try { data = JSON.parse(text); } catch { return false; }
+  const rows = data?.assessments;
+  if (!Array.isArray(rows) || Object.keys(data).length !== 1 || rows.length !== contract.ids.length) return false;
+  const ids = new Set(contract.ids);
+  return rows.every(row => {
+    if (!ids.delete(row?.id) || Object.keys(row).length !== (contract.matches ? 3 : 2)) return false;
+    const assessment = parseEditorialAssessment(row.assessment);
+    if (!assessment || Object.keys(assessment).length !== EDITORIAL_ASSESSMENT_SCHEMA.required.length
+      || Object.keys(assessment.dimensions).length !== EDITORIAL_DIMENSIONS.length
+      || !EDITORIAL_DIMENSIONS.every(key => Object.keys(assessment.dimensions[key]).length === 2)) return false;
+    if (!contract.matches) return true;
+    const repeated = parseOriginalRepetitionAssessment(row.repetition);
+    return !!repeated && repeated.matchedTweetIds.every(id => contract.matches!.includes(id));
+  });
+}
+
+// Reduce the size of Google's constrained decoding grammar without changing
+// the canonical request, preserving every candidate, blocker and verdict enum.
 function googleAssessmentOptions(options: GenerateTextOptions, jsonOnly: boolean): GenerateTextOptions {
   if (jsonOnly) {
     return {
@@ -908,26 +946,43 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
   if ((!options.spendContext?.agentId || !options.spendContext?.runId || !options.spendContext?.operation) && (!IS_TEST_ENV || process.env.AI_BUDGET_TEST_ENFORCE === 'true')) throw new AiBudgetError('attribution_missing');
   let priorTriedModels = new Set<string>();
   let priorPaidCount = 0;
+  const copyContract = googleCopyContract(options);
+  const retryJson = new Set<string>();
+  const exhausted = new Set<string>();
   if (options.spendContext?.requestKey) {
     const ledger = await getAiOperationalState<AiSpendLedger>(options.spendContext.agentId,'spend');
     const attempts = Object.values(ledger?.attempts || {}).filter(a=>a.runId===options.spendContext!.runId && a.requestKey===options.spendContext!.requestKey);
     const recovered = attempts.find(a=>a.recoveredResult);
-    if (recovered?.recoveredResult) return recovered.recoveredResult;
+    const invalidRecovery = recovered?.reason === 'copy_judgment_invalid_assessment'
+      || (copyContract && recovered?.provider === 'google' && !validGoogleCopyAssessment(recovered.recoveredResult!.text, copyContract));
+    if (recovered?.recoveredResult && !invalidRecovery) return recovered.recoveredResult;
     if (attempts.some(a=>a.state==='dispatched' && (a.reconciliationState !== 'unavailable' || !a.reconciliationReason))) throw new Error('provider_pending');
+    if (invalidRecovery) throw new Error('copy_judgment_invalid_assessment');
+    if (copyContract) {
+      for (const attempt of attempts) {
+        if (attempt.provider !== 'google') continue;
+        if (attempt.reason === 'copy_judgment_invalid_assessment') throw new Error(attempt.reason);
+        if (attempt.state !== 'released') continue;
+        if (attempt.reason === 'google_copy_schema_complexity') retryJson.add(attempt.model);
+        if (attempt.reason === 'copy_judgment_schema_rejected') exhausted.add(attempt.model);
+      }
+    }
     const committedPrior = attempts.filter(a => a.state !== 'released');
     priorTriedModels = new Set(committedPrior.map(a => `${a.provider}:${a.model}`));
     priorPaidCount = committedPrior.length;
   }
   const callStartedAt = Date.now();
   const requestedChain = resolveModelChain(options);
-  const modelChain = requestedChain.map(target => ({ target, googleJsonOnly: false }));
+  const modelChain = requestedChain
+    .filter(target => target.provider !== 'google' || !exhausted.has(target.model))
+    .map(target => ({ target, googleJsonOnly: target.provider === 'google' && retryJson.has(target.model) }));
 
   if (!requestedChain.some((target) => isProviderConfigured(target.provider))) {
     recordAiCallAudit(options, null, requestedChain, [], callStartedAt);
     throw annotateGenerationFailure(new Error('No AI provider is configured. Set OPENAI_API_KEY or ANTHROPIC_API_KEY.'), options, requestedChain, []);
   }
 
-  let lastError: unknown = null;
+  let lastError: unknown = exhausted.size ? new Error('copy_judgment_schema_rejected') : null;
   const fallbackAttempts: AiFallbackAttempt[] = [];
   const timeoutMs = typeof options.timeoutMs === 'number'
     ? options.timeoutMs
@@ -947,8 +1002,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
         estimatedCostUsd: 0, durationMs: 0 });
       continue;
     }
-    const googleAssessment = target.provider === 'google' && options.task === 'copy_judgment'
-      && Array.isArray(options.jsonSchema?.required) && options.jsonSchema.required.includes('assessments');
+    const googleAssessment = target.provider === 'google' ? copyContract : null;
     const attemptOptions = googleAssessment ? googleAssessmentOptions(options, googleJsonOnly) : options;
     const attemptStartedAt = Date.now();
     const remainingMs = deadlineAt === null ? null : deadlineAt - Date.now();
@@ -1002,11 +1056,23 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
           );
       const incomplete = ['max_tokens', 'content_filter', 'failed', 'incomplete', 'cancelled', 'queued', 'in_progress', 'pause_turn', 'tool_use', 'refusal'].includes(result.stopReason || '')
         || (target.provider === 'google' && result.stopReason !== 'stop');
+      const invalidAssessment = googleAssessment && (incomplete || !validGoogleCopyAssessment(result.text, googleAssessment));
       const observedUsd = estimateAiUsageCostUsd(target.model, result.inputTokens, result.outputTokens);
       await updateAiAttempt(reservation, { state: observedUsd === null ? 'dispatched' : 'settled', observedUsd,
         inputTokens: result.inputTokens, outputTokens: result.outputTokens, reasoningEffort: result.reasoningEffort, cachedInputTokens: result.cachedInputTokens, reasoningTokens: result.reasoningTokens, actualModel: result.providerModel || result.model,
-        latencyMs: Date.now() - attemptStartedAt, reason: incomplete ? 'incomplete' : index ? 'fallback' : null,
+        latencyMs: Date.now() - attemptStartedAt, reason: invalidAssessment ? 'copy_judgment_invalid_assessment'
+          : incomplete ? 'incomplete' : index || googleJsonOnly ? 'fallback' : null,
         ...(options.spendContext?.requestKey && !incomplete && result.text.trim() ? {recoveredResult:{...result,spendAttemptId:reservation?.id, requestedProvider: requestedChain[0]?.provider, requestedModel: requestedChain[0]?.model, fallbackAttempts}} : {}) });
+      if (invalidAssessment) {
+        // This was a paid response. Preserve its raw receipt, never re-buy it or
+        // turn malformed output into a negative editorial signal.
+        lastError = new Error(observedUsd === null ? 'provider_pending' : 'copy_judgment_invalid_assessment');
+        fallbackAttempts.push({ provider: target.provider, model: target.model, reason: 'incomplete',
+          stopReason: result.stopReason, statusCode: null, errorType: 'invalid_assessment',
+          inputTokens: result.inputTokens ?? null, outputTokens: result.outputTokens ?? null,
+          estimatedCostUsd: observedUsd, durationMs: Date.now() - attemptStartedAt });
+        break;
+      }
       if (!result.text.trim() || incomplete) {
         lastError = new Error(`${target.provider}:${target.model} returned ${incomplete ? 'incomplete' : 'empty'} text`);
         fallbackAttempts.push({
@@ -1031,13 +1097,18 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
       if (error instanceof AiBudgetError) throw error;
       const providerError = readProviderError(error);
       const definiteUnbilledRejection = providerError.statusCode !== null && [400, 401, 402, 403].includes(providerError.statusCode);
+      const grammarRejected = googleAssessment && !googleJsonOnly && providerError.statusCode === 400
+        && providerError.errorType === 'INVALID_ARGUMENT' && error instanceof Error
+        && /schema produces a constraint that has too many states/i.test(error.message);
+      const recoveryRejected = googleJsonOnly && definiteUnbilledRejection;
       await updateAiAttempt(reservation, {
         ...(definiteUnbilledRejection ? { state: 'released', observedUsd: 0 } : {}),
-        reason: error instanceof AiGenerationTimeoutError ? 'timeout' : 'provider_error',
+        reason: grammarRejected ? 'google_copy_schema_complexity' : recoveryRejected ? 'copy_judgment_schema_rejected'
+          : error instanceof AiGenerationTimeoutError ? 'timeout' : 'provider_error',
         latencyMs: Date.now() - attemptStartedAt,
       });
       if (definiteUnbilledRejection) paidAttempts = Math.max(0, paidAttempts - 1);
-      lastError = error;
+      lastError = recoveryRejected && options.spendContext?.requestKey ? new Error('copy_judgment_schema_rejected') : error;
       fallbackAttempts.push({
         provider: target.provider,
         model: target.model,
@@ -1057,9 +1128,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
       // With two writers there may be only one independent judge. An explicit
       // unbilled grammar rejection permits one JSON-mode attempt on that judge,
       // under the same request key, deadline, spend ledger and exclusions.
-      if (googleAssessment && !googleJsonOnly && providerError.statusCode === 400
-        && providerError.errorType === 'INVALID_ARGUMENT' && error instanceof Error
-        && /schema produces a constraint that has too many states/i.test(error.message)) {
+      if (grammarRejected) {
         modelChain.splice(index + 1, 0, { target, googleJsonOnly: true });
       }
       if (!IS_TEST_ENV) {

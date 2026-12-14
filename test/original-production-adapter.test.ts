@@ -17,6 +17,7 @@ import { buildBanditPolicy } from '@/lib/bandit';
 import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION } from '@/lib/original-editorial-policy';
 import { EDITORIAL_DIMENSIONS } from '@/lib/editorial-contract';
 import { saveEditorialSteering, getEditorialSteering } from '@/lib/editorial-steering';
+import * as comparisonStore from '@/lib/editorial-comparison';
 import * as steeringStore from '@/lib/editorial-steering';
 import * as storageStore from '@/lib/kv-storage';
 import * as generation from '@/lib/generation-v2';
@@ -68,7 +69,7 @@ vi.mock('@/lib/generation-v2', async importOriginal => {
       harness.normalizationCalls.push(options);
       const { raw, agentId, runId, now } = options;
       return raw.map((row: any, index: number) => ({
-      ...row, schemaVersion: 2, id: `${harness.normalizedIdPrefix}-${index}`, agentId, generationRunId: runId,
+      ...row, schemaVersion: 2, id: `${harness.normalizedIdPrefix}-${index}`, agentId, generationRunId: runId, surface: options.surface,
       publicMove: row.publicMove + (harness.changePublicMove ? ' changed premise' : ''),
       topic: 'health', storyClusterId: null, claim: row.publicMove, tension: '', implication: '',
       authorReason: 'A worthwhile preference.', factualRisk: 'low', semanticKey: `idea-${index}`,
@@ -371,7 +372,7 @@ describe('production original adapter', () => {
     const current = await getGenerationJob('13');
     expect(current?.id).toBe(historicalJob.id);
     expect(current?.checkpoints.legacyStageMarker).toBe('preserve-paid-history');
-    expect(current?.checkpoints.originalProductionVersion).toBe('simple-original-4');
+    expect(current?.checkpoints.originalProductionVersion).toBe('simple-original-5');
   });
 
   it('does not let lexical diagnostics bypass an explicit semantic copy rejection', async () => {
@@ -920,6 +921,41 @@ describe('paid-original recovery through the standard adapter', () => {
     },
   );
 
+  it.each(['queued', 'posted', 'deleted_from_x'] as const)(
+    'recovers a %s reservation before acknowledgement and never buys its remaining pitches', async status => {
+      const { input, recovery } = await setupPaidRecovery();
+      const winner = recovery.entries[0];
+      await createTweet({ agentId: input.agentId, content: winner.drafts[0].draft.content, type: 'original',
+        status, ideaId: status === 'posted' ? undefined : winner.idea.id,
+        draftCandidateId: winner.drafts[0].draft.id, quoteTweetId: null, quoteTweetAuthor: null, scheduledAt: null,
+        xTweetId: status === 'queued' ? null : 'sent', topic: winner.idea.topic });
+      expect(input.jobSession!.job.checkpoints.queuedIdeas).toBeUndefined();
+      expect(await generateOriginalProduction(input)).toEqual([]);
+      const checkpoints = input.jobSession!.job.checkpoints;
+      expect((checkpoints[ORIGINAL_PAID_RECOVERY_KEY] as OriginalPaidRecovery).entries).toEqual(recovery.entries);
+      expect((checkpoints[ORIGINAL_PAID_RECOVERY_KEY] as OriginalPaidRecovery).excludedIdeaIds)
+        .toEqual(expect.arrayContaining(['idea-0', 'idea-1', 'idea-2']));
+      expect(checkpoints.reserveIdeas).toEqual([]);
+      expect(harness.generate).not.toHaveBeenCalled();
+      await input.jobSession!.finish([], 'quality_empty');
+      expect(input.jobSession!.job.blocker).toBe('quality_empty');
+    },
+  );
+
+  it('keeps unrelated recovery available when one paid brief already has a queued winner', async () => {
+    const { input, recovery } = await setupPaidRecovery();
+    const fresh = { ...structuredClone(recovery.subjects[0]), id: 'different-brief' };
+    recovery.subjects.push(fresh);
+    recovery.ideas[2].briefId = fresh.id;
+    await persistRecoveryFixture(input, recovery);
+    await createTweet({ agentId: input.agentId, type: 'original', status: 'queued', ideaId: recovery.entries[0].idea.id,
+      content: 'A previously queued dinner idea.', quoteTweetId: null, quoteTweetAuthor: null, scheduledAt: null,
+      xTweetId: null, topic: 'dinner' });
+    const next = await generateOriginalProduction(input);
+    expect(next.map(candidate => candidate.ideaId)).toEqual(['idea-2']);
+    expect(harness.generate.mock.calls.map(([options]) => options.task)).toEqual(['tweet_writing', 'copy_judgment']);
+  });
+
   it('excludes queued idea history and independently persisted real model rejections', async () => {
     for (const proof of ['queued-history', 'stored-model-rejection']) {
       const { input, recovery } = await setupPaidRecovery(false);
@@ -1104,6 +1140,35 @@ it('revalidates only selected subject dependencies after ideation without accept
 
 
 describe('durable optional owner learning in actual production stages', () => {
+  it('freezes optional topic-matched comparison reasons in a new job and never refreshes an existing paid prompt', async () => {
+    const input = await setup();
+    const feedback = { id: 'private-pair', topicA: 'health', topicB: 'other', premise: 'A' as const, wording: 'neither' as const,
+      reason: 'test scoped comparison reason' };
+    const read = vi.spyOn(comparisonStore, 'getRecentEditorialComparisons').mockResolvedValueOnce([feedback])
+      .mockRejectedValue(new Error('optional feedback temporarily unavailable'));
+    try {
+      await generateOriginalProduction(input);
+      expect(harness.generate).toHaveBeenCalledTimes(3);
+      for (const [options] of harness.generate.mock.calls) {
+        const payload = JSON.parse(options.prompt);
+        const context = payload.sharedContext || payload.context || payload.originalEditorialContext;
+        expect(context.ownerComparisons[0]).toMatchObject({ premise: 'A', wording: 'neither', reason: feedback.reason });
+        expect(options.prompt).not.toContain('private-pair');
+        expect(context.acceptedEdits).toBeUndefined();
+        expect(context.supportedFacts || []).not.toContain(feedback.reason);
+      }
+      await generateOriginalProduction(input);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(harness.generate).toHaveBeenCalledTimes(3);
+      const fresh = await setup();
+      expect(await generateOriginalProduction(fresh)).toHaveLength(1);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(fresh.jobSession!.job.checkpoints.subjects_ready)).not.toContain(feedback.reason);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it('freezes scoped direction and whole accepted edits into idea, writer and judge without another paid stage', async () => {
     const input = await setup();
     const record = await saveEditorialSteering(input.agentId, 'owner', { requestId: 'next-subject', kind: 'topic',
@@ -1384,6 +1449,11 @@ it('runs a 3-provider 2-premise blind shootout judged in one call by the non-wri
     const job = input.jobSession!.job;
     const savedDrafts = (await storageStore.getDraftCandidates('13', 1000)).filter(row => row.generationRunId === job.id);
     expect(new Set(savedDrafts.map(row => row.ideaId)).size).toBe(2);
+    const { comparison } = await comparisonStore.nextEditorialComparison('13', 'fixture-owner', { jobId: job.id });
+    expect(comparison).toBeTruthy();
+    expect(comparison!.A.premise).not.toEqual(comparison!.B.premise);
+    expect(comparison!.A.wording).not.toEqual(comparison!.B.wording);
+    expect([comparison!.A.wording, comparison!.B.wording].every(text => savedDrafts.some(row => row.content === text))).toBe(true);
     expect(Object.keys(judgedPrompt.premiseContexts || {})).toHaveLength(2);
     expect(judgedPrompt.sharedContext.secondOrderAgiPolicy).toBe('second-order-agi-1');
     expect(harness.generate.mock.calls.find(([o]) => o.task === 'copy_judgment')![0].system)
@@ -1888,4 +1958,29 @@ it('never boosts topics named in negative-polarity kind=topic steering rows in r
   const aiRow = ranked.find((r) => r.id === 'ai-idea')!;
   expect(mineralsRow.premiseRanking.steering).toBe(0);
   expect(aiRow.premiseRanking.steering).toBe(1);
+});
+
+it('matches whole topic phrases and keeps take/copy examples from buying a topic boost', () => {
+  const topics = ['AI/software', 'retail', 'supply chain', 'airlines', 'openai', 'biology', 'startups', 'concerts', 'poetry'];
+  const ideas = topics.map(topic => ({ id: topic, topic, briefId: topic, publicMove: 'A direct thought.' })) as Parameters<typeof rankOriginalPremises>[0];
+  const subjects = topics.map(topic => ({ id: topic, topic, editorialContext: { editorialSteering: [
+    { kind: 'topic', instruction: 'Focus on AI.', topic: 'AI' },
+    { kind: 'topic', instruction: 'Never post about airlines.' },
+    { kind: 'topic', instruction: 'Please don’t post about concerts.', topic: 'concerts' },
+    { kind: 'topic', instruction: 'I don’t like poetry.', topic: 'poetry' },
+    { kind: 'topic', instruction: 'Prioritize detail on chainmail.' },
+    { kind: 'copy', instruction: 'Simpler phrasing on biology.', topic: 'biology' },
+    { kind: 'take', instruction: 'Apply more scrutiny here.', topic: 'startups' },
+  ] } })) as unknown as Parameters<typeof rankOriginalPremises>[1];
+  const boosted = rankOriginalPremises(ideas, subjects).filter(idea => idea.premiseRanking.steering).map(idea => idea.topic);
+  expect(boosted).toEqual(['AI/software']);
+});
+
+it('reserves the consequence bonus for a decision with an object or a concrete downstream change', () => {
+  const ideas = ['Power is the story of 2028.', 'When inference gets cheaper, vendors lose pricing power.']
+    .map((publicMove, index) => ({ id: String(index), topic: 'AI', briefId: 'ai', publicMove,
+      identityScore: .8, generatorRankScore: .8, noveltyScore: .8 })) as Parameters<typeof rankOriginalPremises>[0];
+  const ranked = rankOriginalPremises(ideas, []);
+  expect(ranked.find(row => row.id === '0')!.premiseRanking.consequence).toBeCloseTo(.52);
+  expect(ranked.find(row => row.id === '1')!.premiseRanking.consequence).toBeCloseTo(.87);
 });

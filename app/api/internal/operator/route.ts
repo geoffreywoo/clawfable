@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { AutomationEntitlementError, entitlementErrorResponse } from '@/lib/automation-entitlement';
+import { EditorialComparisonError } from '@/lib/editorial-comparison';
 import { EditorialLearningStatusError } from '@/lib/editorial-learning-status';
 import { EditorialSteeringError } from '@/lib/editorial-steering';
 import { getInternalRequestAuthError } from '@/lib/internal-request-auth';
@@ -51,7 +52,7 @@ function mapOperatorError(error: unknown) {
   if (error instanceof ResearchAgendaError) {
     return noStoreJson({ error: error.message }, error.status);
   }
-  if (error instanceof EditorialSteeringError) {
+  if (error instanceof EditorialSteeringError || error instanceof EditorialComparisonError) {
     return noStoreJson({ error: error.message }, error.status);
   }
   if (error instanceof EditorialLearningStatusError) {

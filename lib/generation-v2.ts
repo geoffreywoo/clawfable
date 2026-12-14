@@ -1,3 +1,4 @@
+import { hasConcreteConsequence, hasUnbackedPremise, hasEmptyAnalogy } from './editorial-specificity';
 import { effectiveExplorationRate } from './content-style';
 import { seededBanditRandom } from './bandit-sampling';
 import type { EditorialSteeringGuidance } from './editorial-steering';
@@ -9,12 +10,12 @@ import { ORIGINAL_PROMPT_VERSION, originalModelContext, originalTakeMode } from 
 import { authoredVoiceInstruction } from './authored-voice-policy';
 import { assessSourceCopy, bindSourceCopyAssessment, SOURCE_COPY_ASSESSMENT_VERSION, SOURCE_COPY_JUDGMENT_SCHEMA, SOURCE_COPY_JUDGE_GUIDANCE, type SourceCopyAssessment } from './source-copy-assessment';
 import { createOriginalAssessmentReceipt, getOriginalAssessmentReceiptIssue } from './original-assessment-receipt';
-import { buildOriginalRepetitionContext, assessOriginalRepetition, compactOriginalRepetitionContext, matchesOriginalCopy, matchesRecentOriginalStory, matchesRecentOriginalSource, sameOriginalSource, isProactiveReturnWinner, hasRequiredReturnProof, parseOriginalRepetitionAssessment, type OriginalRepetitionComparator, type OriginalRepetitionContext } from './original-repetition';
+import { buildOriginalRepetitionContext, assessOriginalRepetition, compactOriginalRepetitionContext, matchesOriginalCopy, matchesRecentOriginalStory, matchesRecentOriginalSource, sameOriginalSource, hasNewOriginalDevelopment, isProactiveReturnWinner, hasRequiredReturnProof, parseOriginalRepetitionAssessment, type OriginalRepetitionComparator, type OriginalRepetitionContext } from './original-repetition';
 import { finalCopyRejectionCodes } from './final-copy-policy';
 import { originalModelRequestKey, runOriginalModelStage } from './original-model-stage';
 import { EDITORIAL_PRINCIPLES as DURABLE_EDITORIAL_CONTRACT, editorialAssessmentRequest, EDITORIAL_ASSESSMENT_SCHEMA, parseEditorialAssessment, candidateEditorialDecision, editorialHash, type EditorialAssessment } from './editorial-contract';
 import { blendCalibratedOutcome, criticCalibratorFeatures, extractCalibratorFeatures, predictOutcomeCalibrator, OUTCOME_CALIBRATOR_VERSION, type OutcomeCalibrator } from './outcome-calibrator';
-import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, originalEditorialPreflightBlockers, breakoutTakeRankScore, type OriginalEditorialDecision } from './original-editorial-policy';
+import { ORIGINAL_PRODUCTION_VERSION, ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, originalEditorialPreflightBlockers, breakoutTakeRankScore, type OriginalEditorialDecision } from './original-editorial-policy';
 import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
 import { buildSubjectPacket, type SubjectPacket } from './subject-packet';
 import { attributedSourceClaim, EXPIRED_ORIGINAL_RECEIPT_MESSAGE, isCurrentSourceEvidence, sourceEvidenceWindow } from './source-validity';
@@ -2249,13 +2250,20 @@ export function buildGenerationBriefsV2({
     return currentDocs.some((document) => document.claims.some((claim) => claim.kind !== 'opinion' && qualifiedClaimIds.has(claim.id)));
   });
   const storyCandidates = editorialStories
-    .filter((story) => getStoryGenerationPlanningRejectionCodesV2(story, {
-      minConsequence: geoffreyPortfolio ? 0.55 : undefined,
-      blocks,
-      committedTweets,
-      recentIdeas,
-      now,
-    }).length === 0)
+    .filter(story => {
+      const update = durable && committedTweets.some(prior => storyMatchesPublishedTweet(story, prior))
+        ? { ...storyBrief(story, currentStoryDocsFor(story), now.getTime()), content: story.title + ' ' + story.summary }
+        : null;
+      return getStoryGenerationPlanningRejectionCodesV2(story, {
+        minConsequence: geoffreyPortfolio ? 0.55 : undefined,
+        blocks,
+        committedTweets: update
+          ? committedTweets.filter(prior => !hasNewOriginalDevelopment(update, prior, now.getTime()))
+          : committedTweets,
+        recentIdeas,
+        now,
+      }).length === 0;
+    })
     .sort((left, right) => {
       const leftSignal = scoreTopicBanditSignal(style.banditPolicy, left.topic);
       const rightSignal = scoreTopicBanditSignal(style.banditPolicy, right.topic);
@@ -2572,8 +2580,13 @@ export function buildGenerationBriefsV2({
       const linked = storyCandidates.find(story => story.sourceDocumentIds.some(id =>
         documents.some(document => document.id === id && document.metadata.trendTopicId === signal.id)));
       const source = { networkTopicId: signal.id, storyClusterId: linked?.id };
-      if (briefs.some(brief => sameOriginalSource(source, brief))
-        || matchesRecentOriginalSource(source, committedTweets, now.getTime())) continue;
+      if (briefs.some(brief => sameOriginalSource(source, brief))) continue;
+      if (matchesRecentOriginalSource(source, committedTweets, now.getTime())) {
+        if (!linked) continue;
+        const update = { ...storyBrief(linked, currentStoryDocsFor(linked), now.getTime()), content: linked.title + ' ' + linked.summary };
+        if (matchesRecentOriginalSource(source, committedTweets.filter(prior =>
+          !hasNewOriginalDevelopment(update, prior, now.getTime())), now.getTime())) continue;
+      }
       if (linked) {
         appendStory(linked, signal.id);
         continue;
@@ -4256,6 +4269,9 @@ export function normalizeIdeaCandidatesV2({
         candidate.rejectionCodes.push('claim_not_grounded_in_evidence');
       }
     }
+    if (hasUnbackedPremise(publicMove, citedOriginalFacts(brief, candidate, documents))) {
+      candidate.rejectionCodes.push('claim_evidence');
+    }
     if (brief.evidenceMode === 'operator_opinion' && hasUnsupportedOperatorEvidenceV2(ideaText(candidate), true, Date.parse(now))) {
       candidate.rejectionCodes.push('unsupported_operator_fact');
     }
@@ -4339,7 +4355,7 @@ export function normalizeIdeaCandidatesV2({
     }
     if (candidate.factualRisk === 'high') candidate.rejectionCodes.push('high_factual_risk');
     if (candidate.noveltyScore < 0.38 || repetitionHistory && matchesRecentOriginalStory(repetitionHistory, {
-      content: publicMove, storyClusterId: brief.storyClusterId, networkTopicId: brief.networkTopicId,
+      ...brief, content: publicMove,
     })) candidate.rejectionCodes.push('recent_semantic_repeat');
     if (candidate.identityScore < 0.28) candidate.rejectionCodes.push('low_identity_fit');
     if (/\b(?:politic|election|president|putin|trump|democrat|republican)\b/i.test(ideaText(candidate))
@@ -6056,6 +6072,15 @@ Before returning, compare each draft with the anchors for rhythm and with the ap
   });
 }
 
+/** Use the same cited, qualifying facts for idea, copy and saved evidence.
+ * Unverified context, opinion and uncited documents cannot license an assertion. */
+function citedOriginalFacts(brief: GenerationBriefV2, idea: IdeaCandidate, documents: SourceDocument[]): string[] {
+  if (brief.evidenceMode !== 'verified_source') return [];
+  return uniqueStrings(documents.filter(document => idea.evidenceIds.includes(document.id))
+    .flatMap(document => document.claims.filter(claim => claim.kind !== 'opinion' && brief.qualifiedClaimIds.includes(claim.id))
+      .map(claim => claim.text)), 10);
+}
+
 function sourceClaims(documents: SourceDocument[]): string[] {
   return uniqueStrings(documents.flatMap((document) => document.claims.map((claim) => claim.text)), 10);
 }
@@ -6264,6 +6289,7 @@ export function preflightDraft({
   codes.push(...portfolioPolicyIssues);
   if (authorityIssue) codes.push('unearned_authority');
   if (brief.evidenceMode === 'verified_source' && (claimIssue || !documents.some(doc => idea.evidenceIds.includes(doc.id)))) codes.push('claim_evidence');
+  if (!codes.includes('claim_evidence') && hasUnbackedPremise(content, citedOriginalFacts(brief, idea, documents))) codes.push('claim_evidence');
   if (sourceAttributionIssue) codes.push('source_attribution_dropped');
   if (brief.evidenceMode === 'operator_opinion' && hasUnsupportedOperatorEvidenceV2(content)) codes.push('unsupported_operator_fact');
   const preflightEditorialContext = (brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext || input.originalEditorialContext;
@@ -6722,6 +6748,7 @@ export function originalMultiPremiseAssessmentContext(
   const sharedKeys = [
     'author', 'voiceExamples', 'breakoutExampleIndices', 'stylePreferences',
     'recentShapes', 'saturatedShapes', 'authoredVoicePolicy', 'groundedTakePolicy', 'secondOrderAgiPolicy',
+    'premiseJudgePolicy', 'ownerComparisons',
     'viralityLessons', 'frontierForecastProfile', 'contrastiveRegister', 'acceptedEdits',
     'editorialSteering', 'spreadEvidence', 'previousPremises',
   ] as const;
@@ -6745,6 +6772,7 @@ export function originalMultiPremiseAssessmentContext(
     }
     return [idea.id, {
       subject: modelContext.subject,
+      ...(modelContext.premiseJudgePolicy && modelContext.asOfDate ? { asOfDate: modelContext.asOfDate } : {}),
       contentMode: modelContext.contentMode,
       forecastExpectations: modelContext.forecastExpectations,
       ownerRestrictions: modelContext.ownerRestrictions.filter(rule => !sharedRestrictions.includes(rule)),
@@ -7537,6 +7565,7 @@ function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleCon
   return { rewardPrediction: predicted, predictedEngagementScore: predicted,
     globalPriorWeight: globalPriorWeight * empiricalWeight, localPriorWeight: localPriorWeight * empiricalWeight,
     scoreProvenance: { localPrior, globalPrior, judge, rawJudge, prescriptivePenalty, shapePenalty, predictedReward: predicted, measuredArmCount: arms.evidenceArms,
+      editorialDiagnostics: (entry.draft.diagnosticCodes || []).filter(code => ['generated_writing_pattern', 'final_cringe_risk'].includes(code)),
       globalSamples, globalPriorSource, ...(topic?.id ? { topicPriorId: topic.id } : {}), calibratorFeatures: features,
       predictionVersion: calibration.calibrated ? OUTCOME_CALIBRATOR_VERSION : 'human-spread-2' as const,
       ...(calibration.calibrated ? { calibration: { pBeatHumanP50: calibration.pBeatHumanP50, pHitHumanP90: calibration.pHitHumanP90,
@@ -7545,12 +7574,21 @@ function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleCon
       noveltyCoverage: assessment.dimensions.originality.score, riskPenalty: 0 } };
 }
 
-type ApprovedContender = Pick<DraftCandidate, 'id' | 'editorialDecision' | 'rewardPrediction' | 'scoreProvenance' | 'localPriorWeight' | 'globalPriorWeight'>
+type ApprovedContender = Pick<DraftCandidate, 'id' | 'content' | 'diagnosticCodes' | 'editorialDecision' | 'rewardPrediction' | 'scoreProvenance' | 'localPriorWeight' | 'globalPriorWeight'>
   & { generationProvider?: string | null; ideaId?: string | null };
 
-/** Rank critic-accepted contenders by predicted spread outcome, breaking exact ties on editorial score. */
-export function rankContinuousContenders<T>(entries: T[], editorial: (entry: T) => number, outcome: (entry: T) => number): T[] {
-  return [...entries].sort((a, b) => outcome(b) - outcome(a) || editorial(b) - editorial(a));
+/** Selection is separate from the prediction and its training features. With
+ * no validated outcome model, avoid treating a small prior difference as
+ * evidence of a better post. Use the same scale for the entire tournament. */
+export function continuousSelectionScore(editorial: number, outcome: number, content: string, diagnostics: string[], calibrated: boolean) {
+  const editorialWeight = calibrated ? .20 : .45;
+  const consequenceBonus = hasConcreteConsequence(content) ? .025 : 0;
+  // Count a canned line once, even when both checks detect the same problem.
+  // A single noisy classifier flag cannot demote an otherwise native joke.
+  const canned = diagnostics.includes('generated_writing_pattern') && diagnostics.includes('final_cringe_risk');
+  const diagnosticPenalty = hasEmptyAnalogy(content) || canned ? .055 : 0;
+  const selectionScore = editorialWeight * editorial + (1 - editorialWeight) * outcome + consequenceBonus - diagnosticPenalty;
+  return { selectionScore, editorialWeight, consequenceBonus, diagnosticPenalty };
 }
 
 /** Compare approved copy on one critic scale. The original assessment and training vector stay bound to the draft. */
@@ -7624,7 +7662,14 @@ function compareApprovedContenders<T>(entries: T[], describe: (entry: T) => Appr
       }
     }
   }
-  const ranked = rankContinuousContenders(contenders, row => row.editorial, row => row.outcome);
+  const calibrated = contenders.every(row => (row.draft.scoreProvenance?.calibration?.calibrationWeight || 0) > 0);
+  const ranked = contenders.map(row => {
+    const scores = continuousSelectionScore(row.editorial, row.outcome, row.draft.content,
+      row.draft.diagnosticCodes || row.draft.scoreProvenance?.editorialDiagnostics || [], calibrated);
+    const receipt = comparison?.contenders.find(candidate => candidate.draftId === row.draft.id);
+    if (receipt) Object.assign(receipt, scores);
+    return { ...row, ...scores };
+  }).sort((a, b) => b.selectionScore - a.selectionScore || b.editorial - a.editorial || a.draft.id.localeCompare(b.draft.id));
   return { ranked: ranked.map(row => row.entry), comparison };
 }
 
@@ -7731,8 +7776,7 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
   const qualified: DraftEvaluation[] = [];
   for (const { entry, assessment, repetition } of assessments) {
     const repetitionDecision = repetitionContext
-      ? assessOriginalRepetition({ context: repetitionContext, assessment: repetition, content: entry.draft.content,
-        storyClusterId: entry.brief.storyClusterId, networkTopicId: entry.brief.networkTopicId }) : null;
+      ? assessOriginalRepetition({ ...entry.brief, context: repetitionContext, assessment: repetition, content: entry.draft.content }) : null;
     const decision: OriginalEditorialDecision = { assessment: assessment!, threshold: ORIGINAL_EDITORIAL_QUALITY_THRESHOLD,
       contextHash: editorialHash(assessmentContext), assessmentHash: editorialHash(assessment), requestKey,
       provider: result.provider, model: judgedModel,
@@ -7806,7 +7850,7 @@ function continuousCandidate(winner: DraftEvaluation, input: GenerateTweetBatchV
     ideaId: idea.id, draftCandidateId: draft.id, storyClusterId: draft.storyClusterId,
     generationTriggerId: input.triggerId || null, generationIdempotencyKey: input.idempotencyKey || null,
     evidenceReferences: evidenceReferences(sourceDocuments), generationEvidenceReferences: generationRefs,
-    sourceEvidenceTexts: sourceClaims(sourceDocuments), sourceBrief: brief.sourceBrief, sourceLane: brief.sourceLane,
+    sourceEvidenceTexts: citedOriginalFacts(brief, idea, sourceDocuments), sourceBrief: brief.sourceBrief, sourceLane: brief.sourceLane,
     portfolioCompanyContext: brief.portfolioCompanyContext || null,
     allowedMentionHandles: usedVerifiedMentionHandles(draft.content, verifiedEntityMentionsForIdea(brief, idea, draft.content)),
     generationModelStack: draft.generationModelStack || input.modelStack, generationProvider: draft.generationProvider,
@@ -8734,7 +8778,7 @@ export async function generateTweetBatchV2(input: GenerateTweetBatchV2Input): Pr
   const authorIdentity = originalAuthorIdentity(input.voiceProfile);
   // A routine learning refresh changes the next job's examples, not the
   // frozen context or paid stages of an in-flight job. Owner/model changes remain binding.
-  const policyInputs = ['simple-original-4',ORIGINAL_EDITORIAL_POLICY_VERSION,ORIGINAL_EDITORIAL_CRITIC_VERSION,SOURCE_COPY_ASSESSMENT_VERSION,ORIGINAL_EDITORIAL_CONTEXT_VERSION,ORIGINAL_PROMPT_VERSION,ANTIFUND_PORTFOLIO_CONVICTION_DETECTOR_VERSION,SOURCE_ATTRIBUTION_DETECTOR_VERSION,GENERATION_JOB_VERSION,EFFICIENT_GENERATION_POLICY,getGenerationPolicyVersions(input.voiceProfile,input.surface || 'original'),input.modelStack,authorIdentity];
+  const policyInputs = [ORIGINAL_PRODUCTION_VERSION,ORIGINAL_EDITORIAL_POLICY_VERSION,ORIGINAL_EDITORIAL_CRITIC_VERSION,SOURCE_COPY_ASSESSMENT_VERSION,ORIGINAL_EDITORIAL_CONTEXT_VERSION,ORIGINAL_PROMPT_VERSION,ANTIFUND_PORTFOLIO_CONVICTION_DETECTOR_VERSION,SOURCE_ATTRIBUTION_DETECTOR_VERSION,GENERATION_JOB_VERSION,EFFICIENT_GENERATION_POLICY,getGenerationPolicyVersions(input.voiceProfile,input.surface || 'original'),input.modelStack,authorIdentity];
   const policy = jobFingerprint(policyInputs);
   // The original adapter reloads canonical tweets before any editorial stage
   // and replaces both input.allTweets and assessmentInput.allTweets. Freezing

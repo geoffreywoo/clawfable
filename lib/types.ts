@@ -194,7 +194,7 @@ export interface CriticVerdict {
 }
 
 export interface CandidateScoreProvenance {
-  predictionVersion?: 'human-spread-1' | 'human-spread-2' | 'ridge-logistic-spread-1' | 'ridge-logistic-spread-2' | 'ridge-logistic-spread-3' | 'ridge-logistic-spread-4';
+  predictionVersion?: 'human-spread-1' | 'human-spread-2' | 'ridge-logistic-spread-1' | 'ridge-logistic-spread-2' | 'ridge-logistic-spread-3' | 'ridge-logistic-spread-4' | 'ridge-logistic-spread-5';
   calibratorFeatures?: number[];
   calibration?: { pBeatHumanP50: number; pHitHumanP90: number; calibratedScore: number; empiricalScore: number; calibrationWeight: number; p50Active?: boolean; p90Active?: boolean; fittedAt: string | null; sampleCount: number };
   measuredArmCount?: number;
@@ -207,6 +207,7 @@ export interface CandidateScoreProvenance {
   rawJudge?: number;
   prescriptivePenalty?: number;
   shapePenalty?: number;
+  editorialDiagnostics?: string[];
   predictedReward: number;
   noveltyCoverage: number;
   sourceLaneFit?: number;
@@ -433,6 +434,10 @@ export interface TournamentComparison {
     draftId: string; provider: string; model: string; criticGroupSize: number;
     rawEditorial: number; adjustedEditorial: number; rawBreakout: number; adjustedBreakout: number;
     rawOutcome: number; adjustedOutcome: number;
+    selectionScore?: number;
+    editorialWeight?: number;
+    consequenceBonus?: number;
+    diagnosticPenalty?: number;
   }>;
 }
 
@@ -981,6 +986,8 @@ export type GenerationOutcomeCode =
   | 'idea_judgment_failed'
   | 'writing_failed'
   | 'copy_judgment_failed'
+  | 'copy_judgment_invalid_assessment'
+  | 'copy_judgment_schema_rejected'
   | 'run_deadline'
   | 'payment_required'
   | 'prompt_injection'
@@ -1408,6 +1415,7 @@ export interface VoiceCorpusEntry {
   bookmarks?: number;
   checkedAt?: string;
   referenceType?: TweetPerformance['referenceType'];
+  hasMedia?: boolean;
   spreadEngagement?: number;
   postedAt: string;
 }

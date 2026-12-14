@@ -11,6 +11,7 @@ import type {
   VoiceCorpusEntry,
   VoiceCorpusSnapshot,
 } from './types';
+import { withEditorialProvenance } from './human-spread';
 import { extractCandidateFeatureTags } from './tweet-features';
 import { canonicalizeLearningTopic } from './learning-topic';
 import { scoreSlopRisk } from './virality-signals';
@@ -129,6 +130,7 @@ export function isVerifiedHuman(provenance?: VoiceCorpusAuthorshipProvenance): b
 }
 
 function classifyProvenance(
+  agentId: string,
   performance: TweetPerformance,
   internalTweet: Tweet | undefined,
   generatedXIds: Set<string>,
@@ -151,6 +153,8 @@ function classifyProvenance(
     return { provenance: 'codex_assisted', confidence: 0.95 };
   }
   if (internalTweet && internalTweet.type === 'original') {
+    if (internalTweet.agentId !== agentId || !xTweetId || internalTweet.xTweetId !== xTweetId || internalTweet.content !== performance.content
+      || (performance.tweetId && internalTweet.id !== performance.tweetId)) return { provenance: 'unknown', confidence: 0.35 };
     return { provenance: 'operator_composed', confidence: 0.98 };
   }
   if (performance.source === 'timeline') {
@@ -344,7 +348,7 @@ export function buildVoiceCorpusSnapshot({
       || !performance.tweetId && (linkedIds.has(xTweetId) || linkedTexts.has(key)));
     const external = Boolean(xTweetId.trim() && !conflicting && !outsideAppConflict
       && (attestationId || attestedDiction?.ids.has(xTweetId)));
-    const authorship = classifyProvenance(performance, internalTweet, generatedXIds, generatedContentHashes, matchesDraft, external);
+    const authorship = classifyProvenance(agentId, performance, internalTweet, generatedXIds, generatedContentHashes, matchesDraft, external);
     return { performance, xTweetId, internalTweet, ...authorship, conflicting: conflicting || outsideAppConflict,
       engagement: endorsementGatedSpreadEngagement(performance) };
   });
@@ -438,6 +442,7 @@ export function buildVoiceCorpusSnapshot({
       retweets: performance.retweets,
       replies: performance.replies,
       quotes: performance.quotes, bookmarks: performance.bookmarks, checkedAt: performance.checkedAt,
+      hasMedia: performance.mediaExperimentType && performance.mediaExperimentType !== 'text_only' ? true : performance.hasMedia,
       referenceType: performance.referenceType, spreadEngagement: engagement,
       postedAt: performance.postedAt,
     };
@@ -497,16 +502,5 @@ export function applyVoiceCorpusMetadata(
   history: TweetPerformance[],
   snapshot: VoiceCorpusSnapshot,
 ): TweetPerformance[] {
-  const entries = new Map(snapshot.entries.map((entry) => [entry.xTweetId, entry]));
-  return history.map((performance) => {
-    const entry = entries.get(String(performance.xTweetId));
-    if (!entry) return performance;
-    return {
-      ...performance,
-      authorshipProvenance: entry.provenance,
-      authorshipConfidence: entry.authorshipConfidence,
-      voiceCorpusDispositions: entry.dispositions,
-      voiceCorpusVersion: snapshot.snapshotId,
-    };
-  });
+  return withEditorialProvenance(snapshot.agentId, history, snapshot);
 }

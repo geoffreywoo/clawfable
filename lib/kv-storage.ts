@@ -55,6 +55,7 @@ import type { NetworkTopicIntelligenceState } from './network-topic-intelligence
 import { mutateRemoteValue, type CasMutation } from './kv-atomic';
 import { createSpendLedgerClient, mutateSpendLedger, readSpendLedger } from './spend-ledger-storage';
 import { isMaturePerformance } from './performance-signals';
+import { withEditorialProvenance } from './human-spread';
 import { deriveMaturePerformanceRewards } from './performance-rewards';
 
 // ─── In-memory fallback store ─────────────────────────────────────────────────
@@ -949,6 +950,8 @@ export async function deleteAgent(id: string): Promise<void> {
   // Cascade: learning ledgers, voice coaching, and autopilot state
   await kvDel(KEYS.agentSignals(id));
   await kvDel(KEYS.agentAcceptedEdits(id));
+  await kvDel(`agent:${id}:ai:editorial-comparisons-1`);
+  await kvDel(`agent:${id}:ai:editorial-comparisons-1:cas_revision`);
   await kvDel(KEYS.agentOutcomeEvents(id));
   await kvDel(KEYS.agentGenerationOutcomes(id));
   await kvDel(KEYS.agentCriticVerdicts(id));
@@ -2340,12 +2343,12 @@ export async function replayDerivedExperimentRewards(agentId: string): Promise<{
   // Read projections first: any later projection commit can then be detected
   // even when the source event carries an older timestamp.
   const experiments = await getDraftExperiments(agentId, 5000);
-  const [signals, rawHistory] = await Promise.all([
-    getLearningSignals(agentId, 250), getPerformanceHistory(agentId, 5000),
+  const [signals, rawHistory, corpus] = await Promise.all([
+    getLearningSignals(agentId, 250), getPerformanceHistory(agentId, 5000), getVoiceCorpusSnapshot(agentId),
   ]);
   // Stored rewards may reflect an older formula or an immature baseline.
   // Rebuild the projection from raw mature measurements; retain raw history.
-  const history = deriveMaturePerformanceRewards(rawHistory);
+  const history = deriveMaturePerformanceRewards(withEditorialProvenance(agentId, rawHistory, corpus));
   const snapshotSignalRevision = Math.max(0, ...signals.map((entry) => Number(entry.storageRevision) || 0));
   let experimentsUpdated = 0;
   for (const experiment of experiments) {

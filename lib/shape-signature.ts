@@ -7,10 +7,7 @@ export type DraftLineShape = 'one_liner' | 'single_paragraph' | 'two_beat' | 'mu
 
 export const PRODUCT_WISHLIST_TEMPLATE = /\b(?:product idea\s*:|product i(?:['’]d| would) like\s*:|my dream product\s*:|feature request for\b|i want an? ai\b|i(?:['’]d|\s+would)\s+(?:(?:happily\s+|gladly\s+|easily\s+)?pay\s+(?:[^.!?\n]{0,28}?\s+)?for\s+(?:[\w-]+\s+){0,5}(?:agent|app|product|tool|platform|bot|queue|pager|desk|feature|dashboard|software|subscription|api|model|assistant|service|workflow|alarm|clipboard|tracker|copilot)s?\b|include\s+(?:an?\s+(?:manual|override|feature|mode|button|dashboard|toggle)|[^.!?\n]{0,40}\s+(?:feature|mode|override|dashboard|widget|in\s+(?:an?|the|my)\s+(?:ai\s+)?(?:app|product|tool|agent|platform|stack|build|roadmap))))\b|i wish someone would build\b|someone (?:should|needs to) build\b)/i;
 const preferenceOpening = /^(?:i\s+(?:want|wish|don['’]t\s+want|just\s+want)|i(?:['’]d| would)\s+(?:like|love|give|prefer))\b/i;
-const midPrescriptiveClause = /(?:^|\n|[.!?,]\s+)(?:i\s+(?:want|wish|don['’]t\s+want|just\s+want)|i(?:['’]d| would)\s+(?:like|love|give|prefer))\b/i;
 const imperativePrescriptionOpening = /^(?:put|build|give|make|add|ship|stop|start|don['’]t|let['’]s|show|keep|charge|force|require|ban)\b/i;
-const imperativeLineStart = /(?:^|\n)\s*(?:put|build|give|make|add|ship|stop|start|don['’]t|let['’]s|show|keep|charge|force|require|ban)\b/i;
-const vocativeColonImperative = /(?:^|\n)[^\S\n]*[^.!?\n:]{1,60}:\s*(?:put|build|give|make|add|ship|stop|start|don['’]t|let['’]s|show|keep|charge|force|require|ban)\b/i;
 const attributedSays = /(?:@\w{1,15}|\b(?:the\s+)?(?:company|report|filing|paper|openai|anthropic|nvidia|google|meta|apple|microsoft|amazon|aws|tesla))\s+(?:says|claims|reports|states)\b/i;
 function openingClass(text: string): DraftOpeningClass {
   if (PRODUCT_WISHLIST_TEMPLATE.exec(text)?.index === 0
@@ -38,17 +35,12 @@ function isShortStackedTemplate(text: string, lineShape: DraftLineShape): boolea
 
 export function isPrescriptiveDraft(content: string): boolean {
   const text = content.trim();
-  const opening = openingClass(text);
-  if (opening === 'first_person_wishlist'
-    || opening === 'first_person_preference'
-    || PRODUCT_WISHLIST_TEMPLATE.test(text)
-    || midPrescriptiveClause.test(text)
-    || vocativeColonImperative.test(text)) {
-    return true;
-  }
-  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  const multiBeat = lines.length >= 2 || /[.!?]\s+\S/.test(text);
-  return multiBeat && (opening === 'imperative_prescription' || imperativeLineStart.test(text));
+  // Opening style is useful for variety, but a personal choice or a judgment
+  // ("I'd give it a failing grade") isn't a feature request.
+  if (openingClass(text) === 'first_person_wishlist' || PRODUCT_WISHLIST_TEMPLATE.test(text)) return true;
+  const request = /\bi(?: (?:just )?want| wish|(?:['’]d| would) (?:like|love)) (?:an? |the |my )?(?:[\w-]+ ){0,3}(?:app|agent|dashboard|tool|feature|platform|bot|pager|button|toggle|widget|assistant|product|api|copilot|plugin)\b/i;
+  const instruction = /(?:^|[.!?:\n]\s*)(?:put|build|give|add|ship|make|show) (?:me |us |an? |the )?(?:[\w-]+ ){0,3}(?:app|agent|dashboard|tool|feature|platform|bot|pager|button|toggle|widget|assistant|product|api|copilot|plugin|meter)\b/i;
+  return request.test(text) || instruction.test(text);
 }
 
 export function classifyDraftShapeSignature(content: string) {
@@ -78,8 +70,8 @@ export function getSaturatedShapes(recentContents: string[]): string[] {
     openingCounts.set(shape.openingClass, (openingCounts.get(shape.openingClass) || 0) + 1);
   }
   for (const [opening, count] of openingCounts) {
-    if (opening === 'declarative_thesis' || opening === 'short_punch') continue;
-    const saturationFloor = opening === 'first_person_wishlist' ? 1 : 2;
+    const saturationFloor = opening === 'first_person_wishlist' ? 1
+      : opening === 'declarative_thesis' || opening === 'short_punch' ? 3 : 2;
     if (count >= saturationFloor) saturated.add(opening);
   }
   if (recentShapes.filter((shape, index) => isShortStackedTemplate(recentTrimmed[index], shape.lineShape)).length >= 3) {
@@ -107,7 +99,7 @@ export function assessRollingShapeDiversity(content: string, recentContents: str
   if (formulaic && sameOpeningCount >= 4) {
     diagnosticCodes.push('shape_repeat_formulaic_streak');
   }
-  const openingRepeated = formulaic && sameOpeningCount >= 2 && sameOpeningCount < 4;
+  const openingRepeated = formulaic ? sameOpeningCount >= 2 && sameOpeningCount < 4 : sameOpeningCount >= 3;
   const twoBeatRepeated = isShortStackedTemplate(text, shape.lineShape)
     && recentShapes.filter((prior, index) => isShortStackedTemplate(recentTrimmed[index], prior.lineShape)).length >= 3;
   if (openingRepeated || twoBeatRepeated) {

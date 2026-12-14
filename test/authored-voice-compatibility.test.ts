@@ -16,6 +16,7 @@ function unmarkedFixture() {
     contentMode: 'observation', voiceExamples: [{ id: 'owner-1', content: 'the test takes a whole afternoon. let the customer try it.', provenance: 'operator_composed', dispositions: ['diction_anchor'] }],
   });
   delete context.authoredVoicePolicy;
+  delete context.premiseJudgePolicy;
   const idea = { id: 'idea-1', briefId: 'brief-1', publicMove: 'Acme says the agent passed its own test. I want an outside test.', contentMode: 'observation' as const, evidenceIds: ['source-a'], supportingReasoning: null };
   const evaluation = { idea, brief: { evidenceMode: 'verified_source' }, sourceDocuments: [],
     draft: { id: 'draft-1', content: idea.publicMove, status: 'generated', rejectionCodes: [] } } as any;

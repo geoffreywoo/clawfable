@@ -1,5 +1,6 @@
 import { getGenerationJob, getGenerationJobRecord, type GenerationJob } from './generation-job';
-import { getGenerationRuns, getPerformanceHistory, getTweets } from './kv-storage';
+import { getGenerationRuns, getTweets } from './kv-storage';
+import { loadEditorialPerformance } from './editorial-performance';
 import { getEditorialSteering, type EditorialSteeringReadback } from './editorial-steering';
 import { buildEditorialTopicOutcomeLearning } from './editorial-topic-learning';
 import type { GenerationRunTrace, Tweet, TweetPerformance } from './types';
@@ -8,7 +9,7 @@ import { EDITORIAL_STEERING_GUIDANCE_LIMIT, EDITORIAL_STEERING_MAX_CHARS, select
 
 export const EDITORIAL_LEARNING_STATUS_VERSION = 'editorial-learning-status-1';
 export const EDITORIAL_LEARNING_RETAINED_JOB_LIMIT = 6;
-const STAGES = ['idea_generation', 'tweet_writing', 'copy_judgment'] as const;
+const STAGES = ['idea_generation', 'idea_judgment', 'tweet_writing', 'copy_judgment'] as const;
 const object = (value: unknown): Record<string, any> | null => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : null;
 const strings = (value: unknown): string[] => Array.isArray(value) ? [...new Set(value.filter((id): id is string => typeof id === 'string' && Boolean(id)))] : [];
 const rowIds = (value: unknown): string[] => Array.isArray(value) ? strings(value.map(row => object(row)?.id)) : [];
@@ -72,7 +73,7 @@ function jobReport(job: GenerationJob, tweets: Tweet[]) {
           return { id: typeof reference?.id === 'string' ? reference.id : null,
             provenance: typeof reference?.provenance === 'string' ? reference.provenance : null,
             authorshipAttestationId: typeof reference?.authorshipAttestationId === 'string' ? reference.authorshipAttestationId : null,
-            selectionReason: ['subject_register', 'cross_topic_diction', 'authored_range'].includes(reference?.selectionReason)
+            selectionReason: ['breakout', 'subject_register', 'cross_topic_diction', 'authored_range'].includes(reference?.selectionReason)
               ? reference.selectionReason : null,
             characters: typeof text === 'string' ? text.length : null,
             contentHash: typeof text === 'string' ? createHash('sha256').update(JSON.stringify(text)).digest('hex') : null };
@@ -80,6 +81,7 @@ function jobReport(job: GenerationJob, tweets: Tweet[]) {
         authoredVoicePolicy: context.authoredVoicePolicy === 'authored-voice-primary-1' ? context.authoredVoicePolicy : null,
       } : {}),
       ...(Array.isArray(context.spreadEvidence) ? { spreadComparisonIds: rowIds(context.spreadEvidence) } : {}),
+      ...(Array.isArray(context.ownerComparisons) ? { ownerComparisonIds: rowIds(context.ownerComparisons) } : {}),
       ownerRestrictionIds: rowIds(context.ownerRestrictions),
       stylePreferenceIds: rowIds(context.stylePreferences),
       steeringIds: rowIds(context.editorialSteering),
@@ -175,7 +177,9 @@ export async function getEditorialLearningStatus(agentId: string, options: { job
   const [active, runs, tweets, steeringRead, performanceRead] = await Promise.all([
     getGenerationJob(agentId), getGenerationRuns(agentId, 24), getTweets(agentId),
     getEditorialSteering(agentId, now).then(value => ({ value, available: true }), () => ({ value: [] as EditorialSteeringReadback[], available: false })),
-    getPerformanceHistory(agentId, 5000).then(value => ({ value, available: true }), () => ({ value: [] as TweetPerformance[], available: false })),
+    // Use the worker's exact-copy provenance join so verified external posts
+    // count toward topic outcomes consistently in the operator view.
+    loadEditorialPerformance(agentId).then(value => ({ value, available: true }), () => ({ value: [] as TweetPerformance[], available: false })),
   ]);
   const retainedIds = retainedEditorialJobIds(agentId, runs, active?.id, options.jobId);
   const retained = await Promise.all(retainedIds.map(async id => {

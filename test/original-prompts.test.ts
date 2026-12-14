@@ -19,6 +19,15 @@ function recompose(prompt: string) {
 }
 
 describe('compact original prompts', () => {
+  it('leaves the writer free to choose length and keeps frozen paid requests stable', () => {
+    const fresh = { ...context, groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION } as const;
+    const old = { ...fresh, premiseJudgePolicy: undefined };
+    expect(buildOriginalWritingPrompt({ idea, context: old }).system).toContain('under 140 chars');
+    const request = buildOriginalWritingPrompt({ idea, context: fresh });
+    expect(request.system).not.toContain('under 140 chars');
+    expect(request.system).toContain('detail that earns the judgment');
+    expect(request.system).toContain('factual assumption inside a question');
+  });
   it('keeps the second-order preference out of legacy paid requests and unmarked subjects', () => {
     const old = { ...context, groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION } as const;
     const fresh = { ...old, secondOrderAgiPolicy: SECOND_ORDER_AGI_POLICY_VERSION } as const;

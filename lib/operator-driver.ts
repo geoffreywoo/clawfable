@@ -1,3 +1,4 @@
+import { matchedEditorialOutcomes } from './editorial-outcomes';
 import { loadEditorialPerformance } from './editorial-performance';
 import {
   EDITORIAL_STEERING_GUIDANCE_LIMIT,
@@ -5,7 +6,7 @@ import {
   selectEditorialSteeringRows,
 } from './editorial-steering-policy';
 import { createHash, randomUUID } from 'node:crypto';
-import { getPrimaryAgent } from './account-access';
+import { canAccessAgent, getPrimaryAgent } from './account-access';
 import { getAccountPublishingPolicyIssue } from './account-publish-policy';
 import { assessAccountTaste, isGeoffreyAccount } from './account-taste';
 import { buildBanditPolicy, scoreTopicBanditSignal } from './bandit';
@@ -37,6 +38,7 @@ import {
   revokeEditorialSteering,
   saveEditorialSteering,
 } from './editorial-steering';
+import { EditorialComparisonError, nextEditorialComparison, voteEditorialComparison } from './editorial-comparison';
 import { getEditorialLearningStatus } from './editorial-learning-status';
 import { buildEditorialTopicOutcomeLearning } from './editorial-topic-learning';
 import { getCuratedEntityMentionPolicyIssue } from './entity-mentions';
@@ -156,6 +158,7 @@ export const OPERATOR_READ_ACTIONS = [
   'learn',
   'directives.list',
   'rules.audit',
+  'compare.next',
   'steer.list',
   'agenda.get',
   'settings.get',
@@ -171,6 +174,7 @@ export const OPERATOR_MUTATION_ACTIONS = [
   'queue.refill',
   'queue.post',
   'directives.retire',
+  'compare.vote',
   'steer.add',
   'steer.revoke',
   'agenda.update',
@@ -1600,6 +1604,7 @@ export async function getOperatorLearning(params: {
     refreshed,
     derivedOnly,
     trackedPerformanceRows: trackedCount,
+    matchedEditorialOutcomes: matchedEditorialOutcomes(allTweets, performance),
     editorialLearning,
     learningSnapshot,
     writingGuide: resolveAgentBlogWritingGuide(agent.handle, context.learnings),
@@ -2140,6 +2145,19 @@ export async function executeOperatorAction(
       return auditOperatorOwnerRules({
         jobId: asOptionalString(params.jobId, 160),
       });
+    case 'compare.next':
+    case 'compare.vote': {
+      // Do not attribute human feedback to resolvePrimaryOperatorContext's synthetic fallback.
+      const agent = await getPrimaryAgent();
+      const ownerId = agent && String(await getAgentOwnerId(agent.id) || '');
+      const user = ownerId && await getUser(ownerId);
+      if (!agent || !ownerId || !user || String(user.id) !== ownerId || !await canAccessAgent(user, agent.id, agent)) {
+        throw new EditorialComparisonError('Verified primary owner required', 403);
+      }
+      return action === 'compare.next'
+        ? nextEditorialComparison(String(agent.id), ownerId, params)
+        : voteEditorialComparison(String(agent.id), ownerId, params);
+    }
     case 'steer.list':
       return listOperatorSteering();
     case 'steer.add':

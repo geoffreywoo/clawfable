@@ -8,6 +8,8 @@ import { auditRuleTimeliness, type RuleTimelinessWarning } from './temporal-grou
 export interface VoiceProfile {
   /** Authenticated account identity when the profile was built for a live agent. */
   accountHandle?: string | null;
+  /** Owner's point of view, independent of the display summary and learned appendix. */
+  ownerThesis?: string;
   tone: string;
   topics: string[];
   antiGoals: string[];
@@ -52,6 +54,17 @@ function isNegativeHeading(key: string): boolean {
   return /anti|avoid|never|not\b/.test(key);
 }
 
+function ownerRestrictions(body: string): string[] {
+  return body.split(/\n\s*\n/).flatMap(paragraph => {
+    // Keep a prose rule's subordinate checklist with it. For a list, carry
+    // wrapped lines into each complete rule rather than losing qualifications.
+    const bullet = /^(?:[-*+]|\d+[.)])\s+/;
+    const text = paragraph.trim();
+    const items = bullet.test(text) ? text.split(/\n(?=(?:[-*+]|\d+[.)])\s+)/) : [text];
+    return items.map(item => item.replace(bullet, '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+  });
+}
+
 /**
  * Parse a SOUL.md document and return both the structured voice profile and a
  * diagnostic audit of consumed/ignored sections, truncations, and temporal warnings.
@@ -73,13 +86,16 @@ export function parseSoulMdWithAudit(
   let currentSection = '';
   let currentContent: string[] = [];
   let preambleKey = '';
+  const saveSection = () => {
+    if (!currentSection) return;
+    const key = currentSection.toLowerCase();
+    sections[key] = [sections[key], currentContent.join('\n').trim()].filter(Boolean).join('\n\n');
+  };
 
   for (const line of lines) {
     const heading = line.match(/^#{1,3}\s+(.+)/);
     if (heading) {
-      if (currentSection) {
-        sections[currentSection.toLowerCase()] = currentContent.join('\n').trim();
-      }
+      saveSection();
       currentSection = heading[1].trim();
       if (!preambleKey) preambleKey = currentSection.toLowerCase();
       currentContent = [];
@@ -87,9 +103,7 @@ export function parseSoulMdWithAudit(
       currentContent.push(line);
     }
   }
-  if (currentSection) {
-    sections[currentSection.toLowerCase()] = currentContent.join('\n').trim();
-  }
+  saveSection();
 
   const findSectionEntry = (...needles: string[]): [string, string] | null => (
     Object.entries(sections).find(([key]) => needles.some((needle) => key.includes(needle))) ?? null
@@ -99,7 +113,7 @@ export function parseSoulMdWithAudit(
   const objectiveEntry = Object.entries(sections).find(([k]) =>
     (k.includes('objective') || k.includes('goal')) && !isNegativeHeading(k),
   ) ?? null;
-  const antiEntry = findSectionEntry('anti-goal', 'antigoal', 'anti goal', 'avoid');
+  const antiEntries = Object.entries(sections).filter(([key]) => /anti[- ]?goal|avoid|\bnever\b/.test(key));
 
   const identitySection = identityEntry?.[1] || '';
   const commsSection = commsEntry?.[1] || '';
@@ -109,11 +123,11 @@ export function parseSoulMdWithAudit(
 
   const parsedSectionKeys = new Set<string>(
     [
-      preambleKey && preambleKey !== antiEntry?.[0] ? preambleKey : null,
+      preambleKey,
       identityEntry?.[0],
       commsEntry?.[0],
       objectiveEntry?.[0],
-      antiEntry?.[0],
+      ...antiEntries.map(([key]) => key),
     ].filter((value): value is string => Boolean(value)),
   );
   const parsedSections = [...parsedSectionKeys];
@@ -225,44 +239,14 @@ export function parseSoulMdWithAudit(
   }
 
   // ─── Extract anti-goals ───────────────────────────────────────────────────
-  const antiGoals: string[] = [];
-  const antiSection = antiEntry?.[1] || '';
-
-  if (antiSection) {
-    const bulletItems = antiSection
-      .split('\n')
-      .map((line) => line.match(/^\s*(?:[-*+]\s+|\d+[.)]\s+)(.+)$/)?.[1]?.trim() || '')
-      .filter(Boolean);
-    const paragraphItems = antiSection
-      .split(/\n\s*\n/)
-      .map((paragraph) => paragraph.replace(/\s+/g, ' ').trim())
-      .filter(Boolean);
-    const explicitNegativeParagraphs = paragraphItems.filter((item) => /^(?:do not|avoid|never)\b/i.test(item));
-    const items = (explicitNegativeParagraphs.length > 0
-      ? explicitNegativeParagraphs
-      : bulletItems.length > 0 ? bulletItems : paragraphItems)
-      .filter((item) => item.length > 5);
-    for (const item of items) {
-      if (item.length > 320) {
-        truncatedItems.push(`anti-goal item exceeded 320 chars (${item.length})`);
-      }
-    }
-    if (items.length > 5) {
-      truncatedItems.push(`anti-goals capped at 5 (${items.length} found; dropped ${items.length - 5})`);
-    }
-    antiGoals.push(...items.slice(0, 5).map((item) => item.slice(0, 320)));
-  }
+  // Validate size against the actual durable prompt, never by silently cutting a restriction.
+  const antiGoals = antiEntries.flatMap(([, body]) => ownerRestrictions(body));
 
   let usedInlineAntiGoalFallback = false;
   if (antiGoals.length === 0) {
     const avoidMatches = soulMd.match(/\b(?:do not|avoid|never)\s+(?:[^.!?\n]|\.(?=\d))+/gi) || [];
     usedInlineAntiGoalFallback = avoidMatches.length > 0;
-    if (avoidMatches.length > 4) {
-      truncatedItems.push(`inline anti-goal fallback capped at 4 (${avoidMatches.length} matches)`);
-    }
-    for (const m of avoidMatches.slice(0, 4)) {
-      antiGoals.push(m.trim());
-    }
+    antiGoals.push(...avoidMatches.map(rule => rule.trim()));
   }
 
   // ─── Extract communication style ──────────────────────────────────────────
@@ -281,11 +265,6 @@ export function parseSoulMdWithAudit(
     const firstSentence = commsSection.split(/[.!?]/)[0]?.trim();
     if (firstSentence && firstSentence.length > 10 && firstSentence.length < 120) {
       communicationStyle = firstSentence.toLowerCase();
-      if (commsSection.trim().length > firstSentence.length + 1) {
-        truncatedItems.push(`communicationStyle kept only sentence 1 (${commsSection.trim().length} total chars)`);
-      }
-    } else if (firstSentence && firstSentence.length >= 120) {
-      truncatedItems.push(`communicationStyle first sentence >= 120 chars (${firstSentence.length}); fell back to keyword "${communicationStyle}"`);
     }
   }
 
@@ -307,12 +286,14 @@ export function parseSoulMdWithAudit(
     `You are ${agentName}. Your voice is ${tone}. ${topicClause}` +
     `${communicationSummary}. ${antiSummary}.`;
 
+  const ownerThesis = [identitySection, objectiveSection].filter(Boolean).join('\n\n');
   const profile: VoiceProfile = {
     ...(accountHandle ? { accountHandle } : {}),
     tone,
     topics: topics.slice(0, 8),
-    antiGoals: antiGoals.slice(0, 4),
-    communicationStyle,
+    ...(ownerThesis ? { ownerThesis } : {}),
+    antiGoals,
+    communicationStyle: commsSection || communicationStyle,
     ...(guidance ? { learnedVoiceGuidance: guidance } : {}),
     summary,
   };

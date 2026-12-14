@@ -10,6 +10,7 @@ vi.mock('@anthropic-ai/sdk', () => ({
   },
 }));
 
+import { buildHumanBaseline, withEditorialProvenance } from '@/lib/human-spread';
 import { buildLearnings } from '@/lib/performance';
 import { recordOwnerAuthorshipAttestation } from '@/lib/owner-authorship';
 import { humanAnchorAudit } from '@/lib/generation-quality-audit';
@@ -441,7 +442,7 @@ describe('attested timeline anchors', () => {
   const input = { agentId: 'account', attestation, tweets: [], signals: [], postLog: [],
     curation: { pinnedXTweetIds: [], blockedXTweetIds: [], updatedAt: '' }, generatedAt: '2026-07-31T00:00:00Z' };
   const row = (id: string, content: string, fields: Partial<TweetPerformance> = {}) =>
-    performance(1, { tweetId: '', xTweetId: id, content, topic: 'technology', source: 'timeline', isTextComplete: true, ...fields });
+    performance(1, { tweetId: '', xTweetId: id, content, topic: 'technology', source: 'timeline', hasMedia: false, isTextComplete: true, ...fields });
 
   it('uses attestation, spread and amplification without excluding the author’s own generated-looking phrasing', () => {
     const winner = row('winner', 'jus one guess. the real moat is the landlord with the only powered lot.', {
@@ -451,7 +452,7 @@ describe('attested timeline anchors', () => {
     const near = row('near', 'banks can rent the metal boxes but the land under the substation belongs to the county');
     const machine = row('bot', 'an exchange with a broken matching engine is an expensive group chat.');
     const manual = row('manual', 'the real moat is the diner that owns the parking lot. jus saying.');
-    const generated = { ...generatedTweet(manual), generationModel: null, generationProvider: null, id: 'manual-app' };
+    const generated = { ...generatedTweet(manual), generationModel: null, generationProvider: null, id: 'manual-app', agentId: input.agentId };
     const sourceRows = [winner, quote, holdout, near, machine, manual,
       row('low', 'founder investor venture capital startup funding rounds and valuation should all move together.'),
       row('short-quote', 'looks like a fun evening.', { referenceType: 'quoted' }),
@@ -482,6 +483,37 @@ describe('attested timeline anchors', () => {
     expect(humanAnchorAudit([]).p90HumanAnchorRecall).toBeNull();
     expect(buildVoiceCorpusSnapshot({ ...input, attestation: { ...attestation, agentId: 'other' },
       history: [winner] }).entries[0].provenance).toBe('timeline_unmatched');
+  });
+
+  it('verifies exact owner receipts for measurements and excludes media from the stored breakout audit', () => {
+    const owner = row('owner', 'I paid for two months of power before we turned on the first machine.', { likes: 700 });
+    const media = row('media', 'Our loading dock was so small that the last shipment had to come in through the garage.',
+      { hasMedia: true, likes: 9000 });
+    const manual = row('manual', 'The filter we changed on Friday had already failed by Monday morning.',
+      { tweetId: 'local-manual', source: 'manual', likes: 30 });
+    const history = [owner, manual, media];
+    const appTweet = { ...generatedTweet(manual), generationModel: null, generationProvider: null, agentId: input.agentId };
+    const snapshot = buildVoiceCorpusSnapshot({ ...input, history, tweets: [appTweet] });
+    const [external, internal, image] = snapshot.entries;
+    expect(image.hasMedia).toBe(true);
+    const now = Date.parse(input.generatedAt);
+    const baseline = (rows: TweetPerformance[], entries = snapshot.entries) =>
+      buildHumanBaseline(withEditorialProvenance(input.agentId, rows, { ...snapshot, entries }), now);
+    expect(baseline([owner, { ...manual, source: 'autopilot' }, media])).toMatchObject({ sampleCount: 2, avgLikes: 365 });
+    expect(baseline([{ ...owner, content: owner.content + ' Edited.' }, { ...manual, tweetId: 'other' }]).sampleCount).toBe(0);
+    expect(baseline([{ ...owner, agentId: 'other' }, { ...manual, authorshipProvenance: 'codex_assisted' }]).sampleCount).toBe(0);
+    expect(baseline([{ ...owner, source: 'autopilot' }, { ...manual, authorshipProvenance: 'known_clawfable_generated' }]).sampleCount).toBe(0);
+    expect(baseline([{ ...owner, voiceCorpusDispositions: ['negative'] }]).sampleCount).toBe(0);
+    const missingProof = [{ ...external, dictionAuthorshipAttestationId: ' ' }, { ...internal, tweetId: null }, image];
+    expect(baseline(history, missingProof).sampleCount).toBe(0);
+    expect(humanAnchorAudit([{ ...external, hasMedia: undefined }]).p90HumanAnchorRecall).toBeNull();
+    expect(humanAnchorAudit([{ ...external, spreadEngagement: 0 }]).p90HumanAnchorRecall).toBeNull();
+    expect(humanAnchorAudit(missingProof)).toMatchObject({ p90HumanAnchorRecall: null, p90HumanPostCount: 0 });
+    expect(humanAnchorAudit(snapshot.entries)).toMatchObject({ p90HumanAnchorRecall: 1, p90HumanPostCount: 1 });
+    const mismatched = buildVoiceCorpusSnapshot({ ...input, history: [manual], tweets: [{ ...appTweet, content: 'Other copy.' }] });
+    expect(mismatched.entries[0].provenance).toBe('unknown');
+    const foreign = buildVoiceCorpusSnapshot({ ...input, history: [manual], tweets: [{ ...appTweet, agentId: 'other' }] });
+    expect(foreign.entries[0].provenance).toBe('unknown');
   });
 
   it('counts short words in links and media and keeps genuine captions excluded', () => {

@@ -23,6 +23,7 @@ import {
   inferQueueFeedbackReasonCode,
   QUEUE_FEEDBACK_OPTIONS,
 } from './queue-feedback';
+import { originalPublishingIssue } from './original-publishing-history';
 import { getGeneratedPublishIssue } from './generation-origin';
 import { assertAgentAutomationEntitlement } from './automation-entitlement';
 import { getAccountPublishingPolicyIssue } from './account-publish-policy';
@@ -112,6 +113,10 @@ export async function mutateAgentQueuedTweet(
         : getGeneratedPublishIssue(tweet, { accountHandle: agent.handle });
       if (generationOriginIssue) {
         throw new QueueMutationError(generationOriginIssue, 409, 'generation_origin_retired');
+      }
+      if (!immutableV2Edit && status === 'queued' && tweet.status !== 'queued') {
+        const issue = await originalPublishingIssue(tweet);
+        if (issue) throw new QueueMutationError(issue, 409, 'original_repetition');
       }
     }
     if (status === 'queued') {

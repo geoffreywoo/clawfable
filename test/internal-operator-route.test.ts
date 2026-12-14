@@ -21,6 +21,7 @@ vi.mock('@/lib/operator-driver', async () => {
 });
 
 import { GET, POST } from '@/app/api/internal/operator/route';
+import { EditorialComparisonError } from '@/lib/editorial-comparison';
 import { OperatorDriverError } from '@/lib/operator-driver';
 
 describe('/api/internal/operator', () => {
@@ -71,6 +72,27 @@ describe('/api/internal/operator', () => {
     }));
     expect(opRes.status).toBe(200);
     expect(mocks.executeOperatorAction).toHaveBeenCalledWith('topics', { count: 3, includeBlocked: true });
+  });
+
+  it('authenticates comparison reads, forbids GET votes and preserves private conflict responses', async () => {
+    process.env.CLAWFABLE_OPERATOR_TOKEN = 'test-token';
+    const url = 'http://localhost/api/internal/operator';
+    const headers = { authorization: 'Bearer test-token', 'content-type': 'application/json' };
+    const body = JSON.stringify({ action: 'compare.vote', params: { id: 'a'.repeat(64), premise: 'A', wording: 'neither' } });
+    expect((await GET(new NextRequest(url + '?action=compare.next'))).status).toBe(401);
+    expect((await POST(new NextRequest(url, { method: 'POST', body }))).status).toBe(401);
+    expect((await GET(new NextRequest(url + '?action=compare.vote', { headers }))).status).toBe(405);
+    expect(mocks.executeOperatorAction).not.toHaveBeenCalled();
+    mocks.executeOperatorAction.mockResolvedValueOnce({ comparison: null });
+    const read = await GET(new NextRequest(url + '?action=compare.next&jobId=fixture', { headers }));
+    expect(read.status).toBe(200);
+    expect(read.headers.get('cache-control')).toBe('private, no-store');
+    expect(mocks.executeOperatorAction).toHaveBeenCalledWith('compare.next', { jobId: 'fixture' });
+    mocks.executeOperatorAction.mockRejectedValueOnce(new EditorialComparisonError('Comparison already answered', 409));
+    const conflict = await POST(new NextRequest(url, { method: 'POST', headers, body }));
+    expect(conflict.status).toBe(409);
+    expect(conflict.headers.get('cache-control')).toBe('private, no-store');
+    expect(await conflict.json()).toEqual({ error: 'Comparison already answered' });
   });
 
   it('rejects mutation actions on GET with 405 and unknown read actions with 400', async () => {

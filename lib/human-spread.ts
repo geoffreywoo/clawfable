@@ -1,12 +1,51 @@
-import type { TweetPerformance } from './types';
+import type { TweetPerformance, VoiceCorpusEntry, VoiceCorpusSnapshot } from './types';
 import { buildPerformanceSignalBaseline, computeEngagementQualitySignals, endorsementGatedSpreadEngagement, isMaturePerformance, median, spreadPercentile } from './performance-signals';
 
-export function verifiedHumanOriginal(row: TweetPerformance): boolean {
+/** A saved external authorship decision must carry its owner statement. */
+export function verifiedCorpusAuthorship(entry: VoiceCorpusEntry): boolean {
+  if (!entry.xTweetId?.trim() || entry.source === 'autopilot') return false;
+  return entry.provenance === 'attested_owner_external'
+    ? Boolean(entry.dictionAuthorshipAttestationId?.trim()) && !entry.tweetId
+    : entry.provenance === 'operator_composed' && Boolean(entry.tweetId?.trim());
+}
+
+/** Join only the account and exact public copy classified by the corpus. */
+export function withEditorialProvenance(agentId: string, rawHistory: TweetPerformance[], corpus: VoiceCorpusSnapshot | null): TweetPerformance[] {
+  const history = rawHistory.filter(row => !row.agentId || row.agentId === agentId);
+  if (!corpus || corpus.agentId !== agentId) return history;
+  const byId = new Map(corpus.entries.map(entry => [entry.xTweetId, entry]));
+  return history.map(row => {
+    const entry = byId.get(row.xTweetId);
+    if (!entry) return row;
+    if (entry.content !== row.content) return { ...row, authorshipProvenance: 'unknown' };
+    if (entry.provenance === 'operator_composed' || entry.provenance === 'attested_owner_external') {
+      // A successful manual receipt can correct a legacy autopilot source. It
+      // cannot reverse explicit generation lineage or relabel unrelated copy.
+      if (row.authorshipProvenance === 'known_clawfable_generated' || row.authorshipProvenance === 'codex_assisted') return row;
+      if (!verifiedCorpusAuthorship(entry) || (row.tweetId && row.tweetId !== entry.tweetId)
+        || (row.source === 'autopilot' && !(entry.source === 'manual' && row.tweetId && row.tweetId === entry.tweetId))) {
+        return { ...row, authorshipProvenance: 'unknown' };
+      }
+    }
+    return { ...row, source: entry.source || row.source, authorshipProvenance: entry.provenance,
+      authorshipConfidence: entry.authorshipConfidence, voiceCorpusVersion: corpus.snapshotId,
+      hasMedia: entry.hasMedia || row.hasMedia, referenceType: row.referenceType || entry.referenceType,
+      voiceCorpusDispositions: [...new Set([...(row.voiceCorpusDispositions || []), ...(entry.dispositions || [])])] };
+  });
+}
+
+type OriginalEvidence = Pick<TweetPerformance, 'source' | 'content' | 'tweetId' | 'authorshipProvenance' | 'referenceType'
+  | 'referencedTweetId' | 'hasMedia' | 'mediaExperimentType' | 'followupForTweetId' | 'isTextComplete'
+  | 'draftExperimentId' | 'experimentBatchId' | 'voiceCorpusDispositions'>;
+
+export function verifiedHumanOriginal(row: OriginalEvidence): boolean {
   const prose = (row.content || '').replace(/https?:\/\/\S+/gi, '').trim();
   return (row.source === 'timeline' || row.source === 'manual')
-    && (row.authorshipProvenance === 'operator_composed' || row.authorshipProvenance === 'attested_owner_external')
-    && !row.referenceType && !row.hasMedia && !row.followupForTweetId && row.isTextComplete !== false
-    && !row.voiceCorpusDispositions?.some(d => d === 'excluded' || d === 'negative')
+    && (row.authorshipProvenance === 'operator_composed' || (row.authorshipProvenance === 'attested_owner_external' && !row.tweetId))
+    && !row.referenceType && !row.referencedTweetId && !row.followupForTweetId && row.isTextComplete !== false
+    && !row.hasMedia && (!row.mediaExperimentType || row.mediaExperimentType === 'text_only')
+    && !row.draftExperimentId && !row.experimentBatchId
+    && !row.voiceCorpusDispositions?.some(d => d === 'excluded' || d === 'negative' || d === 'mechanics_only')
     && !/^(?:[RQ]T\s+@|@)/i.test(prose) && prose.length >= 25 && prose.split(/\s+/).length >= 4;
 }
 
@@ -22,9 +61,8 @@ export function latestMatureMeasurements(history: TweetPerformance[], now: numbe
 }
 
 export function buildHumanBaseline(history: TweetPerformance[], now = Date.now(), fallback?: { avgLikes: number; avgRetweets: number } | null) {
-  const human = latestMatureMeasurements(history, now).filter(row => (row.source === 'timeline' || row.source === 'manual') && !row.referenceType
-    && [row.likes, row.retweets, row.replies].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0)
-    && row.authorshipProvenance !== 'known_clawfable_generated' && row.authorshipProvenance !== 'codex_assisted');
+  const human = latestMatureMeasurements(history, now).filter(row => verifiedHumanOriginal(row)
+    && [row.likes, row.retweets, row.replies].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0));
   const recent = human.filter(row => Date.parse(row.postedAt) >= now - 180 * 86_400_000);
   const sample = recent.length >= 20 ? recent : human.slice(0, 20);
   const measured = buildPerformanceSignalBaseline(sample);
