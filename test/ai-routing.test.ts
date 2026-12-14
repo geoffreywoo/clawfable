@@ -1318,6 +1318,105 @@ it('tries a budget-admitted tournament fallback before dispatch and preserves ex
 });
 
 describe('Google Gemini 4 Carbon third tournament arm', () => {
+  const grammarError = 'The specified schema produces a constraint that has too many states for serving.';
+  const rejectSchema = (message = grammarError, status = 400) => new Response(JSON.stringify({
+    error: { status: 'INVALID_ARGUMENT', message },
+  }), { status });
+
+  it('keeps the six-draft blind critic on Google, recovers a grammar rejection once and replays the paid response', async () => {
+    const openai = vi.fn(), anthropic = vi.fn();
+    const { generateText } = await loadGeneratorWithAiMocks(openai, anthropic);
+    vi.stubEnv('AI_BUDGET_TEST_ENFORCE', 'true');
+    vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    const { createAgent, getAiOperationalState } = await import('@/lib/kv-storage');
+    const { EDITORIAL_ASSESSMENT_SCHEMA, EDITORIAL_DIMENSIONS } = await import('@/lib/editorial-contract');
+    const agent = await createAgent({ handle: 'geoffwoo', name: 'Blind critic test', soulMd: '', soulSummary: null,
+      apiKey: null, apiSecret: null, accessToken: null, accessSecret: null, isConnected: 0, xUserId: null });
+    const ids = Array.from({ length: 6 }, (_, i) => `draft-${i}`);
+    const comparators = Array.from({ length: 24 }, (_, i) => `prior-${i}`);
+    const jsonSchema = { type: 'object', required: ['assessments'], properties: {
+      assessments: { type: 'array', minItems: 6, maxItems: 6, items: {
+        type: 'object', required: ['id', 'assessment', 'repetition'], properties: {
+          id: { type: 'string', enum: ids }, assessment: EDITORIAL_ASSESSMENT_SCHEMA,
+          repetition: { type: 'object', properties: {
+            verdict: { type: 'string', enum: ['fresh', 'repeat', 'uncertain'] },
+            matchedTweetIds: { type: 'array', items: { type: 'string', enum: comparators } },
+            explanation: { type: 'string' },
+          } },
+        },
+      } },
+    } };
+    const original = JSON.stringify(jsonSchema);
+    const text = JSON.stringify({ assessments: ids.map(id => ({ id, assessment: {
+      editorialScore: 0.8, explanation: 'Specific.', hardBlockers: [], diagnostics: [],
+      dimensions: Object.fromEntries(EDITORIAL_DIMENSIONS.map(key => [key, { score: 0.8, explanation: 'Clear.' }])),
+    }, repetition: { verdict: 'fresh', matchedTweetIds: [], explanation: 'Distinct.' } })) });
+    const fetchMock = vi.fn().mockResolvedValueOnce(rejectSchema()).mockResolvedValueOnce(new Response(JSON.stringify({
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text }] } }],
+      usageMetadata: { promptTokenCount: 3000, candidatesTokenCount: 1500 },
+    })));
+    vi.stubGlobal('fetch', fetchMock);
+    const options: import('@/lib/ai').GenerateTextOptions = {
+      task: 'copy_judgment', excludeProviders: ['openai', 'anthropic'],
+      system: 'Judge blind.', prompt: JSON.stringify({ ids, comparators }), maxTokens: 8192, jsonSchema,
+      spendContext: { agentId: agent.id, operation: 'generation', runId: 'critic-run', requestKey: 'critic-key', runLimitUsd: 3 },
+    };
+    const result = await generateText(options);
+    expect(result).toMatchObject({ provider: 'google', text,
+      fallbackAttempts: [expect.objectContaining({ provider: 'google', statusCode: 400, errorType: 'INVALID_ARGUMENT', estimatedCostUsd: 0 })] });
+    expect(await generateText(options)).toEqual(result);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(openai).not.toHaveBeenCalled();
+    expect(anthropic).not.toHaveBeenCalled();
+    const [first, retry] = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body));
+    const list = first.generationConfig.responseJsonSchema.properties.assessments;
+    expect(list.minItems).toBeUndefined();
+    expect(list.maxItems).toBeUndefined();
+    const fields = list.items.properties;
+    expect(fields.id.enum).toEqual(ids);
+    expect(fields.assessment.properties.hardBlockers).toEqual(EDITORIAL_ASSESSMENT_SCHEMA.properties.hardBlockers);
+    expect(fields.assessment.properties.dimensions.required).toEqual(EDITORIAL_DIMENSIONS);
+    expect(fields.assessment.properties.dimensions.properties.voice.properties.score).toEqual({ type: 'number' });
+    expect(fields.repetition.properties.matchedTweetIds.items).toEqual({ type: 'string' });
+    expect(fields.repetition.properties.verdict.enum).toEqual(['fresh', 'repeat', 'uncertain']);
+    expect(retry.contents).toEqual(first.contents);
+    expect(retry.generationConfig.responseMimeType).toBe('application/json');
+    expect(retry.generationConfig.responseJsonSchema).toBeUndefined();
+    expect(retry.systemInstruction.parts[0].text).toContain(original);
+    expect(JSON.stringify(jsonSchema)).toEqual(original);
+    const ledger = await getAiOperationalState<import('@/lib/ai-budget').AiSpendLedger>(agent.id, 'spend');
+    const attempts = Object.values(ledger!.attempts);
+    expect(attempts).toMatchObject([
+      { requestKey: 'critic-key', state: 'released', observedUsd: 0 },
+      { requestKey: 'critic-key', state: 'settled', recoveredResult: { text } },
+    ]);
+    // Only the first, smaller request fits. JSON mode must budget its entire
+    // embedded schema and obtain a new reservation before dispatch.
+    expect(attempts[1].reservedUsd).toBeGreaterThan(attempts[0].reservedUsd);
+    fetchMock.mockResolvedValueOnce(rejectSchema());
+    await expect(generateText({ ...options, spendContext: { ...options.spendContext!,
+      runId: 'critic-capped', requestKey: 'critic-capped-key', runLimitUsd: attempts[0].reservedUsd },
+    })).rejects.toMatchObject({ code: 'budget_exhausted', scope: 'job' });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    [400, grammarError, 2],
+    [400, 'Unrelated invalid request', 1],
+    [503, grammarError, 1],
+  ] as const)('bounds the Google critic fallback for %s %s', async (status, message, expectedCalls) => {
+    const { generateText } = await loadDefaultRouter();
+    vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+    vi.stubEnv('GEMINI_API_KEY', 'gemini-test-key');
+    const fetchMock = vi.fn().mockImplementation(async () => rejectSchema(message, status));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(generateText({ task: 'copy_judgment', excludeProviders: ['openai', 'anthropic'],
+      system: 'Judge.', prompt: 'Drafts.', maxTokens: 8192, jsonSchema: { type: 'object', required: ['assessments'] },
+    })).rejects.toThrow(message);
+    expect(fetchMock).toHaveBeenCalledTimes(expectedCalls);
+  });
+
   it('routes generateWithGoogle via x-goog-api-key, enforces 4096 output floor, filters thought parts, and includes thinking in outputTokens', async () => {
     const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
       modelVersion: 'gemini-4-carbon',

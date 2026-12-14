@@ -4,7 +4,7 @@ import { buildOriginalEditorialContext, contextForOriginalMode } from '@/lib/ori
 import { buildOriginalIdeationPrompt, buildOriginalWritingPrompt, originalTakeMode, originalModelContext, ORIGINAL_IDEATION_SCHEMA, ORIGINAL_WRITING_SCHEMA, type OriginalSelectedThought } from '@/lib/original-prompts';
 import { buildOriginalRepetitionContext, compactOriginalRepetitionContext, slimWriterRepetitionContext } from '@/lib/original-repetition';
 import { originalAssessmentContext, originalIdeaCues, type GenerationBriefV2 } from '@/lib/generation-v2';
-import { GROUNDED_TAKE_POLICY_VERSION } from '@/lib/grounded-take-policy';
+import { GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_POLICY_VERSION } from '@/lib/grounded-take-policy';
 
 const context = buildOriginalEditorialContext({
   voiceProfile: { accountHandle: 'anotherowner', summary: 'An operator.', tone: 'direct', communicationStyle: 'casual', topics: ['AI'], antiGoals: ['Do not disclose private customer information.'] },
@@ -19,6 +19,27 @@ function recompose(prompt: string) {
 }
 
 describe('compact original prompts', () => {
+  it('keeps the second-order preference out of legacy paid requests and unmarked subjects', () => {
+    const old = { ...context, groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION } as const;
+    const fresh = { ...old, secondOrderAgiPolicy: SECOND_ORDER_AGI_POLICY_VERSION } as const;
+    const ideate = (ctx: typeof context) => buildOriginalIdeationPrompt([{ briefId: idea.briefId, context: ctx }]);
+    const write = (ctx: typeof context) => buildOriginalWritingPrompt({ idea, context: ctx });
+    expect(context.secondOrderAgiPolicy).toBeUndefined();
+    expect(ideate(old).system).not.toContain('second-order-agi-1');
+    expect(write(old).system).not.toContain('downstream decision');
+    const unknown = { ...old, secondOrderAgiPolicy: 'unknown' } as any;
+    expect(ideate(unknown)).toEqual(ideate(old));
+    expect(write(unknown)).toEqual(write(old));
+    const mixed = buildOriginalIdeationPrompt([{ briefId: 'old', context: old }, { briefId: 'fresh', context: fresh }]);
+    const rows = recompose(mixed.prompt);
+    expect(rows[0].context).not.toHaveProperty('secondOrderAgiPolicy');
+    expect(rows[1].context.secondOrderAgiPolicy).toBe(SECOND_ORDER_AGI_POLICY_VERSION);
+    expect(ideate(fresh).system).toContain('Never force an AI angle');
+    expect(write(fresh).system).toContain('downstream decision');
+    expect(JSON.parse(write(fresh).prompt).idea).toEqual(idea);
+    expect(ideate(fresh).jsonSchema).toEqual(ideate(old).jsonSchema);
+    expect(write(fresh).jsonSchema).toEqual(write(old).jsonSchema);
+  });
   it('keeps relevant subject hypotheses private to ideation and respects each frozen account policy', () => {
     const brief = { topic: 'robotics', title: 'Robot actuator durability', personalTopicSignals: ['actuator:wrist'],
       personalTopicSignalPremises: ['Private prior wording should never appear.'],

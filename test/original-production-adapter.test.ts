@@ -284,6 +284,12 @@ describe('production original adapter', () => {
     const [ideation, writing, final] = harness.generate.mock.calls.map(([request]) => JSON.parse(request.prompt));
     expect(ideation.subjects[0].ideaCues).toEqual({ subjectCues: [['paperback', 'train']] });
     expect(ideation.sharedContext.groundedTakePolicy).toBe('grounded-take-1');
+    expect(ideation.sharedContext.secondOrderAgiPolicy).toBe('second-order-agi-1');
+    expect(writing.context.secondOrderAgiPolicy).toBe('second-order-agi-1');
+    expect(final.originalEditorialContext.secondOrderAgiPolicy).toBe('second-order-agi-1');
+    expect(harness.generate.mock.calls[0][0].system).toContain('second-order AGI bets');
+    expect(harness.generate.mock.calls[1][0].system).toContain('downstream decision');
+    expect(harness.generate.mock.calls[2][0].system).toContain('Strongly favor an original second-order AGI bet');
     expect(ideation.sharedContext.supportedFacts).toEqual([]);
     expect(writing.context.voiceExamples).toEqual(ideation.sharedContext.voiceExamples);
     expect(writing.idea).not.toHaveProperty('authorReason');
@@ -1379,7 +1385,9 @@ it('runs a 3-provider 2-premise blind shootout judged in one call by the non-wri
     const savedDrafts = (await storageStore.getDraftCandidates('13', 1000)).filter(row => row.generationRunId === job.id);
     expect(new Set(savedDrafts.map(row => row.ideaId)).size).toBe(2);
     expect(Object.keys(judgedPrompt.premiseContexts || {})).toHaveLength(2);
-    expect(judgedPrompt.sharedContext).toBeTruthy();
+    expect(judgedPrompt.sharedContext.secondOrderAgiPolicy).toBe('second-order-agi-1');
+    expect(harness.generate.mock.calls.find(([o]) => o.task === 'copy_judgment')![0].system)
+      .toContain('Strongly favor an original second-order AGI bet');
     expect(judgedPrompt.candidates.every((c: any) => typeof c.ideaId === 'string')).toBe(true);
     expect(judgedDraftCount).toBe(6);
     expect(winner.judgeProvider).toBe(blindCritic.provider);
@@ -1519,6 +1527,8 @@ it('runs cross-provider idea_judgment with author context even when all qualifie
   try {
     await generateOriginalProduction(input);
     expect(ideaJudgePrompt).toBeTruthy();
+    expect(harness.generate.mock.calls.find(([o]) => o.task === 'idea_judgment')![0].system)
+      .toContain('Strongly favor an original second-order AGI bet');
     expect(ideaJudgePrompt.authorSummary).toBeTruthy();
     expect(Array.isArray(ideaJudgePrompt.voiceExamples)).toBe(true);
     expect(ideaJudgePrompt.voiceExamples.length).toBeGreaterThanOrEqual(1);

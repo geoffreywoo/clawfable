@@ -5,6 +5,7 @@ import { EXPIRED_ORIGINAL_RECEIPT_MESSAGE } from './source-validity';
 import { captureOriginalPaidRecovery, ORIGINAL_PAID_RECOVERY_KEY } from './original-paid-recovery';
 import { committedAiSpend, nextAiBudgetDayAt, type AiBudgetExhaustionScope, type AiSpendAttempt, type AiSpendLedger } from './ai-budget';
 import { isPrimaryAgentId } from './primary-account';
+import type { IdeaCandidate } from './types';
 
 export const GENERATION_JOB_VERSION = 'durable-original-2';
 export const GENERATION_JOB_NAMESPACE = 'generation-job';
@@ -167,27 +168,41 @@ export class GenerationJobSession {
       owner:result.length ? current.owner : null,leaseUntil:result.length ? current.leaseUntil : 0}));
   }
 }
+/** The three pitches for one brief compete for one slot. Keep losing pitches
+ * and their paid checkpoints for audit, but don't refill from the winner's brief. */
+export function queuedOriginalSiblingIds(ideas: IdeaCandidate[], queued: Set<string>): Set<string> {
+  const winners = ideas.filter(idea => queued.has(idea.id));
+  return new Set(ideas.filter(idea => winners.some(winner =>
+    (winner.briefId && winner.briefId === idea.briefId)
+    || (winner.storyClusterId && winner.storyClusterId === idea.storyClusterId)
+  )).map(idea => idea.id));
+}
+
 export async function acknowledgeGenerationQueue(agentId: string, runId: string, queued: boolean): Promise<void> {
   await mutateAiOperationalState<GenerationJob,void>(agentId,GENERATION_JOB_NAMESPACE,current=>{
     if (!current || current.id !== runId) return {value:current!,result:undefined,skip:true};
     const attemptedIdeas=[...new Set([...current.checkpoints.attemptedIdeas as string[] || [],...current.checkpoints.selectedIdeas as string[] || []])];
     const continuous = isPrimaryAgentId(agentId) && (current.input as { durableGeneration?: boolean } | null)?.durableGeneration === true;
-    const used = new Set([...attemptedIdeas,...current.checkpoints.queuedIdeas as string[] || []]);
+    const queuedIdeas = new Set(current.checkpoints.queuedIdeas as string[] || []);
+    if (queued) {
+      const winner = current.checkpoints.tournamentWinnerIdea;
+      if (typeof winner === 'string') queuedIdeas.add(winner);
+      else for (const id of current.checkpoints.selectedIdeas as string[] || []) queuedIdeas.add(id);
+    }
+    const siblings = continuous ? queuedOriginalSiblingIds(current.checkpoints.ideas_ready as IdeaCandidate[] || [], queuedIdeas) : [];
+    const used = new Set([...attemptedIdeas, ...queuedIdeas, ...siblings]);
     const reserveIdeas = (current.checkpoints.reserveIdeas as string[] || []).filter(id=>!used.has(id));
     const retryReserve = !queued && continuous && reserveIdeas.length > 0;
     return {value:{...current,status:queued?'queued':retryReserve?'deferred':'failed',owner:null,leaseUntil:0,
       stage:queued?'queued':retryReserve?'ideas_ready':current.stage,blocker:queued?null:retryReserve?'reserve_ready':'queue_rejected',
       nextAttemptAt:queued?0:Date.now()+(retryReserve?1000:30*60_000),revision:(current.revision || 0)+1,
       ...(!queued && continuous ? {result:undefined} : {}),
-      checkpoints:{...current.checkpoints,attemptedIdeas,...(!queued && continuous ? {
+      checkpoints:{...current.checkpoints,attemptedIdeas,...(continuous ? {
         reserveIdeas,
         // Recovered paid copy can override attemptedIdeas during selection.
         // Consume its eligibility, retaining every raw response and assessment.
         ...(current.checkpoints.paidRecoveryIdeaIds ? {paidRecoveryIdeaIds:(current.checkpoints.paidRecoveryIdeaIds as string[]).filter(id=>!used.has(id))} : {}),
-      } : {}),...(queued ? {
-        queuedIdeas:[...new Set([...current.checkpoints.queuedIdeas as string[] || [],
-          ...(typeof current.checkpoints.tournamentWinnerIdea === 'string' ? [current.checkpoints.tournamentWinnerIdea] : current.checkpoints.selectedIdeas as string[] || [])])],
-      } : {})}},result:undefined};
+      } : {}),...(queued ? { queuedIdeas:[...queuedIdeas] } : {})}},result:undefined};
   });
 }
 

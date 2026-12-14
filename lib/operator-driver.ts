@@ -637,7 +637,7 @@ export async function getOperatorTopics(params: OperatorTopicsParams = {}) {
     seedRotationKey: runId, performance, agentId: agent.id,
   });
   const plannedBriefs = rankOriginalSubjects(build, { runId, requestedTopic, durable, style: context.style,
-    steering: selectEditorialSteeringRows(steering, runId).selected });
+    steering: selectEditorialSteeringRows(steering, runId).selected, voiceProfile: context.voiceProfile });
 
   const documentById = new Map<string, SourceDocument>(documents.map((doc) => [doc.id, doc]));
   const committedTweets = context.allTweets.filter(
@@ -721,7 +721,8 @@ export async function getOperatorTopics(params: OperatorTopicsParams = {}) {
       sourceLane: brief.sourceLane,
       evidenceMode: brief.evidenceMode,
       storyClusterId: brief.storyClusterId, networkTopicId: brief.networkTopicId, trendTopicId: brief.trendTopicId,
-      ownerSteeringId: brief.ownerSteeringId, priorWinningPostId: brief.priorWinningPostId, experimentHoldout: brief.experimentHoldout, styleMode: brief.styleMode,
+      ownerSteeringId: brief.ownerSteeringId, priorWinningPostId: brief.priorWinningPostId, experimentHoldout: brief.experimentHoldout,
+      frontierChallenger: brief.frontierChallenger, styleMode: brief.styleMode,
       title: brief.title,
       summary: brief.summary,
       authorOpportunity: brief.authorOpportunity,

@@ -1239,6 +1239,50 @@ describe('autopilot remote debug logging', () => {
     }));
   });
 
+  it('rejects a same-story fresh verdict at admission and falls through to a different story on a late collision', async () => {
+    const agent = { ...baseAgent, id: '13', handle: 'geoffwoo' };
+    process.env.CLAWFABLE_PRIMARY_AGENT_ID = agent.id;
+    mocks.getOriginalRepetitionPublishIssue.mockImplementation(actualRepetition.getOriginalRepetitionPublishIssue);
+    const context = actualRepetition.buildOriginalRepetitionContext({ tweets: [], performance: [], query: 'AGI' });
+    const fresh = (id: string, content: string, candidateScore: number) => {
+      const tweet = editorialTweet({ id, topic: 'AGI', storyClusterId: id, content, candidateScore,
+        ideaId: 'idea-' + id, draftCandidateId: 'draft-' + id });
+      const { proof } = actualRepetition.assessOriginalRepetition({ context, content,
+        assessment: { verdict: 'fresh', matchedTweetIds: [], explanation: 'Different implication.' } });
+      tweet.assessmentReceipt = createOriginalAssessmentReceipt(tweet, {
+        ...tweet.assessmentReceipt!, editorialDecision: { ...tweet.assessmentReceipt!.editorialDecision!, repetition: proof! },
+      });
+      return tweet;
+    };
+    const first = fresh('power-sale', 'i would buy the power contract before buying the plant.', 98);
+    const second = fresh('insurance', 'a claims adjuster might have to negotiate with ten thousand agents before lunch.', 78);
+    const concurrent = { ...first, id: 'concurrent', draftCandidateId: 'other', status: 'posted' as const,
+      xTweetId: 'new-x', postedAt: new Date().toISOString(), content: 'the retired generator has better access to the grid than a new data center.' };
+    mocks.getAnalysis.mockResolvedValue({ agentId: agent.id });
+    mocks.getQueuedTweets.mockResolvedValue([]);
+    mocks.buildGenerationContext.mockResolvedValue({ ...refillReadyContext, allTweets: [] });
+    mocks.generateTweetBatchV2.mockResolvedValue([{ ...first, targetTopic: 'AGI', rationale: 'A distinct consequence.' }]);
+    mocks.getTweets.mockResolvedValue([concurrent]);
+    expect(await refillQueue(agent, 1)).toBe(0);
+    expect(mocks.createTweetFromGeneratedCandidate).not.toHaveBeenCalled();
+    expect(mocks.addPostLogEntry).toHaveBeenCalledWith(agent.id, expect.objectContaining({
+      format: 'refill_candidate_rejected', reason: expect.stringContaining('original_repetition: This story'),
+    }));
+
+    mocks.getQueuedTweets.mockResolvedValue([first, second]);
+    mocks.buildGenerationContext.mockResolvedValue({ ...refillReadyContext, allTweets: [first, second] });
+    // The other post lands after queue scoring, just as selection is fenced.
+    mocks.getQueueVersion.mockClear();
+    mocks.getTweets.mockImplementation(async () =>
+      mocks.getQueueVersion.mock.calls.length ? [concurrent, first, second] : [first, second]);
+    expect(await runAutopilot(agent)).toMatchObject({ action: 'posted', tweetId: second.id });
+    expect(mocks.postTweet).toHaveBeenCalledExactlyOnceWith(expect.anything(), second.content, expect.anything());
+    expect(mocks.addPostLogEntry).toHaveBeenCalledWith(agent.id, expect.objectContaining({
+      tweetId: first.id, format: 'stale_selection_gate', reason: expect.stringContaining('concurrent'),
+    }));
+    expect(mocks.generateText).not.toHaveBeenCalled();
+  });
+
   it('admits, reports ready, and posts a verified spaced viral return without the old fuzzy veto', async () => {
     const { candidate, history, winner } = spacedReturnFixture();
     const agent = { ...baseAgent, id: '13', handle: 'geoffwoo' };

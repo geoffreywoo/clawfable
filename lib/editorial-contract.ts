@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
+import { GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
 import type { IdeaCandidate } from './types';
 import type { originalAssessmentContext, originalMultiPremiseAssessmentContext } from './generation-v2';
 import { authoredVoiceInstruction } from './authored-voice-policy';
@@ -51,7 +51,7 @@ export function editorialAssessmentRequest(input: {
   const multiPremise = Boolean(input.assessmentContext && 'premiseContexts' in input.assessmentContext);
   if (multiPremise) {
     const premiseContexts = Object.values((input.assessmentContext as ReturnType<typeof originalMultiPremiseAssessmentContext>).premiseContexts || {});
-    if (premiseContexts.some(ctx => ctx && ('groundedTakePolicy' in ctx || 'authoredVoicePolicy' in ctx))) {
+    if (premiseContexts.some(ctx => ctx && ('groundedTakePolicy' in ctx || 'authoredVoicePolicy' in ctx || 'secondOrderAgiPolicy' in ctx))) {
       throw new Error('mixed_editorial_policy_in_batch');
     }
   }
@@ -63,10 +63,11 @@ export function editorialAssessmentRequest(input: {
     : (input.assessmentContext as ReturnType<typeof originalAssessmentContext> | undefined)?.originalEditorialContext;
   const voiceInstruction = shared ? authoredVoiceInstruction(shared) : '';
   const groundedTake = shared?.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
+  const agiInstruction = shared?.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_RANKING : '';
   const multiPremiseRule = multiPremise
     ? ' Each candidate carries its ideaId. Merge sharedContext with premiseContexts[candidate.ideaId] (appending premiseContexts[candidate.ideaId].ownerRestrictions to sharedContext.ownerRestrictions) and judge each candidate strictly within its own premiseContext (its own subject, contentMode, supportedFacts, unresolvedClaims, selectedThought, and sourceComparators). Never borrow facts, entities, or claims from another premiseContext. Compare all candidates on the same editorial scale.'
     : '';
-  const system = `${template.system}${voiceInstruction ? ` ${voiceInstruction}` : ''}${groundedTake ? ` ${GROUNDED_TAKE_ASSESSMENT}` : ''}${multiPremiseRule}`;
+  const system = `${template.system}${voiceInstruction ? ` ${voiceInstruction}` : ''}${groundedTake ? ` ${GROUNDED_TAKE_ASSESSMENT}` : ''}${agiInstruction}${multiPremiseRule}`;
   // Imported fixtures may contain labels and answer keys. Only copy is a variant.
   const variants = input.variants.map(({ id, content, ideaId }) => ({ id, ...(ideaId ? { ideaId } : {}), content }));
   const payload = input.assessmentContext ? { ...input.assessmentContext, candidates: variants }

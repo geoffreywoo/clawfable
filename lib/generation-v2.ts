@@ -9,7 +9,7 @@ import { ORIGINAL_PROMPT_VERSION, originalModelContext, originalTakeMode } from 
 import { authoredVoiceInstruction } from './authored-voice-policy';
 import { assessSourceCopy, bindSourceCopyAssessment, SOURCE_COPY_ASSESSMENT_VERSION, SOURCE_COPY_JUDGMENT_SCHEMA, SOURCE_COPY_JUDGE_GUIDANCE, type SourceCopyAssessment } from './source-copy-assessment';
 import { createOriginalAssessmentReceipt, getOriginalAssessmentReceiptIssue } from './original-assessment-receipt';
-import { buildOriginalRepetitionContext, assessOriginalRepetition, compactOriginalRepetitionContext, matchesOriginalCopy, isProactiveReturnWinner, hasRequiredReturnProof, parseOriginalRepetitionAssessment, type OriginalRepetitionComparator, type OriginalRepetitionContext } from './original-repetition';
+import { buildOriginalRepetitionContext, assessOriginalRepetition, compactOriginalRepetitionContext, matchesOriginalCopy, matchesRecentOriginalStory, isProactiveReturnWinner, hasRequiredReturnProof, parseOriginalRepetitionAssessment, type OriginalRepetitionComparator, type OriginalRepetitionContext } from './original-repetition';
 import { finalCopyRejectionCodes } from './final-copy-policy';
 import { originalModelRequestKey, runOriginalModelStage } from './original-model-stage';
 import { EDITORIAL_PRINCIPLES as DURABLE_EDITORIAL_CONTRACT, editorialAssessmentRequest, EDITORIAL_ASSESSMENT_SCHEMA, parseEditorialAssessment, candidateEditorialDecision, editorialHash, type EditorialAssessment } from './editorial-contract';
@@ -571,6 +571,7 @@ export interface GenerationBriefV2 {
   ownerSteeringId?: string | null;
   priorWinningPostId?: string | null;
   experimentHoldout?: boolean;
+  frontierChallenger?: boolean;
   styleMode?: 'standard' | 'shitpoast';
   trendTopicId: string | null;
   trendHeadline: string | null;
@@ -1840,6 +1841,7 @@ export function prioritizeCurrentInterestBriefsV2<T extends {
 /** Shared operator/worker subject allocation. Each experiment is a reproducible run-level draw. */
 export function rankOriginalSubjects(build: (requested?: string | null) => GenerationBriefV2[], options: {
   runId: string; durable: boolean; requestedTopic?: string | null; steering: EditorialSteeringGuidance[]; style: ContentStyleConfig;
+  voiceProfile?: VoiceProfile;
 }): GenerationBriefV2[] {
   const { requestedTopic, durable, runId, style } = options;
   const eligible = (brief: GenerationBriefV2) => !durable || (brief.evidenceMode === 'operator_opinion'
@@ -1872,6 +1874,27 @@ export function rankOriginalSubjects(build: (requested?: string | null) => Gener
       const index = combined.indexOf(upsides[0]);
       combined.splice(index, 1);
       combined.splice(1, 0, { ...upsides[0], experimentHoldout: true });
+    }
+  }
+  // Give a concrete capability shift a chance to compete. Keep the lead
+  // story, explicit choices, measured returns and exploration intact.
+  const second = combined[1];
+  if (!requestedTopic && isGeoffreyVoiceProfile(options.voiceProfile) && combined.length > 2
+    && !second.ownerSteeringId && !second.experimentHoldout && !second.priorWinningPostId) {
+    const frontier = (b: GenerationBriefV2) => {
+      const subject = [b.topic, b.title, b.creativeSeed?.object].filter(Boolean).join(' ');
+      if (!isGeoffreyAIFutureLaneV2(subject) && !/\bagi\b/i.test(subject)) return false;
+      const { grounding } = extractFrontierForecastFeatures(subject);
+      return grounding !== 'ungrounded' && grounding !== 'named_actor_only';
+    };
+    if (!combined.slice(0, 2).some(frontier)) {
+      const index = combined.findIndex((b, i) => i > 1 && !b.explorationReserved && !b.priorWinningPostId
+        && b.identityScore >= .68 && frontier(b)
+        && (!freshSourced.includes(second) || freshSourced.includes(b)));
+      if (index > 1) {
+        const [challenger] = combined.splice(index, 1);
+        combined.splice(1, 0, { ...challenger, frontierChallenger: true });
+      }
     }
   }
   return combined.map(b => style.shitpoastEnabled && b.evidenceMode === 'operator_opinion' && !b.portfolioCompanyContext
@@ -4312,7 +4335,9 @@ export function normalizeIdeaCandidatesV2({
       candidate.rejectionCodes.push('personal_topic_subject_dropped');
     }
     if (candidate.factualRisk === 'high') candidate.rejectionCodes.push('high_factual_risk');
-    if (candidate.noveltyScore < 0.38) candidate.rejectionCodes.push('recent_semantic_repeat');
+    if (candidate.noveltyScore < 0.38 || repetitionHistory && matchesRecentOriginalStory(repetitionHistory, {
+      content: publicMove, storyClusterId: brief.storyClusterId, networkTopicId: brief.networkTopicId,
+    })) candidate.rejectionCodes.push('recent_semantic_repeat');
     if (candidate.identityScore < 0.28) candidate.rejectionCodes.push('low_identity_fit');
     if (/\b(?:politic|election|president|putin|trump|democrat|republican)\b/i.test(ideaText(candidate))
       && !voiceProfile.topics.some((topic) => /politic|policy|government|election|geopolitic/i.test(topic))) {
@@ -6693,7 +6718,7 @@ export function originalMultiPremiseAssessmentContext(
   }
   const sharedKeys = [
     'author', 'voiceExamples', 'breakoutExampleIndices', 'stylePreferences',
-    'recentShapes', 'saturatedShapes', 'authoredVoicePolicy', 'groundedTakePolicy',
+    'recentShapes', 'saturatedShapes', 'authoredVoicePolicy', 'groundedTakePolicy', 'secondOrderAgiPolicy',
     'viralityLessons', 'frontierForecastProfile', 'contrastiveRegister', 'acceptedEdits',
     'editorialSteering', 'spreadEvidence', 'previousPremises',
   ] as const;
@@ -7703,7 +7728,8 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
   const qualified: DraftEvaluation[] = [];
   for (const { entry, assessment, repetition } of assessments) {
     const repetitionDecision = repetitionContext
-      ? assessOriginalRepetition({ context: repetitionContext, assessment: repetition, content: entry.draft.content }) : null;
+      ? assessOriginalRepetition({ context: repetitionContext, assessment: repetition, content: entry.draft.content,
+        storyClusterId: entry.brief.storyClusterId, networkTopicId: entry.brief.networkTopicId }) : null;
     const decision: OriginalEditorialDecision = { assessment: assessment!, threshold: ORIGINAL_EDITORIAL_QUALITY_THRESHOLD,
       contextHash: editorialHash(assessmentContext), assessmentHash: editorialHash(assessment), requestKey,
       provider: result.provider, model: judgedModel,

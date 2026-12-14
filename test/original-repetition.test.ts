@@ -103,6 +103,57 @@ describe('bounded original take history', () => {
   });
 });
 
+describe('recent story spacing', () => {
+  const networkTopicId = 'network-streettalk-branded-street-interviews-ylo1q1';
+  const copies = [
+    "funding a branded street interview buys a cameo in the host's show and zero ownership of the audience",
+    'when everyone in a branded street interview loves the product, you just shot an ad with a tiny mic',
+    'brand street interviews only work when they expose who buys the product instead of what the product does',
+  ];
+  const assessment = { verdict: 'fresh', matchedTweetIds: [], explanation: 'Different public judgment.' };
+  const context = (tweets: Tweet[]) => buildOriginalRepetitionContext({ tweets, performance: [], query: 'new take', now: NOW });
+  const approved = (id: string, content: string, overrides: Partial<Tweet> = {}) =>
+    withProof(tweet(id, 0, { content, status: 'queued', xTweetId: null, postedAt: null, ...overrides }),
+      assessOriginalRepetition({ context: context([]), content, assessment }).proof!);
+
+  it.each([[0, 1], [0, 2], [1, 2]])('catches street interview variants %i and %i even with missing IDs and a fresh score', (a, b) => {
+    const prior = tweet('12998', 0.6, { content: copies[a] });
+    const decision = assessOriginalRepetition({ context: context([prior]), content: copies[b], assessment });
+    expect(decision.proof?.assessment).toEqual(assessment);
+    expect(decision.issue).toContain('already queued or was covered');
+    // Concurrent admission or a prior release can carry a perfectly valid, stale fresh receipt.
+    const candidate = approved('13000', copies[b]);
+    expect(getOriginalRepetitionPublishIssue(candidate, [candidate, prior], NOW)).toContain('12998');
+  });
+
+  it('keeps the earlier queued sibling, ignores quarantined or unrelated rows and releases the hold after 48 hours', () => {
+    const first = approved('9', copies[0], { networkTopicId });
+    const second = approved('10', 'A tiny mic can sell a brand without earning it a returning viewer.', { networkTopicId });
+    const both = [second, first];
+    expect(getOriginalRepetitionPublishIssue(first, both, NOW)).toBeNull();
+    expect(getOriginalRepetitionPublishIssue(second, both, NOW)).toContain('queued by original 9');
+    expect(getOriginalRepetitionPublishIssue(second, [{ ...first, quarantinedAt: first.createdAt }], NOW)).toBeNull();
+    expect(getOriginalRepetitionPublishIssue(second, [{ ...first, type: 'reply' }], NOW)).toBeNull();
+    const posted = tweet('9', 2, { content: first.content, networkTopicId });
+    expect(getOriginalRepetitionPublishIssue(second, [posted], NOW)).toContain('48 hours');
+    expect(getOriginalRepetitionPublishIssue(second, [posted], NOW + 1)).toBeNull();
+    expect(assessOriginalRepetition({ context: context([posted]), content: second.content,
+      networkTopicId, assessment }).issue).toContain('already queued or was covered');
+  });
+
+  it('reserves a specific story, not AGI, a network umbrella, or a broad phrase', () => {
+    const prior = tweet('earlier', 0.2, { topic: 'AGI', storyClusterId: 'power-sale', networkTopicId: 'network-agi',
+      content: 'Artificial general intelligence makes the power option on a shuttered plant valuable.' });
+    const content = 'Artificial general intelligence puts the claims adjuster on both sides of the dispute.';
+    const candidate = approved('later', content, { topic: 'AGI', networkTopicId: 'network-agi', storyClusterId: 'insurance' });
+    expect(getOriginalRepetitionPublishIssue(candidate, [prior], NOW)).toBeNull();
+    expect(getOriginalRepetitionPublishIssue({ ...candidate, networkTopicId: null, storyClusterId: null }, [prior], NOW)).toBeNull();
+    expect(getOriginalRepetitionPublishIssue({ ...candidate, networkTopicId: null, storyClusterId: prior.storyClusterId }, [prior], NOW)).toContain('earlier');
+    expect(assessOriginalRepetition({ context: context([prior]), content, storyClusterId: candidate.storyClusterId,
+      networkTopicId: candidate.networkTopicId, assessment }).issue).toBeNull();
+  });
+});
+
 describe('recent published comparison coverage', () => {
   function saturatedHistory() {
     const recent = Array.from({ length: 9 }, (_, index) => tweet(`recent-${index}`, 1 + index / 10, {

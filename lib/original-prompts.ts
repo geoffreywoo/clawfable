@@ -2,7 +2,7 @@ import type { OriginalTakeMode } from './types';
 import type { OriginalEditorialContext } from './original-editorial-context';
 import { compactOriginalRepetitionContext, slimWriterRepetitionContext } from './original-repetition';
 import { AUTHORED_VOICE_POLICY_VERSION, authoredVoiceInstruction } from './authored-voice-policy';
-import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
+import { GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_IDEATION, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_WRITING } from './grounded-take-policy';
 import type { originalIdeaCues } from './generation-v2';
 
 export const ORIGINAL_PROMPT_VERSION = 'original-prompts-5';
@@ -97,6 +97,7 @@ export function originalModelContext(context: OriginalEditorialContext, options:
       groundedTakePolicy: context.groundedTakePolicy,
       ...(context.subject.observedAt ? { asOfDate: context.subject.observedAt.slice(0, 10) } : {}),
     } : {}),
+    ...(context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? { secondOrderAgiPolicy: context.secondOrderAgiPolicy } : {}),
     ...(context.recentShapes?.length ? { recentShapes: context.recentShapes } : {}),
     ...(context.saturatedShapes?.length ? { saturatedShapes: context.saturatedShapes } : {}),
     ...(context.repetitionHistory ? {
@@ -144,9 +145,11 @@ export function buildOriginalIdeationPrompt(subjects: OriginalIdeationSubject[])
   const voiceInstruction = subjects.map(subject => authoredVoiceInstruction(subject.context)).find(Boolean) || '';
   const takeInstruction = subjects.some(subject => subject.context.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION)
     ? ' ' + GROUNDED_IDEA_INSTRUCTIONS : '';
+  const agiInstruction = subjects.some(subject => subject.context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION)
+    ? ' ' + SECOND_ORDER_AGI_IDEATION : '';
   const spreadInstruction = subjects.some(subject => subject.context.spreadEvidence?.length) ? ' ' + SPREAD_EVIDENCE_INSTRUCTIONS : '';
   return {
-    system: `${SHARED_INSTRUCTIONS}${subjects.some(subject => subject.context.repetitionHistory) ? ` ${REPETITION_INSTRUCTIONS}` : ''}${voiceInstruction ? ` ${voiceInstruction}` : ''}${takeInstruction}${spreadInstruction}
+    system: `${SHARED_INSTRUCTIONS}${subjects.some(subject => subject.context.repetitionHistory) ? ` ${REPETITION_INSTRUCTIONS}` : ''}${voiceInstruction ? ` ${voiceInstruction}` : ''}${takeInstruction}${agiInstruction}${spreadInstruction}
 Merge sharedContext into each subject context; append subject ownerRestrictions to shared rules. Propose three distinct thoughts per briefId. Choose only permittedModes; contentMode is a default. publicMove is one specific judgment, question or consequence; differ in thought, not wording. Rank author fit, substance, interest and originality together; rankScore allocates writing, never publication approval. Keep supportingReasoning private, short or null. Return only required JSON. ${ORIGINAL_PROMPT_VERSION}.`,
     prompt: JSON.stringify(factoredSubjects(subjects)),
     jsonSchema: schema,
@@ -169,6 +172,7 @@ export function buildOriginalWritingPrompt(input: {
   schema.properties.drafts.items.properties.content.maxLength = maxCharacters;
   const voiceInstruction = authoredVoiceInstruction(context);
   const grounded = context.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
+  const agiInstruction = context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_WRITING : '';
   // The persisted candidate includes scoring and planning notes. The new writer
   // receives only the approved thought and its evidentiary boundary.
   const selectedThought: OriginalSelectedThought = grounded ? {
@@ -176,7 +180,7 @@ export function buildOriginalWritingPrompt(input: {
     ...(idea.takeMode ? { takeMode: idea.takeMode } : {}), evidenceIds: idea.evidenceIds, supportingReasoning: idea.supportingReasoning,
   } : idea;
   return {
-    system: `${SHARED_INSTRUCTIONS}${context.repetitionHistory ? ` ${REPETITION_INSTRUCTIONS}` : ''}${voiceInstruction ? ` ${voiceInstruction}` : ''}${grounded ? ' ' + GROUNDED_WRITING_INSTRUCTIONS : ''}${context.spreadEvidence?.length ? ' ' + SPREAD_EVIDENCE_INSTRUCTIONS : ''}
+    system: `${SHARED_INSTRUCTIONS}${context.repetitionHistory ? ` ${REPETITION_INSTRUCTIONS}` : ''}${voiceInstruction ? ` ${voiceInstruction}` : ''}${grounded ? ' ' + GROUNDED_WRITING_INSTRUCTIONS : ''}${agiInstruction}${context.spreadEvidence?.length ? ' ' + SPREAD_EVIDENCE_INSTRUCTIONS : ''}
 Write three alternatives to the selected thought, all with its ideaId, judgment, contentMode and factual boundary. Vary wording and shape, never facts. Preserve attribution wherever the wording relies on a source claim. supportingReasoning explains the thought; it is not evidence. Stop when complete, without a forced lesson or closing slogan. At most ${maxCharacters} characters each. format and posture are private metadata. Return only required JSON. ${ORIGINAL_PROMPT_VERSION}.`,
     prompt: JSON.stringify({ idea: selectedThought, context: originalModelContext(context) }),
     jsonSchema: schema,

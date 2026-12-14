@@ -239,6 +239,28 @@ describe('spaced human returns in funded subject selection', () => {
     expect(build(history.map(row => ({ ...row, likes: 0 }))).some(brief => brief.sourceLane === 'banger_return')).toBe(false);
   });
 
+  it('lets a grounded AGI subject compete without displacing the lead, experiments, or explicit requests', () => {
+    const base = build([winner, ...recent]).find(b => b.sourceLane === 'banger_return')!;
+    const candidates = ['health', 'markets', 'AGI', 'AI inference cost'].map(topic => ({
+      ...base, id: topic, topic, title: topic, creativeSeed: null, identityScore: .9,
+      sourceLane: 'manual_core_exploit' as const, priorWinningPostId: null,
+    }));
+    const pick = (accountHandle: string, requestedTopic?: string) => rankOriginalSubjects(() => candidates, {
+      runId: 'selection', style: { ...DEFAULT_CONTENT_STYLE, exploration: { ...DEFAULT_CONTENT_STYLE.exploration, rate: 0 } },
+      steering: [], durable: true,
+      voiceProfile: { ...profile, accountHandle }, requestedTopic,
+    });
+    expect(pick('geoffwoo').slice(0, 2).map(b => b.id)).toEqual(['health', 'AI inference cost']);
+    expect(pick('geoffwoo')[1].frontierChallenger).toBe(true);
+    expect(pick('geoffwoo', 'markets')[1].id).toBe('markets');
+    expect(pick('anotherowner')[1].id).toBe('markets');
+    candidates[1].experimentHoldout = true;
+    expect(pick('geoffwoo')[1].id).toBe('markets');
+    candidates[1].experimentHoldout = false;
+    candidates[3].identityScore = .2;
+    expect(pick('geoffwoo')[1].id).toBe('markets');
+  });
+
   it('selects reproducible exploration and high-voltage allocations at the configured rates', () => {
     const base = build([winner, ...recent]).find(b => b.sourceLane === 'banger_return')!;
     const candidates = ['health', 'markets', 'AI'].map((topic, i) => ({ ...base, id: topic, topic, sourceLane: 'manual_core_exploit' as const,

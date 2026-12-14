@@ -719,10 +719,34 @@ function getGeminiThinkingLevel(options: GenerateTextOptions): GeminiThinkingLev
   return options.task && GOOGLE_LOW_THINKING_TASKS.has(options.task) ? 'LOW' : 'MEDIUM';
 }
 
+// Gemini can expand an exact-length array of six nested assessments into a
+// grammar too large to serve. Keep the shape, blocker and verdict enums. The
+// original critic validates the candidate set, scores and comparator IDs.
+function googleAssessmentOptions(options: GenerateTextOptions, jsonOnly: boolean): GenerateTextOptions {
+  if (jsonOnly) {
+    return {
+      ...options,
+      system: `${options.system}\nReturn one JSON object matching this schema exactly: ${JSON.stringify(options.jsonSchema)}`,
+      jsonSchema: undefined,
+    };
+  }
+  const schema = JSON.parse(JSON.stringify(options.jsonSchema, (key, value) => {
+    if (['minItems', 'maxItems', 'minimum', 'maximum'].includes(key)) return undefined;
+    if (key === 'matchedTweetIds') return { type: 'array', items: { type: 'string' } };
+    return value;
+  }));
+  return {
+    ...options,
+    system: `${options.system}\nReturn each candidate ID exactly once. All scores must be between 0 and 1. Use only supplied comparator IDs for matches.`,
+    jsonSchema: schema,
+  };
+}
+
 async function generateWithGoogle(
   options: GenerateTextOptions,
   model: string,
   signal?: AbortSignal,
+  jsonOnly = false,
 ): Promise<GenerateTextResult> {
   const apiKey = getGeminiApiKey();
   if (!apiKey) throw new Error('GEMINI_API_KEY is not configured');
@@ -735,10 +759,8 @@ async function generateWithGoogle(
     maxOutputTokens,
     thinkingConfig: { thinkingLevel },
   };
-  if (options.jsonSchema) {
-    generationConfig.responseMimeType = 'application/json';
-    generationConfig.responseJsonSchema = options.jsonSchema;
-  }
+  if (jsonOnly || options.jsonSchema) generationConfig.responseMimeType = 'application/json';
+  if (options.jsonSchema) generationConfig.responseJsonSchema = options.jsonSchema;
 
   const request = {
     ...(options.system?.trim() ? { systemInstruction: { parts: [{ text: options.system }] } } : {}),
@@ -898,9 +920,9 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
   }
   const callStartedAt = Date.now();
   const requestedChain = resolveModelChain(options);
-  const modelChain = requestedChain;
+  const modelChain = requestedChain.map(target => ({ target, googleJsonOnly: false }));
 
-  if (!modelChain.some((target) => isProviderConfigured(target.provider))) {
+  if (!requestedChain.some((target) => isProviderConfigured(target.provider))) {
     recordAiCallAudit(options, null, requestedChain, [], callStartedAt);
     throw annotateGenerationFailure(new Error('No AI provider is configured. Set OPENAI_API_KEY or ANTHROPIC_API_KEY.'), options, requestedChain, []);
   }
@@ -912,11 +934,11 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
     : DEFAULT_TASK_TIMEOUT_MS[options.task || 'default_quality'];
   const deadlineAt = timeoutMs > 0 ? Date.now() + timeoutMs : null;
   let paidAttempts = priorPaidCount;
-  const configuredTargets = modelChain.filter(target => isProviderConfigured(target.provider)).length;
+  const configuredTargets = requestedChain.filter(target => isProviderConfigured(target.provider)).length;
   const maxPaidAttempts = usesTournamentRouting() ? Math.max(2, Math.min(3, configuredTargets)) : 2;
   let boundedAccount = false;
   for (let index = 0; index < modelChain.length; index++) {
-    const target = modelChain[index];
+    const { target, googleJsonOnly } = modelChain[index];
     if (priorTriedModels.has(`${target.provider}:${target.model}`)) continue;
     if ((boundedAccount || priorPaidCount > 0) && paidAttempts >= maxPaidAttempts) break;
     if (!isProviderConfigured(target.provider)) {
@@ -925,6 +947,9 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
         estimatedCostUsd: 0, durationMs: 0 });
       continue;
     }
+    const googleAssessment = target.provider === 'google' && options.task === 'copy_judgment'
+      && Array.isArray(options.jsonSchema?.required) && options.jsonSchema.required.includes('assessments');
+    const attemptOptions = googleAssessment ? googleAssessmentOptions(options, googleJsonOnly) : options;
     const attemptStartedAt = Date.now();
     const remainingMs = deadlineAt === null ? null : deadlineAt - Date.now();
     if (remainingMs !== null && remainingMs <= 0) break;
@@ -936,7 +961,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
     if (options.spendContext && (!IS_TEST_ENV || process.env.AI_BUDGET_TEST_ENFORCE === 'true')) {
       try {
         reservation = await reserveAiAttempt({ ...options.spendContext, task: options.task }, target,
-          Buffer.byteLength(JSON.stringify({ system: options.system, messages: getInputMessages(options), schema: options.jsonSchema }), 'utf8'),
+          Buffer.byteLength(JSON.stringify({ system: attemptOptions.system, messages: getInputMessages(attemptOptions), schema: attemptOptions.jsonSchema }), 'utf8'),
           target.provider === 'openai' ? getOpenAiOutputTokenLimit(options, target.model)
             : target.provider === 'google'
               ? (target.model === GEMINI_CARBON_MODEL ? Math.max(options.maxTokens, GEMINI_CARBON_MIN_OUTPUT_TOKENS) : options.maxTokens)
@@ -944,7 +969,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
       } catch (error) {
         // Admission failed before dispatch. A cheaper configured fallback may still fit.
         if (!usesTournamentRouting() || !(error instanceof AiBudgetError) || error.code !== 'budget_exhausted'
-          || !modelChain.slice(index + 1).some(next => isProviderConfigured(next.provider))) throw error;
+          || !modelChain.slice(index + 1).some(next => isProviderConfigured(next.target.provider))) throw error;
         fallbackAttempts.push({ provider: target.provider, model: target.model, reason: 'budget_exhausted',
           stopReason: null, statusCode: null, errorType: error.scope ?? null, inputTokens: null, outputTokens: null,
           estimatedCostUsd: 0, durationMs: Date.now() - attemptStartedAt });
@@ -965,7 +990,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
       const generation = target.provider === 'openai'
         ? generateWithOpenAi({...options,onResponseId: async id=>{ await updateAiAttempt(reservation,{responseId:id}); await options.onResponseId?.(id); }}, target.model, abortController?.signal, responseProgress, attemptStartedAt)
         : target.provider === 'google'
-          ? generateWithGoogle(options, target.model, abortController?.signal)
+          ? generateWithGoogle(attemptOptions, target.model, abortController?.signal, googleJsonOnly)
           : generateWithAnthropic(options, target.model, abortController?.signal);
       const result = attemptTimeoutMs === null
         ? await generation
@@ -1021,7 +1046,7 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
         ...providerError,
         inputTokens: null,
         outputTokens: null,
-        estimatedCostUsd: null,
+        estimatedCostUsd: definiteUnbilledRejection ? 0 : null,
         durationMs: Date.now() - attemptStartedAt,
         ...(responseProgress ? { responseProgress: { ...responseProgress } } : {}),
       });
@@ -1029,6 +1054,14 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
       // purchasing replacement output, unless the provider explicitly rejected
       // the request unbilled (400-403).
       if (reservation && options.spendContext?.requestKey && !definiteUnbilledRejection) break;
+      // With two writers there may be only one independent judge. An explicit
+      // unbilled grammar rejection permits one JSON-mode attempt on that judge,
+      // under the same request key, deadline, spend ledger and exclusions.
+      if (googleAssessment && !googleJsonOnly && providerError.statusCode === 400
+        && providerError.errorType === 'INVALID_ARGUMENT' && error instanceof Error
+        && /schema produces a constraint that has too many states/i.test(error.message)) {
+        modelChain.splice(index + 1, 0, { target, googleJsonOnly: true });
+      }
       if (!IS_TEST_ENV) {
         const detail = providerError.statusCode || providerError.errorType
           ? ` (${[providerError.statusCode, providerError.errorType].filter(Boolean).join('/')})`

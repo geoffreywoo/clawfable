@@ -131,6 +131,53 @@ describe('single-path original production', () => {
     expect(args.deps.write.mock.calls.map(call => call[0].id)).toEqual(['first', 'reserve']);
   });
 
+  it('retires only the queued tournament winner’s sibling pitches and advances to another story on the next tick', async () => {
+    const input = { durableGeneration: true };
+    const { session, deps } = await setup(undefined, input);
+    const { agentId } = session;
+    vi.stubEnv('CLAWFABLE_PRIMARY_AGENT_ID', agentId);
+    try {
+      deps.loadSubjects.mockResolvedValue([{ id: 'subject', valid: true }, { id: 'other', valid: true }]);
+      deps.ideate.mockResolvedValue([
+        idea('first'), { ...idea('winner'), briefId: 'other', storyClusterId: 'launch' },
+        { ...idea('same-brief'), briefId: 'other' }, { ...idea('same-story'), briefId: 'mirror', storyClusterId: 'launch' },
+        idea('fresh'),
+      ]);
+      const initial = await runOriginalProduction({ session, deps: { ...deps,
+        selectTournamentWinner: pool => pool.find(row => row.ideaId === 'winner') } });
+      expect(initial.selected.map(row => row.ideaId)).toEqual(['winner']);
+      await session.finish(initial.selected, initial.outcome);
+      await acknowledgeGenerationQueue(agentId, session.job.id, true);
+      const next = (await claimGenerationJob(agentId, input, 'policy'))!;
+      expect(next.id).toBe(session.job.id);
+      expect(next.checkpoints.queuedIdeas).toEqual(['winner']);
+      expect(next.checkpoints.reserveIdeas).toEqual(['fresh']);
+      expect(next.checkpoints.ideas_ready).toEqual(session.job.checkpoints.ideas_ready);
+      const resumed = new GenerationJobSession(agentId, next);
+      const second = await runOriginalProduction({ session: resumed, deps });
+      expect(second.selected.map(row => row.ideaId)).toEqual(['fresh']);
+      expect(deps.write.mock.calls.map(call => call[0].id)).toEqual(['first', 'winner', 'fresh']);
+      expect(deps.ideate).toHaveBeenCalledTimes(1);
+      await resumed.finish(second.selected, second.outcome);
+      await acknowledgeGenerationQueue(agentId, resumed.job.id, true);
+      expect((await getGenerationJob(agentId))!.checkpoints.reserveIdeas).toEqual([]);
+      expect((await claimGenerationJob(agentId, input, 'policy'))!.id).not.toBe(session.job.id);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('ends a legacy reserve containing only the winner’s brief without funding another draft or looping', async () => {
+    const { session, deps } = await setup(undefined, { durableGeneration: true });
+    await session.write(job => ({ ...job, checkpoints: {
+      ideas_ready: [idea('winner'), idea('sibling')], queuedIdeas: ['winner'], reserveIdeas: ['sibling'],
+    } }));
+    const result = await runOriginalProduction({ session, deps });
+    expect(result.outcome).toBe('quality_empty');
+    expect(deps.write).not.toHaveBeenCalled();
+    await session.finish([], result.outcome);
+    expect(session.job.checkpoints.reserveIdeas).toEqual([]);
+    expect(session.job.blocker).toBe('quality_empty');
+  });
+
   it('continues to a saved reserve after queue duplicate rejection without repurchasing completed stages', async () => {
     const args = await setup('13', { durableGeneration: true });
     let activeSession = args.session;

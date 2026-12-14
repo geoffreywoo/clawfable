@@ -1,6 +1,6 @@
 import type { AiModelTarget } from './ai';
 import { AiBudgetError } from './ai-budget';
-import { GenerationJobSession } from './generation-job';
+import { GenerationJobSession, queuedOriginalSiblingIds } from './generation-job';
 import { normalizeCandidateDisposition } from './candidate-disposition';
 import { EXPIRED_ORIGINAL_RECEIPT_MESSAGE } from './source-validity';
 import type { IdeaCandidate, DraftCandidate } from './types';
@@ -63,6 +63,10 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
   })).map(normalizeCandidateDisposition);
   const attempted = new Set(session.job.checkpoints.attemptedIdeas as string[] || []);
   const queued = new Set(session.job.checkpoints.queuedIdeas as string[] || []);
+  // Rederive on resume too: older jobs retained siblings in ideas_ready even
+  // after acknowledging their winner. A rejected or expired idea holds no slot.
+  const siblings = (session.job.input as { durableGeneration?: boolean } | null)?.durableGeneration
+    ? queuedOriginalSiblingIds(ideas, queued) : new Set<string>();
   const recovery = new Set(session.job.checkpoints.paidRecoveryPolicy === session.job.policy
     ? session.job.checkpoints.paidRecoveryIdeaIds as string[] || [] : []);
   const recoverable = (id: string) => {
@@ -73,7 +77,7 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
     return recovery.has(id) && !queued.has(id) && Array.isArray(drafts) && drafts.length > 0
       && (!assessment || !!assessment.selected?.length);
   };
-  const available = ideas.filter(idea => !queued.has(idea.id)
+  const available = ideas.filter(idea => !queued.has(idea.id) && !siblings.has(idea.id)
     && (recovery.has(idea.id) ? recoverable(idea.id) : !attempted.has(idea.id))
     && ['generated', 'selected', 'reserve'].includes(idea.status));
   const previousSelection = (session.job.checkpoints.selectedIdeas as string[] || [])[0];
@@ -83,6 +87,9 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
   if (!chosen) {
     await deps.persistIdeas?.(ideas);
     if (ideas.some(idea => idea.status === 'pending_assessment')) throw new Error('stage_output_unavailable');
+    if (siblings.size && (session.job.checkpoints.reserveIdeas as string[] || []).length) {
+      await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, reserveIdeas: [] } }));
+    }
     return result('quality_empty', ideas);
   }
   const availableIds = new Set(available.map(idea => idea.id));

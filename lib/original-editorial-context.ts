@@ -14,7 +14,7 @@ import type { EditorialSpreadComparison } from './editorial-topic-learning';
 import type { OriginalRepetitionContext } from './original-repetition';
 import { originalModelContext } from './original-prompts';
 import { AUTHORED_VOICE_POLICY_VERSION } from './authored-voice-policy';
-import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
+import { GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_POLICY_VERSION } from './grounded-take-policy';
 import { EDITORIAL_STEERING_GUIDANCE_LIMIT } from './editorial-steering-policy';
 
 export const ORIGINAL_EDITORIAL_CONTEXT_VERSION = 'original-editorial-context-5';
@@ -69,6 +69,7 @@ export interface OriginalEditorialContext extends EditorialContext {
   /** Added only at context construction, never when replaying frozen contexts. */
   authoredVoicePolicy?: typeof AUTHORED_VOICE_POLICY_VERSION;
   groundedTakePolicy?: typeof GROUNDED_TAKE_POLICY_VERSION;
+  secondOrderAgiPolicy?: typeof SECOND_ORDER_AGI_POLICY_VERSION;
   /** Optional owner preferences and whole accepted edits, frozen with this job. */
   editorialSteering?: EditorialSteeringGuidance[];
   acceptedEdits?: ApprovedEditExample[];
@@ -278,7 +279,10 @@ export function buildOriginalEditorialContext(input: {
     ...(input.styleMode === 'shitpoast' ? { styleMode: input.styleMode } : {}),
     ...(input.priorWinningPostId ? { priorWinningPostId: input.priorWinningPostId } : {}),
     authoredVoicePolicy: AUTHORED_VOICE_POLICY_VERSION,
-    ...(isGeoffreyVoiceProfile(profile) ? { groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION } : {}),
+    ...(isGeoffreyVoiceProfile(profile) ? {
+      groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION,
+      secondOrderAgiPolicy: SECOND_ORDER_AGI_POLICY_VERSION,
+    } : {}),
     author: { accountHandle: profile.accountHandle ? boundedText(profile.accountHandle, 'accountHandle', 160) : null,
       summary: boundedText(profile.summary, 'summary', 900), topics: unique(profile.topics).map(topic => boundedText(topic, 'topic', 120)) },
     subject: { subject: boundedText(input.subject.subject, 'subject', 1600), sourceIds: input.subject.sourceIds.map(id => boundedText(id, 'sourceId', 160)), observedAt: input.subject.observedAt,
