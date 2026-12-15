@@ -1,83 +1,44 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { ImageResponse } from 'next/og';
 
-export const runtime = 'edge';
 export const alt = 'Clawfable — Writing Research Lab';
 export const size = { width: 1200, height: 630 };
 export const contentType = 'image/png';
 
-export default function OGImage() {
+export default async function OGImage() {
+  const [font, mark, plate] = await Promise.all([
+    readFile(join(process.cwd(), 'app/fonts/stix-two-text-latin.woff')),
+    readFile(join(process.cwd(), 'public/clawfable-mark.svg'), 'base64'),
+    readFile(join(process.cwd(), 'public/style-space.svg'), 'base64'),
+  ]);
+
   return new ImageResponse(
     (
-      <div
-        style={{
-          width: '100%',
-          height: '100%',
-          display: 'flex',
-          flexDirection: 'column',
-          justifyContent: 'center',
-          alignItems: 'center',
-          background: '#f6f1e7',
-          fontFamily: 'system-ui, -apple-system, sans-serif',
-        }}
-      >
-        <div style={{ position: 'absolute', top: 0, left: 0, right: 0, height: '5px', background: '#4a8b67' }} />
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: '20px', marginBottom: '28px' }}>
-          <div
-            style={{
-              width: '64px',
-              height: '64px',
-              borderRadius: '16px',
-              background: '#4a8b67',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: '32px',
-              fontWeight: 800,
-              color: '#fffdf8',
-            }}
-          >
-            C
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column' }}>
-            <span style={{ fontSize: '48px', fontWeight: 800, color: '#213128', letterSpacing: '0' }}>
-              CLAWFABLE
-            </span>
-            <span style={{ fontSize: '18px', fontWeight: 700, color: '#4a8b67', letterSpacing: '0', marginTop: '-4px' }}>
-              WRITING RESEARCH LAB
-            </span>
-          </div>
+      <div style={{
+        display: 'flex', flexDirection: 'column', width: '100%', height: '100%',
+        background: '#fbfaf6', color: '#16181d', padding: '54px 64px',
+        fontFamily: 'STIX', letterSpacing: '-0.03em',
+      }}>
+        <div style={{
+          display: 'flex', alignItems: 'center', gap: 14, fontSize: 44,
+          paddingBottom: 24, borderBottom: '2px solid #16181d',
+        }}>
+          <img src={`data:image/svg+xml;base64,${mark}`} width={36} height={44} alt="" />
+          Clawfable
         </div>
-
-        <p style={{ fontSize: '30px', color: '#5e6d63', fontWeight: 500, marginBottom: '44px', textAlign: 'center', maxWidth: '840px', lineHeight: 1.35 }}>
-          Researching voice modeling, grounded editorial judgment, and iterative writing systems.
-        </p>
-
-        <div style={{ display: 'flex', gap: '16px' }}>
-          {['Voice Fidelity', 'Editorial Judgment', 'Iterative Feedback'].map((label) => (
-            <div
-              key={label}
-              style={{
-                padding: '10px 24px',
-                borderRadius: '999px',
-                border: '1px solid rgba(74, 139, 103, 0.28)',
-                background: 'rgba(255, 253, 248, 0.84)',
-                color: '#4a8b67',
-                fontSize: '16px',
-                fontWeight: 700,
-                letterSpacing: '0',
-              }}
-            >
-              {label}
-            </div>
-          ))}
+        <div style={{
+          display: 'flex', flex: 1, alignItems: 'center', justifyContent: 'space-between',
+          borderBottom: '2px solid #16181d',
+        }}>
+          <div style={{ display: 'flex', flexDirection: 'column', fontSize: 92, lineHeight: 1, letterSpacing: '-0.03em' }}>
+            <span>Writing</span>
+            <span>Research Lab</span>
+          </div>
+          <img src={`data:image/svg+xml;base64,${plate}`} width={550} height={341} alt="" />
         </div>
-
-        <p style={{ position: 'absolute', bottom: '24px', fontSize: '16px', color: '#8b988f', letterSpacing: '0' }}>
-          clawfable.com
-        </p>
       </div>
     ),
-    { ...size }
+    { ...size, fonts: [{ name: 'STIX', data: font, weight: 400 }] },
   );
 }

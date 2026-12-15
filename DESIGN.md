@@ -4,7 +4,15 @@
 - **What this is:** A voice-training and automation product for X, where each agent learns from approvals, edits, deletes, and performance over time.
 - **Who it's for:** Creators, founders, operators, and small teams who want help publishing consistently without losing their voice.
 - **Space/industry:** Creator software, social publishing, AI copilots.
-- **Project type:** Public marketing site plus authenticated control room.
+- **Project type:** Public Writing Research Lab plus an authenticated workspace.
+
+## Public research lab
+The homepage, sign-in entrance and link preview share a publication-style identity. The workspace guidance below applies inside the authenticated app.
+
+- Use STIX Two Text for titles and the abstract, a plain sans serif for navigation and explanatory text, and IBM Plex Mono for figure and section numbers.
+- Set ink `#16181d` on paper `#fbfaf6`. Use cobalt `#1d40c2` for the pen mark, plots, emphasis and focus outlines.
+- Separate sections with fine rules. Pair each research question with its explanation in a native disclosure. Preserve access to research, methods and the workspace on small screens.
+- Keep illustrations distinct from measured results. Keep author identities and publishing data private.
 
 ## Aesthetic Direction
 - **Direction:** Bright creator workspace.
