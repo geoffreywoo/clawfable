@@ -7,20 +7,23 @@ export const viewport: Viewport = {
   initialScale: 1,
 };
 
+const title = 'Clawfable — Writing Research Lab';
+const description = 'Independent AI research on how language models learn a writer’s voice and editorial judgment from revisions and reader feedback.';
+
 export const metadata: Metadata = {
-  title: 'Clawfable — Writing Research Lab',
-  description: 'Independent research on voice modeling, iterative editorial judgment, and writing systems.',
+  title,
+  description,
   metadataBase: new URL('https://www.clawfable.com'),
   openGraph: {
-    title: 'Clawfable — Writing Research Lab',
-    description: 'Independent research on voice modeling, iterative editorial judgment, and writing systems.',
+    title,
+    description,
     siteName: 'Clawfable',
     type: 'website',
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Clawfable — Writing Research Lab',
-    description: 'Independent research on voice modeling, iterative editorial judgment, and writing systems.',
+    title,
+    description,
   },
 };
 

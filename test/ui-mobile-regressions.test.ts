@@ -122,10 +122,11 @@ describe('mobile layout guards', () => {
     expect(touch).toMatch(/\.health-alert-dismiss \{[^}]*min-width: 44px;[^}]*min-height: 44px;/);
   });
 
-  it('keeps the marketing header CTAs reachable on phones', () => {
+  it('keeps lab navigation and workspace access reachable on phones', () => {
     const css = read('app/globals.css');
-    expect(css).not.toMatch(/\.site-header-cta \{\s*display: none;/);
-    expect(mediaBlock(css, 'max-width: 640px')).toMatch(/\.site-header-cta \{[^}]*min-height: 44px;/);
+    expect(ruleBlock(css, '.lab-page :is(a, button, summary)')).toContain('min-height: 44px;');
+    expect(css).not.toMatch(/\.lab-(?:nav|workspace)(?: a)?\s*\{[^}]*display: none;/);
+    expect(mediaBlock(css, 'max-width: 510px')).toContain('.lab-nav:has(.lab-workspace) { width: 100%; }');
   });
 });
 
