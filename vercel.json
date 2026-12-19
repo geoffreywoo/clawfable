@@ -11,6 +11,10 @@
     {
       "path": "/api/cron/generate",
       "schedule": "3-59/10 * * * *"
+    },
+    {
+      "path": "/api/cron/threads",
+      "schedule": "7-59/10 * * * *"
     }
   ]
 }
