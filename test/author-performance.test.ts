@@ -136,3 +136,74 @@ describe('author performance', () => {
     expect(current.rows.map(row => row.xTweetId)).toEqual(['409']);
   });
 });
+
+describe('matched performance for owner-outcomes-1', () => {
+  const variant = 'owner-outcomes-1';
+  function fixture(fields: Partial<TweetPerformance> = {}) {
+    const owner = Array.from({ length: 5 }, (_, i) =>
+      sample('213408902670546153' + i, { impressions: 1000, likes: 10, profileClicks: 5 }));
+    const generated = Array.from({ length: 10 }, (_, i) =>
+      sample('213408902670546154' + i, { tweetId: 'draft-' + i, postedAt: ago(4),
+        source: 'autopilot', authorshipProvenance: 'known_clawfable_generated', profileClicks: 12, ...fields }));
+    const tweets = generated.map(r => local(r, { contentProvenance: 'generated_v2', promptVariant: variant }));
+    return { owner, generated, tweets };
+  }
+
+  it('starts at the first exact tagged publication and leaves the overall report unchanged', () => {
+    const { owner, generated, tweets } = fixture();
+    const earlier = sample('801', { postedAt: new Date(Date.parse(ago(4)) - 1).toISOString() });
+    const old = sample('802', { tweetId: 'old', postedAt: ago(5), source: 'autopilot', authorshipProvenance: 'known_clawfable_generated' });
+    const oldPost = local(old, { contentProvenance: 'generated_v2', promptVariant: 'previous' });
+    const history = [earlier, ...owner, old, ...generated];
+    const before = report(history, [oldPost, ...tweets.map(t => ({ ...t, promptVariant: undefined }))]);
+    expect(before.current.learningComparison).toBeNull();
+    const { current, previous } = report(history, [oldPost, ...tweets]);
+    expect(previous.learningComparison).toBeNull();
+    expect(current.groups).toEqual(before.current.groups);
+    expect(current.learningComparison).toMatchObject({
+      promptVariant: variant, firstPostedAt: ago(4), status: 'ahead',
+      owner: { eligible: 5, measured: 5, missing: 0, medianImpressions: 1000, medianLikesPer1000: 10, medianClicksPer1000: 5 },
+      generated: { eligible: 10, measured: 10, missing: 0, medianImpressions: 2000, medianLikesPer1000: 15, medianClicksPer1000: 6 },
+    });
+    expect(current.learningComparison!.generated.measuredIds.sort()).toEqual(generated.map(r => r.xTweetId).sort());
+  });
+
+  function atHour(row: TweetPerformance, hours: number) {
+    return new Date(Date.parse(row.postedAt) + hours * hour).toISOString();
+  }
+
+  it('uses the first observation only and abstains if either group lacks complete readings', () => {
+    const { owner, generated, tweets } = fixture();
+    const first = { ...owner[0], checkedAt: atHour(owner[0], 18), profileClicks: null };
+    const partial = { ...generated[1], checkedAt: atHour(generated[1], 18), likes: NaN };
+    for (const gap of [first, partial]) {
+      const { learningComparison: result } = report([...generated, ...owner, gap], tweets).current;
+      expect(result?.status).toBe('insufficient_data');
+      expect(gap === first ? result?.owner : result?.generated).toMatchObject({
+        measured: gap === first ? 4 : 9, missing: 1, missingIds: [gap.xTweetId],
+      });
+    }
+  });
+
+  it('excludes holdouts, edits, mismatched text and unobserved app rows from the matched cohort', () => {
+    const { owner, generated, tweets } = fixture();
+    tweets[0].experimentHoldout = true;
+    tweets[1].parentTweetId = 'prior';
+    tweets[2].content = 'different copy';
+    const held = [owner[0], generated[3]].map(r => ({ ...r, checkedAt: atHour(r, 1), experimentHoldout: true }));
+    const { learningComparison: result } = report([...owner, ...generated.slice(0, 9), ...held], tweets).current;
+    expect(result).toMatchObject({ status: 'insufficient_data', owner: { eligible: 4 }, generated: { eligible: 5 } });
+    expect(report([owner[0], ...generated.slice(0, 3)], tweets).current.learningComparison).toBeNull();
+  });
+
+  it('requires all three per-post medians to move in one direction, even with an outlier', () => {
+    for (const [clicks, expected] of [[11, 'behind'], [10, 'mixed'], [9, 'mixed']] as const) {
+      const { owner, generated, tweets } = fixture({ impressions: 500, likes: 2, profileClicks: 2 });
+      for (const row of owner) Object.assign(row, { impressions: 2500, likes: 20, profileClicks: clicks });
+      Object.assign(generated[0], { impressions: 100_000, profileClicks: 50_000, likes: 50_000 });
+      const { learningComparison: result } = report([...owner, ...generated], tweets).current;
+      expect(result?.generated.medianClicksPer1000).toBe(4);
+      expect(result?.status).toBe(expected);
+    }
+  });
+});

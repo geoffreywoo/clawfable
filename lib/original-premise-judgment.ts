@@ -2,7 +2,7 @@ import type { OriginalEditorialContext } from './original-editorial-context';
 import type { GenerationBriefV2 } from './generation-v2';
 import type { IdeaCandidate } from './types';
 import { originalModelContext } from './original-prompts';
-import { SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
+import { AUDIENCE_RANKING, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
 import { isNegativeSteeringInstruction } from './editorial-steering-policy';
 import type { EditorialSteeringGuidance } from './editorial-steering';
 
@@ -30,7 +30,7 @@ function judgeContext(context: OriginalEditorialContext) {
   // Project through the same privacy boundary as the writer. Keep operator IDs,
   // model scores and unused learning metadata out of the comparison.
   const { author, ownerRestrictions, stylePreferences, editorialSteering, voiceExamples, breakoutExampleIndices,
-    acceptedEdits, ownerComparisons: comparisons, contrastiveRegister, supportedFacts, unresolvedClaims, asOfDate } = originalModelContext(context);
+    acceptedEdits, ownerComparisons: comparisons, audienceLearning, contrastiveRegister, supportedFacts, unresolvedClaims, asOfDate } = originalModelContext(context);
   // The writing preference of a split vote must never rank one idea above another.
   const premises = comparisons?.flatMap(row => {
     if (!row.chosenTraits?.length) return [row];
@@ -39,7 +39,7 @@ function judgeContext(context: OriginalEditorialContext) {
   });
   const ownerComparisons = premises?.length ? premises : undefined;
   return { authorSummary: author.summary, ownerThesis: author.ownerThesis, ownerRestrictions, stylePreferences,
-    editorialSteering, voiceExamples, breakoutExampleIndices, acceptedEdits, ownerComparisons, contrastiveRegister, supportedFacts, unresolvedClaims, asOfDate };
+    editorialSteering, voiceExamples, breakoutExampleIndices, acceptedEdits, ownerComparisons, audienceLearning, contrastiveRegister, supportedFacts, unresolvedClaims, asOfDate };
 }
 
 export function buildOriginalPremiseJudgePrompt(subjects: Subject[], qualified: Premise[]) {
@@ -67,6 +67,7 @@ export function buildOriginalPremiseJudgePrompt(subjects: Subject[], qualified: 
   // every other field belongs to its own brief, independent of input order.
   const used = new Set(qualified.map(row => row.briefId));
   const rows = subjects.filter(s => used.has(s.id)).map(s => ({ id: s.id, data: judgeContext(s.editorialContext) }));
+  const useAudience = rows.some(row => row.data.audienceLearning);
   if (!rows.length || rows.length !== used.size) throw new Error('original_premise_context_missing');
   const common: Partial<ReturnType<typeof judgeContext>> = {};
   for (const key of Object.keys(rows[0].data) as Array<keyof typeof common>) {
@@ -76,7 +77,7 @@ export function buildOriginalPremiseJudgePrompt(subjects: Subject[], qualified: 
       rows.forEach(row => { delete row.data[key]; });
     }
   }
-  return { system: system + ' ' + OWNER_GUIDANCE, prompt: JSON.stringify({
+  return { system: system + ' ' + OWNER_GUIDANCE + (useAudience ? AUDIENCE_RANKING : ''), prompt: JSON.stringify({
     ...common,
     briefContexts: Object.fromEntries(rows.map(row => [row.id, row.data])),
     premises: premises.map((premise, index) => ({ ...premise, briefId: qualified[index].briefId })),

@@ -66,6 +66,7 @@ function jobReport(job: GenerationJob, tweets: Tweet[]) {
   const subjects = subjectRows.flatMap((value: unknown, index: number) => {
     const subject = object(value), context = object(subject?.editorialContext);
     if (!subject || !context) return [];
+    const audience = object(context.audienceLearning);
     return [{ subjectId: typeof subject.id === 'string' ? subject.id : `retained-subject-${index}`,
       contextVersion: typeof context.contextVersion === 'string' ? context.contextVersion : null,
       ...(Array.isArray(context.exampleRefs) && Array.isArray(context.voiceExamples) ? {
@@ -82,6 +83,12 @@ function jobReport(job: GenerationJob, tweets: Tweet[]) {
         authoredVoicePolicy: context.authoredVoicePolicy === 'authored-voice-primary-1' ? context.authoredVoicePolicy : null,
       } : {}),
       ...(Array.isArray(context.spreadEvidence) ? { spreadComparisonIds: rowIds(context.spreadEvidence) } : {}),
+      ...(audience?.version === 'owner-outcomes-1' ? { audienceLearning: {
+        version: audience.version, ownerExampleId: audience.ownerExampleId, from: audience.from,
+        untilExclusive: audience.untilExclusive, evidenceIds: strings(audience.evidenceIds),
+        ownerPosts: object(audience.owner)?.posts, generatedPosts: object(audience.generated)?.posts,
+        conditionalOpenings: !!audience.conditionalOpenings,
+      } } : {}),
       ...(Array.isArray(context.ownerComparisons) ? { ownerComparisonIds: rowIds(context.ownerComparisons) } : {}),
       ownerRestrictionIds: rowIds(context.ownerRestrictions),
       stylePreferenceIds: rowIds(context.stylePreferences),
@@ -107,6 +114,7 @@ function jobReport(job: GenerationJob, tweets: Tweet[]) {
     use: use ? { contextIds: strings(use.contextIds), topicSelectionId: typeof use.topicSelectionId === 'string' ? use.topicSelectionId : null,
       omittedIds: strings(use.omittedIds) } : null,
     unavailable: checkpoints.editorialSteeringUnavailable === true,
+    ...(checkpoints.audienceLearningUnavailable === true ? { audienceLearningUnavailable: true } : {}),
     completionPending: checkpoints.editorialSteeringCompletionPending === true,
     topicOutcomeLearning: { frozenSnapshotId: typeof frozenTopicLearning?.id === 'string' ? frozenTopicLearning.id : null,
       unavailable: checkpoints.topicOutcomeLearningUnavailable === true },

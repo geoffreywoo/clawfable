@@ -3186,11 +3186,16 @@ function relevantAstraInspiration(brief: GenerationBriefV2): boolean {
 }
 
 /** Private subject choices for ideation. Prior copy and source claims have separate channels. */
-export function originalIdeaCues(brief: GenerationBriefV2) {
+export function originalIdeaCues(brief: GenerationBriefV2, preferOwnerSubject = false) {
   const subjectCues = (brief.personalTopicSignals || []).slice(0, 3)
     .map(signal => signal.split(':').filter(token => /^[a-z0-9_][a-z0-9_.+-]{0,99}$/i.test(token)).slice(0, 7))
     .filter(tokens => tokens.length > 0);
-  const seed = relevantAstraInspiration(brief) ? brief.creativeSeed : null;
+  // A broad lane can match almost any seed. If the owner has a concrete
+  // subject, don't make a second unrelated hypothesis compete with it.
+  const coherent = !preferOwnerSubject || !brief.creativeSeed || !subjectCues.length
+    || retainsPersonalTopicSubjectV2([brief.creativeSeed.object, brief.creativeSeed.hiddenConstraint,
+      brief.creativeSeed.nonConsensusDirection].join(' '), subjectCues.map(cue => cue.join(':')));
+  const seed = coherent && relevantAstraInspiration(brief) ? brief.creativeSeed : null;
   // Drop an oversized hypothesis in full so we never cut off its qualifier.
   const angle = seed && [seed.object, seed.hiddenConstraint, seed.nonConsensusDirection]
     .every(value => typeof value === 'string' && value.length <= 360) && seed.object.trim()
@@ -6752,7 +6757,7 @@ export function originalMultiPremiseAssessmentContext(
     'author', 'voiceExamples', 'breakoutExampleIndices', 'stylePreferences',
     'recentShapes', 'saturatedShapes', 'authoredVoicePolicy', 'groundedTakePolicy', 'secondOrderAgiPolicy',
     'premiseJudgePolicy', 'ownerComparisons',
-    'viralityLessons', 'frontierForecastProfile', 'contrastiveRegister', 'acceptedEdits',
+    'viralityLessons', 'frontierForecastProfile', 'contrastiveRegister', 'acceptedEdits', 'audienceLearning',
     'editorialSteering', 'spreadEvidence', 'previousPremises',
   ] as const;
   const sharedContext: Partial<ReturnType<typeof originalModelContext>> = {};
@@ -7825,6 +7830,8 @@ export async function qualifyContinuousOriginalDrafts({ evaluations, input, call
 
 function continuousCandidate(winner: DraftEvaluation, input: GenerateTweetBatchV2Input, comparison?: TournamentComparison): RankedProtocolTweet {
   const { draft, idea, brief, sourceDocuments } = winner;
+  const context = (brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext;
+  const audience = context?.audienceLearning && originalModelContext(context).audienceLearning;
   const decision = draft.editorialDecision!, assessment = decision.assessment;
   const score = assessment.editorialScore, dimensions = assessment.dimensions;
   const featureTags = extractCandidateFeatureTags(draft.content, { topic: idea.topic, thesisHint: ideaPublicMove(idea) });
@@ -7860,7 +7867,7 @@ function continuousCandidate(winner: DraftEvaluation, input: GenerateTweetBatchV
     priorWinningPostId: brief.priorWinningPostId, networkTopicId: brief.networkTopicId, ownerSteeringId: brief.ownerSteeringId,
     trendTopicId: brief.trendTopicId, trendHeadline: brief.trendHeadline,
     draftExperimentId: draft.id, experimentBatchId: draft.generationRunId, experimentHypothesis: ideaPublicMove(idea),
-    experimentHoldout: brief.experimentHoldout === true, promptVariant: ORIGINAL_EDITORIAL_POLICY_VERSION,
+    experimentHoldout: brief.experimentHoldout === true, promptVariant: audience?.version ?? ORIGINAL_EDITORIAL_POLICY_VERSION,
     targetAudienceSegment: inferAudienceSegment(draft.content, idea.topic), segmentHypothesis: '',
     promptStrategy: inferPromptStrategy({ content: draft.content, sourceLane: brief.sourceLane, featureTags }),
     mediaExperimentType: 'text_only', mediaBrief: null, portfolioRole: brief.evidenceMode === 'verified_source' ? 'proof' : 'contrarian',

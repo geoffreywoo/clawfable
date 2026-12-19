@@ -119,6 +119,7 @@ export function corpusVoiceReferenceRows(corpus: VoiceCorpusSnapshot | null | un
 
 export function selectOriginalProductionVoiceExamples(input: OriginalVoiceInputs & {
   subjectTexts: string[]; seedRotationKey?: string;
+  audienceWinners?: ReadonlyMap<string, string>;
 }): OriginalVoiceExample[] {
   const eligible = eligibleOriginalVoiceExamples(authoredReferences(input, () => true));
   const metrics = new Map(input.references.map(row => [row.xTweetId, row]));
@@ -133,6 +134,11 @@ export function selectOriginalProductionVoiceExamples(input: OriginalVoiceInputs
   const breakouts = mature.filter(example => spread(example) > 0 && spread(example) >= p90);
   const local = selectRegisterMatchedDictionAnchors(rotated, input.subjectTexts, rotated.length);
   const cross = selectCrossTopicDictionAnchors(rotated, input.subjectTexts, rotated.length).filter(example => !local.includes(example));
+  // Prefer one recent owner example with measured reader interest, first in
+  // the subject's register. It must pass the same attestation and overlap
+  // checks as every other anchor. Rotate among matches using the job key.
+  const measured = input.audienceWinners?.size
+    ? [...local, ...cross].find(row => input.audienceWinners!.get(row.id) === row.content) : undefined;
   const strata = [breakouts, local, cross].map(pool => new Set(pool.map(example => example.id)));
   const reasons = ['breakout', 'subject_register', 'cross_topic_diction'] as const;
   // Each pair of slots has a preferred stratum. Match without replacement so a
@@ -158,7 +164,7 @@ export function selectOriginalProductionVoiceExamples(input: OriginalVoiceInputs
         const mask = prior.mask | slot, hasShort = prior.short || short;
         const key = (mask * (openerCap + 1) + openers) * 2 + Number(hasShort);
         // Maximize filled strata first, then prefer breakouts over fallback.
-        const fit = prior.fit + (matches ? 16 + (2 - stratum) : 0);
+        const fit = prior.fit + (matches ? 16 + (2 - stratum) : 0) + (measured === example ? 4 : 0);
         if ((states.get(key)?.fit ?? -1) >= fit) continue;
         states.set(key, { mask, firstPerson: openers, short: hasShort, fit, picks: [...prior.picks,
           { ...example, selectionReason: matches ? reasons[stratum] : 'authored_range' }] });

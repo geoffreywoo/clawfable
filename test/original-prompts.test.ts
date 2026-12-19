@@ -49,6 +49,14 @@ describe('compact original prompts', () => {
     expect(ideate(fresh).jsonSchema).toEqual(ideate(old).jsonSchema);
     expect(write(fresh).jsonSchema).toEqual(write(old).jsonSchema);
   });
+  it('keeps an unrelated seed out of the owner topic without changing old request bytes', () => {
+    const brief = { topic: 'startups', title: 'startups', personalTopicSignals: ['founder:vesting:cliff'],
+      creativeSeed: { object: 'chiplets', hiddenConstraint: 'manufacturing yield', nonConsensusDirection: 'packaging costs' },
+    } as GenerationBriefV2;
+    expect(originalIdeaCues(brief)?.possibleAngle?.object).toBe('chiplets');
+    expect(originalIdeaCues(brief, true)).toEqual({ subjectCues: [['founder', 'vesting', 'cliff']] });
+    expect(originalIdeaCues({ ...brief, personalTopicSignals: ['chiplets:yield'] }, true)?.possibleAngle?.object).toBe('chiplets');
+  });
   it('keeps relevant subject hypotheses private to ideation and respects each frozen account policy', () => {
     const brief = { topic: 'robotics', title: 'Robot actuator durability', personalTopicSignals: ['actuator:wrist'],
       personalTopicSignalPremises: ['Private prior wording should never appear.'],

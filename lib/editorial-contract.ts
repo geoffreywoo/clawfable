@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
+import { AUDIENCE_RANKING, GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
 import type { IdeaCandidate } from './types';
 import type { originalAssessmentContext, originalMultiPremiseAssessmentContext } from './generation-v2';
 import { authoredVoiceInstruction } from './authored-voice-policy';
@@ -70,7 +70,9 @@ export function editorialAssessmentRequest(input: {
   const multiPremiseRule = multiPremise
     ? ' Each candidate carries its ideaId. Merge sharedContext with premiseContexts[candidate.ideaId] (appending premiseContexts[candidate.ideaId].ownerRestrictions to sharedContext.ownerRestrictions) and judge each candidate strictly within its own premiseContext (its own subject, contentMode, supportedFacts, unresolvedClaims, selectedThought, and sourceComparators). Never borrow facts, entities, or claims from another premiseContext. Compare all candidates on the same editorial scale.'
     : '';
-  const system = `${template.system}${voiceInstruction ? ` ${voiceInstruction}` : ''}${groundedTake ? ` ${rubric}` : ''}${agiInstruction}${multiPremiseRule}`;
+  const useAudience = shared?.audienceLearning || (input.assessmentContext && 'premiseContexts' in input.assessmentContext
+    && Object.values(input.assessmentContext.premiseContexts).some(ctx => ctx.audienceLearning));
+  const system = `${template.system}${voiceInstruction ? ` ${voiceInstruction}` : ''}${groundedTake ? ` ${rubric}` : ''}${agiInstruction}${multiPremiseRule}${useAudience ? AUDIENCE_RANKING : ''}`;
   // Imported fixtures may contain labels and answer keys. Only copy is a variant.
   const variants = input.variants.map(({ id, content, ideaId }) => ({ id, ...(ideaId ? { ideaId } : {}), content }));
   const payload = input.assessmentContext ? { ...input.assessmentContext, candidates: variants }

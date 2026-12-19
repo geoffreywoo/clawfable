@@ -12,6 +12,7 @@ import { preferenceForBrief, type EditorialComparisonGuidance } from './editoria
 import type { EditorialSteeringGuidance } from './editorial-steering';
 import type { ApprovedEditExample } from './learning-loop';
 import type { EditorialSpreadComparison } from './editorial-topic-learning';
+import type { AudienceLearning } from './original-audience';
 import type { OriginalRepetitionContext } from './original-repetition';
 import { originalModelContext } from './original-prompts';
 import { AUTHORED_VOICE_POLICY_VERSION } from './authored-voice-policy';
@@ -78,6 +79,7 @@ export interface OriginalEditorialContext extends EditorialContext {
   acceptedEdits?: ApprovedEditExample[];
   ownerComparisons?: EditorialComparisonGuidance[];
   spreadEvidence?: EditorialSpreadComparison[];
+  audienceLearning?: AudienceLearning;
   viralityLessons?: ObservedLessons['viralityLessons'];
   frontierForecastProfile?: ObservedLessons['frontierForecastProfile'];
   contrastiveRegister?: ObservedLessons['contrastiveRegister'];
@@ -240,6 +242,7 @@ export function buildOriginalEditorialContext(input: {
   acceptedEdits?: ApprovedEditExample[];
   ownerComparisons?: EditorialComparisonGuidance[];
   spreadEvidence?: EditorialSpreadComparison[];
+  audienceLearning?: AudienceLearning;
   viralityLessons?: ObservedLessons['viralityLessons'];
   frontierForecastProfile?: ObservedLessons['frontierForecastProfile'];
   contrastiveRegister?: ObservedLessons['contrastiveRegister'];
@@ -347,6 +350,8 @@ export function buildOriginalEditorialContext(input: {
       context.ownerComparisons = next;
   }
   const insights = {
+    ...(input.audienceLearning && examples.some(e => e.id === input.audienceLearning?.ownerExampleId)
+      ? { audienceLearning: structuredClone(input.audienceLearning) } : {}),
     ...(input.viralityLessons?.length ? { viralityLessons: input.viralityLessons.slice(0, 3) } : {}),
     ...(input.frontierForecastProfile?.length ? { frontierForecastProfile: input.frontierForecastProfile.slice(0, 3) } : {}),
     ...(input.contrastiveRegister && (context.acceptedEdits || []).filter(edit => edit.topic?.toLowerCase() === topic).length < 2
@@ -388,6 +393,7 @@ export function buildOriginalEditorialContext(input: {
       }
     }
     if (modelCharacters(next) <= ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS) Object.assign(context, next);
+    else if (key === 'audienceLearning') context.excludedApplicationSections.push('AUDIENCE LEARNING (context budget)');
   }
   // Measured shape comparisons are optional and have lower priority than the owner's examples and novelty history.
   for (const comparison of (input.spreadEvidence || []).slice(0, 2)) {

@@ -15,6 +15,7 @@ import {
 import { textCalibratorSignals } from './outcome-calibrator';
 import type { TweetPerformance } from './types';
 import { loadEditorialPerformance, observedEditorialExamples, editorialExamplesForTopic, buildCriticCalibrationFlops } from './editorial-performance';
+import { buildOriginalAudienceStudy, freezeAudienceLearning, type AudienceStudy } from './original-audience';
 import { rankActiveDynamicSeeds } from './seed-synthesis';
 import { isPrescriptiveDraft, recentOriginalShapeContents } from './shape-signature';
 import { ORIGINAL_PRODUCTION_VERSION, ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION } from './original-editorial-policy';
@@ -242,20 +243,34 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
           writingGuide,
         });
         const observed = continuous && performance.length ? observedEditorialExamples(performance, Date.now()) : null;
+        let audience: AudienceStudy | null = null;
+        if (observed && !preservePackets) {
+          try {
+            audience = buildOriginalAudienceStudy({ agentId: input.agentId, tweets: input.allTweets, performance, now: session.job.createdAt });
+          } catch {
+            // Optional coaching must never hold up recovery or require a new paid request.
+            await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, audienceLearningUnavailable: true } }));
+          }
+        }
         return briefs.map(brief => {
           const subjectPacket = preservePackets ? structuredClone(brief.subjectPacket) : buildSubjectPacket(brief, documents, session.job.createdAt);
           if (!subjectPacket) throw new Error('stale_evidence');
           // A release must not retroactively coach already purchased copy. New
           // owner direction belongs to the next unfrozen subject selection.
           const frozenContext = frozenContextFor(brief);
+          const study = brief.experimentHoldout ? null : audience;
+          const subjectTexts = [brief.topic, brief.title, brief.summary];
+          const voiceExamples = frozenContext ? [] : selectOriginalProductionVoiceExamples({
+            agentId: input.agentId, references: referenceRows, tweets: input.allTweets, drafts: knownDrafts, attestation,
+            seedRotationKey: runId, subjectTexts, audienceWinners: study?.winners,
+          });
           const editorialContext = frozenContext ? structuredClone(frozenContext) : buildOriginalEditorialContext({ voiceProfile: input.voiceProfile, subject: subjectPacket,
             editorialTopic: brief.topic, priorWinningPostId: brief.priorWinningPostId,
             contentMode: brief.evidenceMode === 'operator_opinion' ? 'opinion' : 'observation',
             ownerGuidance: learnedStylePreferences, ownerComparisons,
             ...(observed ? editorialExamplesForTopic(observed, brief.topic) : {}),
             ...(brief.styleMode === 'shitpoast' ? { styleMode: brief.styleMode } : {}),
-            voiceExamples: selectOriginalProductionVoiceExamples({ agentId: input.agentId, references: referenceRows,
-              tweets: input.allTweets, drafts: knownDrafts, attestation, seedRotationKey: runId, subjectTexts: [brief.topic, brief.title, brief.summary] }),
+            voiceExamples, audienceLearning: freezeAudienceLearning(study, voiceExamples, subjectTexts),
             recentOriginals: recentOriginalShapeContents(input.allTweets), previousPremises: input.recentPosts, portfolioCompanyContext: brief.portfolioCompanyContext,
             ...(observed ? { calibrationFlops: buildCriticCalibrationFlops(observed, brief.topic) } : {}),
             repetitionHistory: continuous ? buildOriginalRepetitionContext({ tweets: input.allTweets, performance, agentId: input.agentId, priorWinningPostId: brief.priorWinningPostId,
@@ -428,7 +443,8 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         selectContinuousTournamentWinner(pool, assessmentInput.learnings?.outcomeCalibrator) } : {}),
       ideate: async subjects => {
         const prompt = buildOriginalIdeationPrompt(subjects.map(subject => ({
-          briefId: subject.id, context: subject.editorialContext, ideaCues: originalIdeaCues(subject),
+          briefId: subject.id, context: subject.editorialContext,
+          ideaCues: originalIdeaCues(subject, subject.editorialContext.audienceLearning?.version === 'owner-outcomes-1'),
         })));
         const response = await call('idea_generation', {
           ...prompt,

@@ -4,11 +4,21 @@ Clawfable keeps the original three-stage worker: choose a thought, write three v
 
 ## Writing credit and audience response
 
-The private `learn --json` result includes `editorialLearning.authorPerformance`. The hourly monitor archives the same field under `editorialLearningReport`. This read-only report reuses stored X measurements. It never posts, requests fresh X data, or changes the examples or scores used for generation.
+The private `learn --json` result includes `editorialLearning.authorPerformance`. The hourly monitor archives the same field under `editorialLearningReport`. This read-only report reuses stored X measurements. Opening it never posts, requests fresh X data, or changes generation.
 
 Each row preserves the X ID as a string. Writing credit and publication channel are independent. An unchanged Clawfable draft sent with the manual Post button counts as generated. An outside post counts as owner writing only when its exact text and ID have owner-attested provenance. In-app owner writing also needs an explicit owner record and matching corpus entry. Edits, Codex assistance and uncertain credit stay separate. Missing app receipts leave the channel unknown. These records cannot identify undisclosed help outside the app.
 
 Compare the two most recent fully aged 14-day publication periods in Pacific time. Use the first stored reading from 18 to under 20 hours after publication, once per text-only original. Omit known deletions, references, follow-ups, media and incomplete text. Each group reports median impressions, coverage and actions per 1,000 impressions pooled over posts with that metric. Zero or absent reach counts as missing because some older imports defaulted missing counts to zero. Historical bookmark and quote zeroes can have the same ambiguity. A late history start warns that the retained records may miss earlier posts. Avoid treating these observational comparisons as proof that a writer or release caused a change.
+
+## Learning from owner outcomes
+
+On fresh scheduled originals, `owner-outcomes-1` uses that same observation window as of job creation. It needs at least five eligible owner examples and ten generated originals, each with at least 100 impressions and measured likes and profile clicks. It compares medians of individual post rates so that a single breakout cannot dominate the lesson. The training sample excludes held-out, conflicted, copied, negative and evaluation material. Generated posts contribute measurements only. Normal generation batch IDs alone do not mark a holdout.
+
+The existing voice selector gives a preference to one eligible owner example, favoring the brief's register. It must exceed the generated median for both reach and profile clicks per impression, earn at least five profile clicks, and at least match median likes per impression. The example must still clear attestation, text, draft overlap and voice checks. Its wording stays in the existing voice slot. The worker freezes the comparison and X IDs in `subjects_ready` and passes medians and a zero-based example index to the models. The private report lists the measured IDs and selected example for each coached subject.
+
+Test a choice or a precise open question an interested reader could act on. Keep the specific consequence that earns the opinion. Never import a fact or a personal experience from a voice example. An unrelated creative seed yields to the owner's subject. If at least five generated posts per group show that conditional openings lag by more than 20% in median reach and also lag in median profile click rate, try one alternative with the consequence first. This comparison carries no automatic score penalty or hard veto.
+
+An eligible draft whose own brief carried the comparison uses `promptVariant=owner-outcomes-1`. Quality policy, paid checkpoints and publication checks are unchanged. Each period's `learningComparison` starts with its earliest observed tagged original, excludes older and untagged generated copy, and compares owner originals published over the same interval. Require complete readings on five owner and ten tagged posts. To count as ahead, generated posts must strictly exceed all three owner medians for impressions, likes per 1,000 impressions and profile clicks per 1,000 impressions. This is a descriptive target. Check missing IDs, topic mix and subsequent periods before interpreting a lead.
 
 ## Optional owner direction
 

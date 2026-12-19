@@ -2,7 +2,8 @@ import type { OriginalTakeMode } from './types';
 import type { OriginalEditorialContext } from './original-editorial-context';
 import { compactOriginalRepetitionContext, slimWriterRepetitionContext } from './original-repetition';
 import { AUTHORED_VOICE_POLICY_VERSION, authoredVoiceInstruction } from './authored-voice-policy';
-import { GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_IDEATION, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_WRITING } from './grounded-take-policy';
+import { AUDIENCE_IDEATION, AUDIENCE_WRITING, GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_IDEATION,
+  SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_WRITING } from './grounded-take-policy';
 import type { originalIdeaCues } from './generation-v2';
 
 export const ORIGINAL_PROMPT_VERSION = 'original-prompts-5';
@@ -76,8 +77,22 @@ const CONSEQUENCE_GUIDANCE = "Read ownerThesis for the author's position. Find a
 const CONSEQUENCE_WRITING = "Keep the detail that earns the judgment, even if it needs another sentence. Try distinct angles and rhythms in the register of voiceExamples. A single line works when the reader can already see the stakes or the joke. Vary saturatedShapes. Avoid forced acronyms, symmetrical slogans, invented consensus and polite feature requests. Preserve personal bets and awkward specifics. Keep model names grounded in supportedFacts or active editorialSteering as of asOfDate. Label each takeMode. " + CONSEQUENCE_GUIDANCE;
 const SPREAD_EVIDENCE_INSTRUCTIONS = 'spreadEvidence is a descriptive comparison of repost rates on this account. Try a shape only when it fits this thought and the author. It supplies no factual support or evidence of causation.';
 
+function audienceForModel(context: OriginalEditorialContext) {
+  const study = context.audienceLearning;
+  if (study?.version !== 'owner-outcomes-1') return;
+  const ownerExampleIndex = context.exampleRefs.findIndex(e => e.id === study.ownerExampleId);
+  if (ownerExampleIndex < 0 || !context.voiceExamples[ownerExampleIndex]) return;
+  const summarize = (r: typeof study.owner) => ({ posts: r.posts, medianImpressions: r.medianImpressions,
+    medianClicksPer1000: +r.medianClicksPer1000.toFixed(2), medianLikesPer1000: +r.medianLikesPer1000.toFixed(2) });
+  return { version: study.version, ownerExampleIndex, owner: summarize(study.owner), generated: summarize(study.generated),
+    ...(study.conditionalOpenings ? { conditionalOpenings: {
+      ifWhenOnce: summarize(study.conditionalOpenings.conditional), other: summarize(study.conditionalOpenings.other),
+    } } : {}) };
+}
+
 /** Keep audit metadata in storage. Each semantic model input appears once. */
 export function originalModelContext(context: OriginalEditorialContext, options: { fullRepetition?: boolean } = {}) {
+  const audienceLearning = audienceForModel(context);
   const breakoutExampleIndices = context.exampleRefs
     .map((ref, index) => ref.selectionReason === 'breakout' ? index : -1)
     .filter(index => index >= 0);
@@ -96,6 +111,7 @@ export function originalModelContext(context: OriginalEditorialContext, options:
     supportedFacts: context.supportedFacts, unresolvedClaims: context.unresolvedClaims,
     previousPremises: context.previousPremises, voiceExamples: context.voiceExamples,
     ...(breakoutExampleIndices.length ? { breakoutExampleIndices } : {}),
+    ...(audienceLearning ? { audienceLearning } : {}),
     ...(context.priorWinningPostId ? { priorWinningPostId: context.priorWinningPostId,
       returnGuidance: 'Revisit the named eligible comparator. Carry its central judgment forward with a fresh angle, opening or consequence. Never reuse its wording. Any new factual claim needs current evidence.' } : {}),
     ...(context.styleMode === 'shitpoast' ? { styleMode: 'shitpoast', postureContract: 'High voltage: one or two punchy lowercase beats, sharper humor aimed at the idea. No slurs, targeted harassment, fabrication or unsupported claims. Owner restrictions bind.' } : {}),
@@ -157,7 +173,8 @@ export function buildOriginalIdeationPrompt(subjects: OriginalIdeationSubject[])
     ? ' ' + GROUNDED_IDEA_INSTRUCTIONS + (subjects.every(s => s.context.premiseJudgePolicy === 'owner-briefs-1') ? ' ' + CONSEQUENCE_GUIDANCE : '') : '';
   const agiInstruction = subjects.some(subject => subject.context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION)
     ? ' ' + SECOND_ORDER_AGI_IDEATION : '';
-  const spreadInstruction = subjects.some(subject => subject.context.spreadEvidence?.length) ? ' ' + SPREAD_EVIDENCE_INSTRUCTIONS : '';
+  const spreadInstruction = (subjects.some(subject => subject.context.spreadEvidence?.length) ? ' ' + SPREAD_EVIDENCE_INSTRUCTIONS : '')
+    + (subjects.some(s => audienceForModel(s.context)) ? AUDIENCE_IDEATION : '');
   return {
     system: `${SHARED_INSTRUCTIONS}${subjects.some(subject => subject.context.repetitionHistory) ? ` ${REPETITION_INSTRUCTIONS}` : ''}${voiceInstruction ? ` ${voiceInstruction}` : ''}${takeInstruction}${agiInstruction}${spreadInstruction}
 Merge sharedContext into each subject context; append subject ownerRestrictions to shared rules. Propose three distinct thoughts per briefId. Choose only permittedModes; contentMode is a default. publicMove is one specific judgment, question or consequence; differ in thought, not wording. Rank author fit, substance, interest and originality together; rankScore allocates writing, never publication approval. Keep supportingReasoning private, short or null. Return only required JSON. ${ORIGINAL_PROMPT_VERSION}.`,
@@ -182,7 +199,8 @@ export function buildOriginalWritingPrompt(input: {
   schema.properties.drafts.items.properties.content.maxLength = maxCharacters;
   const voiceInstruction = authoredVoiceInstruction(context);
   const grounded = context.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
-  const agiInstruction = context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_WRITING : '';
+  const agiInstruction = (context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_WRITING : '')
+    + (audienceForModel(context) ? AUDIENCE_WRITING : '');
   // The persisted candidate includes scoring and planning notes. The new writer
   // receives only the approved thought and its evidentiary boundary.
   const selectedThought: OriginalSelectedThought = grounded ? {

@@ -28,6 +28,19 @@ function fixture() {
 }
 
 describe('production authored voice selection', () => {
+  it('can promote a measured owner example without admitting held-out or mismatched copy', () => {
+    const f = fixture();
+    const initial = selectOriginalProductionVoiceExamples(f);
+    const outside = f.references.find(r => !initial.some(e => e.id === r.xTweetId))!;
+    const prefer = (text: string) => selectOriginalProductionVoiceExamples({
+      ...f, audienceWinners: new Map([[outside.xTweetId, text]]),
+    });
+    expect(prefer(outside.content)).toContainEqual(expect.objectContaining({ id: outside.xTweetId }));
+    expect(prefer('unrelated copy')).toEqual(initial);
+    outside.experimentHoldout = true;
+    expect(prefer(outside.content).map(e => e.id)).not.toContain(outside.xTweetId);
+  });
+
   it('admits complete attested external prose with no generated, copied or evaluation lineage', () => {
     const f = fixture();
     const original = { ...f.references[0], isTextComplete: true, voiceCorpusDispositions: [], topic: 'general', format: 'unknown' };

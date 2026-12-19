@@ -20,6 +20,7 @@ import { saveEditorialSteering, getEditorialSteering } from '@/lib/editorial-ste
 import * as comparisonStore from '@/lib/editorial-comparison';
 import * as steeringStore from '@/lib/editorial-steering';
 import * as storageStore from '@/lib/kv-storage';
+import * as owner from '@/lib/owner-authorship';
 import * as generation from '@/lib/generation-v2';
 import { compactOriginalRepetitionContext } from '@/lib/original-repetition';
 import * as editorialContextStore from '@/lib/original-editorial-context';
@@ -232,6 +233,54 @@ describe('production original adapter', () => {
       const [subject] = input.jobSession!.job.checkpoints.subjects_ready as any[];
       expect(subject.editorialContext.spreadEvidence[0].id).toMatch(/^spread-comparison:/);
     } finally { tweetRead.mockRestore(); history.mockRestore(); }
+  });
+
+  it('freezes audience evidence on the scheduled path and tags the selected writing without buying a second decision', async () => {
+    const input = await setup('13');
+    const now = input.jobSession!.job.createdAt;
+    const history = Array.from({ length: 15 }, (_, i) => ({
+      agentId: '13', xTweetId: String(10000 + i), tweetId: i < 5 ? '' : 'draft-' + i,
+      source: i < 5 ? 'timeline' : 'autopilot', postedAt: new Date(now - 86_400_000 * 4).toISOString(),
+      checkedAt: new Date(now - 86_400_000 * 4 + 66_000_000).toISOString(),
+      topic: 'health', content: i < 5 ? 'My morning workout ends on floor ' + i + ' of the parking garage.'
+        : 'A tradeoff between lettuce delivery and a long bus ride ' + i,
+      format: 'short', hasMedia: false, isTextComplete: true,
+      likes: i < 5 ? 50 : 8, impressions: i < 5 ? 3000 : 1600, profileClicks: i < 5 ? 31 : 4,
+      replies: 1, retweets: 1, engagementRate: 1, wasViral: false,
+      authorshipProvenance: i < 5 ? 'attested_owner_external' : 'known_clawfable_generated',
+    } as TweetPerformance));
+    const spies = [
+      vi.spyOn(storageStore, 'getTweets').mockResolvedValue(history.slice(5).map(r => ({
+        ...r, id: r.tweetId, status: 'posted', type: 'original', contentProvenance: 'generated_v2',
+      } as any))),
+      vi.spyOn(storageStore, 'getPerformanceHistory').mockResolvedValue(history),
+      vi.spyOn(owner, 'getOwnerAuthorshipAttestation').mockResolvedValue({ id: 'auth', agentId: '13',
+        scope: 'posts_published_outside_clawfable', statement: 'Mine', recordedAt: history[0].postedAt, source: 'explicit_owner_statement' }),
+      vi.spyOn(storageStore, 'getVoiceCorpusSnapshot').mockResolvedValue({ agentId: '13', active: true,
+        snapshotId: 'writing-study', entries: history.slice(0, 5).map(r => ({
+          ...r, provenance: r.authorshipProvenance, dictionAuthorshipAttestationId: 'auth', dispositions: ['diction_anchor'],
+        })) } as any),
+    ];
+    try {
+      const [winner] = await generateOriginalProduction(input);
+      expect(winner.promptVariant).toBe('owner-outcomes-1');
+      expect(winner.qualityPolicyVersion).toBe(ORIGINAL_EDITORIAL_POLICY_VERSION);
+      expect(winner.assessmentReceipt?.editorialDecision?.threshold).toBe(.75);
+      const [subject] = input.jobSession!.job.checkpoints.subjects_ready as any[];
+      const study = subject.editorialContext.audienceLearning;
+      expect(study.evidenceIds).toHaveLength(15);
+      const [ideate, write, judge] = harness.generate.mock.calls.map(([request]) => JSON.parse(request.prompt));
+      expect(write.context.audienceLearning).toEqual(ideate.sharedContext.audienceLearning);
+      expect(judge.originalEditorialContext.audienceLearning).toEqual(write.context.audienceLearning);
+      expect(write.context.voiceExamples[write.context.audienceLearning.ownerExampleIndex])
+        .toBe(history.find(r => r.xTweetId === study.ownerExampleId)?.content);
+      history.splice(0);
+      expect((await generateOriginalProduction(input))[0].promptVariant).toBe('owner-outcomes-1');
+      expect(harness.generate).toHaveBeenCalledTimes(3);
+    } finally {
+      spies.forEach(s => s.mockRestore());
+      await mutateAiOperationalState('13', 'generation-job', () => ({ value: null, result: undefined }));
+    }
   });
 
   it('records unavailable optional topic learning and keeps the three-stage worker running', async () => {

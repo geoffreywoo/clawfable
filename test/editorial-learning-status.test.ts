@@ -21,6 +21,18 @@ const project = (overrides = {}) => buildEditorialLearningStatus({ agentId: 'age
   jobs: [], steering: [], tweets: [], performance: [], now, ...overrides } as any);
 
 describe('editorial learning evidence projection', () => {
+  it('reports the frozen learning evidence for the relevant subject without exposing the text', () => {
+    const row = subject('coached');
+    const report = project({ jobs: [job(undefined, { subjects_ready: [{ ...row, editorialContext: {
+      ...row.editorialContext, audienceLearning: { version: 'owner-outcomes-1', ownerExampleId: '101',
+        evidenceIds: ['101', '102'], owner: { posts: 6 }, generated: { posts: 22 }, content: 'private writing' },
+    } }, subject('control')] })] });
+    expect(report.jobs[0].subjects[0].audienceLearning).toMatchObject({ ownerExampleId: '101',
+      evidenceIds: ['101', '102'], ownerPosts: 6, generatedPosts: 22 });
+    expect(report.jobs[0].subjects[1]).not.toHaveProperty('audienceLearning');
+    expect(JSON.stringify(report)).not.toContain('private writing');
+  });
+
   it('reports each subject rather than treating union inclusion as full application', () => {
     const report = project({ steering: [direction('s-a'), direction('s-b', 'consumed')], jobs: [job(undefined, {
       editorial_steering: [{ id: 's-a' }, { id: 's-b' }],
