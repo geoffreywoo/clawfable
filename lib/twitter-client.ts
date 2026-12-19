@@ -143,7 +143,7 @@ export async function fetchTweetById(
   const client = createClient(keys);
   try {
     const result = await client.v2.singleTweet(tweetId, {
-      'tweet.fields': ['created_at', 'author_id', 'public_metrics', 'referenced_tweets', 'conversation_id'],
+      'tweet.fields': ['created_at', 'author_id', 'public_metrics', 'referenced_tweets', 'conversation_id', 'note_tweet'] as any,
       expansions: ['author_id'],
       'user.fields': ['username'],
     });
@@ -153,9 +153,12 @@ export async function fetchTweetById(
     const author = includes?.users?.[0];
     const refs = (tweet as any).referenced_tweets as Array<{ type: string; id: string }> | undefined;
     const repliedTo = refs?.find((r) => r.type === 'replied_to');
+    // X can return only a preview in text. Dispatch reconciliation requires
+    // the exact original, including whitespace, without timeline normalization.
+    const fullText = (tweet as { note_tweet?: { text?: string } }).note_tweet?.text;
     return {
       id: tweet.id,
-      text: tweet.text,
+      text: typeof fullText === 'string' && fullText.length ? fullText : tweet.text,
       authorId: tweet.author_id || '',
       authorUsername: author?.username || '',
       likes: tweet.public_metrics?.like_count ?? 0,

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   me: vi.fn(),
+  singleTweet: vi.fn(),
   tweet: vi.fn(),
   userLikedTweets: vi.fn(),
   userTimeline: vi.fn(),
@@ -12,6 +13,7 @@ vi.mock('twitter-api-v2', () => ({
   default: class TwitterApiMock {
     v2 = {
       me: mocks.me,
+      singleTweet: mocks.singleTweet,
       userLikedTweets: mocks.userLikedTweets,
       userTimeline: mocks.userTimeline,
       userMentionTimeline: mocks.userMentionTimeline,
@@ -29,7 +31,7 @@ vi.mock('twitter-api-v2', () => ({
   },
 }));
 
-import { decodeKeys, getDeepTimeline, getLikedTweets, getSanitizedTweetTextIssue, getUserTimeline, postTweet, replyToTweet, sanitizeTweetText } from '@/lib/twitter-client';
+import { decodeKeys, fetchTweetById, getDeepTimeline, getLikedTweets, getSanitizedTweetTextIssue, getUserTimeline, postTweet, replyToTweet, sanitizeTweetText } from '@/lib/twitter-client';
 
 const keys = {
   appKey: 'consumer-key',
@@ -74,6 +76,22 @@ beforeEach(() => {
 });
 
 describe('twitter-client', () => {
+  it('reads the entire original for exact verification when X returns a shorter preview', async () => {
+    const id = '2134089026705461530';
+    const text = 'a'.repeat(278) + '\nlast line! ';
+    mocks.singleTweet.mockResolvedValueOnce({ data: { id, author_id: 'user-1',
+      text: 'a'.repeat(276) + '…', note_tweet: { text } }, includes: { users: [{ username: 'debugbot' }] } });
+    expect(await fetchTweetById(keys, id)).toMatchObject({ id, text, authorId: 'user-1', authorUsername: 'debugbot', inReplyToId: null });
+    expect(mocks.singleTweet).toHaveBeenCalledWith(id, expect.objectContaining({
+      'tweet.fields': expect.arrayContaining(['author_id', 'note_tweet', 'referenced_tweets']),
+    }));
+  });
+
+  it('keeps short text and reply identity intact when no long text is present', async () => {
+    mocks.singleTweet.mockResolvedValueOnce({ data: { id: '123', text: 'short', author_id: 'user-1',
+      referenced_tweets: [{ type: 'replied_to', id: '122' }] } });
+    expect(await fetchTweetById(keys, '123')).toMatchObject({ text: 'short', authorId: 'user-1', inReplyToId: '122' });
+  });
 
   it('trims trailing newlines from decoded key material', () => {
     const decoded = decodeKeys({
