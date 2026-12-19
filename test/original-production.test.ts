@@ -6,7 +6,7 @@ import { mutateAiOperationalState } from '@/lib/kv-storage';
 import type { IdeaCandidate, DraftCandidate } from '@/lib/types';
 import type { RankedPublishingCandidate } from '@/lib/publishing-candidate';
 import { runOriginalModelStage } from '@/lib/original-model-stage';
-import type { GenerateTextResult } from '@/lib/ai';
+import { ProviderAttemptsExhaustedError, type GenerateTextResult } from '@/lib/ai';
 
 type Subject = { id: string; valid: boolean };
 type Draft = { draft: DraftCandidate; context: string };
@@ -396,6 +396,118 @@ describe('single-path original production', () => {
     expect(args.session.job.checkpoints.ideas_ready).toBeUndefined();
     expect(Object.entries(args.session.job.checkpoints).some(([key, value]) => key.startsWith('call:idea_generation:')
       && (value as { result?: GenerateTextResult }).result?.text === 'malformed paid JSON')).toBe(true);
+  });
+});
+
+describe('durable writer and blind review exhaustion', () => {
+  it.each(['copy_judgment_invalid_assessment', 'copy_judgment_schema_rejected', 'provider_attempts_exhausted'])(
+    'keeps a separately approved first draft when the independent challenger gets %s', async reason => {
+      const { session, deps } = await setup();
+      deps.ideate.mockResolvedValue([idea('first'), idea('challenger'), idea('reserve')]);
+      deps.assess.mockImplementationOnce(async drafts => qualify(drafts)).mockRejectedValueOnce(new Error(reason));
+      const result = await runOriginalProduction({ session, deps: { ...deps, selectTournamentWinner: rows => rows[0] } });
+      expect(result.selected.map(row => row.ideaId)).toEqual(['first']);
+      expect(session.job.checkpoints).toMatchObject({ exhaustedIdeaIds: ['challenger'], reserveIdeas: ['reserve'],
+        selectedIdeas: ['first'], 'tournament_skip:first': reason });
+    });
+
+  async function tournament(distinct = true) {
+    const { session, deps } = await setup(undefined, { durableGeneration: true });
+    deps.ideate.mockResolvedValue([idea('first'), idea('challenger'), idea('reserve')]);
+    const writers = vi.fn(async (selected: IdeaCandidate, _subjects: Subject[], slot = 0) => {
+      const row = draft(selected.id);
+      if (slot === 1) {
+        row.draft.id += '-second';
+        row.draft.generationProvider = 'anthropic';
+      }
+      return [row];
+    });
+    const blind = vi.fn(async (drafts: Draft[]) => qualify(drafts));
+    const run = (active = session) => runOriginalProduction({ session: active, deps: {
+      ...deps, write: writers, assessBlindTournament: blind, hasBlindThirdPartyCritic: distinct,
+      tournamentWriters: [{ provider: 'openai', model: 'gpt-6-astra' }, { provider: 'anthropic', model: 'claude-fable-5' }],
+      selectTournamentWinner: rows => rows[0],
+    } });
+    const exhaust = async (stage: 'tweet_writing' | 'copy_judgment'): Promise<never> => {
+      // The production model wrapper records the active stage before dispatch.
+      await session.write(job => ({ ...job, stage }));
+      throw new ProviderAttemptsExhaustedError();
+    };
+    const resume = async () => {
+      await session.finish([], 'provider_attempts_exhausted');
+      const saved = (await getGenerationJob(session.agentId))!;
+      expect(saved).toMatchObject({ status: 'deferred', blocker: 'reserve_ready', owner: null, leaseUntil: 0 });
+      expect(saved.result).toBeUndefined();
+      expect(await claimGenerationJob(session.agentId, {}, 'policy', saved.nextAttemptAt - 1)).toBeNull();
+      const next = (await claimGenerationJob(session.agentId, {}, 'policy', saved.nextAttemptAt))!;
+      expect(next.id).toBe(saved.id);
+      return new GenerationJobSession(session.agentId, next);
+    };
+    return { session, deps, writers, blind, run, exhaust, resume };
+  }
+
+  it('retires both entrants on an exhausted joint review and uses the reserve on the next lease', async () => {
+    const { writers, blind, deps, run, exhaust, resume } = await tournament();
+    blind.mockImplementationOnce(() => exhaust('copy_judgment'));
+    await expect(run()).rejects.toThrow(ProviderAttemptsExhaustedError);
+    expect(writers.mock.calls.map(([row]) => row.id)).toEqual(['first', 'challenger']);
+    const next = await resume();
+    expect(next.job.checkpoints).toMatchObject({
+      attemptedIdeas: ['first', 'challenger'], exhaustedIdeaIds: ['first', 'challenger'], reserveIdeas: ['reserve'],
+      'drafts_ready:first': [{ draft: { status: 'pending_assessment' } }],
+      'drafts_ready:challenger': [{ draft: { status: 'pending_assessment' } }],
+    });
+    expect(next.job.checkpoints['assessed:first']).toBeUndefined();
+    expect((await run(next)).selected.map(row => row.ideaId)).toEqual(['reserve']);
+    expect(deps.ideate).toHaveBeenCalledTimes(1);
+    expect(writers.mock.calls.slice(2).map(([row]) => row.id)).toEqual(['reserve', 'reserve']);
+    expect(blind).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the untried challenger eligible after the first writer exhausts its request', async () => {
+    const { writers, blind, run, exhaust, resume } = await tournament();
+    writers.mockImplementationOnce(() => exhaust('tweet_writing'));
+    await expect(run()).rejects.toThrow(ProviderAttemptsExhaustedError);
+    expect(writers).toHaveBeenCalledTimes(1);
+    expect(blind).not.toHaveBeenCalled();
+    const next = await resume();
+    expect(next.job.checkpoints).toMatchObject({
+      attemptedIdeas: ['first'], exhaustedIdeaIds: ['first'], reserveIdeas: expect.arrayContaining(['challenger', 'reserve']),
+    });
+    expect(next.job.checkpoints.reserveIdeas).not.toContain('first');
+    expect((await run(next)).selected[0].ideaId).toBe('challenger');
+    expect(writers.mock.calls.map(([row]) => row.id)).toEqual(['first', 'challenger', 'reserve']);
+  });
+
+  it('resumes the same paid drafts when the joint review is still pending', async () => {
+    const { session, writers, blind, run } = await tournament();
+    blind.mockRejectedValueOnce(new Error('provider_pending'));
+    await expect(run()).rejects.toThrow('provider_pending');
+    await session.finish([], 'provider_pending');
+    expect(session.job).toMatchObject({ status: 'deferred', blocker: 'provider_pending',
+      checkpoints: { selectedIdeas: ['first', 'challenger'], reserveIdeas: ['reserve'] } });
+    expect(session.job.checkpoints.exhaustedIdeaIds).toBeUndefined();
+    const claimed = (await claimGenerationJob(session.agentId, {}, 'policy', session.job.nextAttemptAt))!;
+    const result = await run(new GenerationJobSession(session.agentId, claimed));
+    expect(result.selected.map(row => row.ideaId)).toEqual(['first']);
+    expect(writers).toHaveBeenCalledTimes(2);
+    expect(blind).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])('reviews the first draft when the second writer exhausts its request (distinct premise %s)', async distinct => {
+    const { session, writers, blind, run, exhaust } = await tournament(distinct);
+    writers.mockResolvedValueOnce([draft('first')]).mockImplementationOnce(() => exhaust('tweet_writing'));
+    const result = await run();
+    expect(result.selected.map(row => row.ideaId)).toEqual(['first']);
+    expect(blind).toHaveBeenCalledTimes(1);
+    expect(blind.mock.calls[0][0].map(row => row.draft.ideaId)).toEqual(['first']);
+    expect(session.job.checkpoints.selectedIdeas).toEqual(['first']);
+    expect(session.job.checkpoints.attemptedIdeas || []).toEqual(distinct ? ['challenger'] : []);
+    expect(session.job.checkpoints.exhaustedIdeaIds || []).toEqual(distinct ? ['challenger'] : []);
+    expect(session.job.checkpoints.reserveIdeas).toEqual(distinct ? ['reserve'] : ['challenger', 'reserve']);
+    expect((await run()).selected).toEqual(result.selected);
+    expect(writers).toHaveBeenCalledTimes(2);
+    expect(blind).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -986,6 +986,7 @@ export type GenerationOutcomeCode =
   | 'idea_judgment_failed'
   | 'writing_failed'
   | 'copy_judgment_failed'
+  | 'provider_attempts_exhausted'
   | 'copy_judgment_invalid_assessment'
   | 'copy_judgment_schema_rejected'
   | 'run_deadline'

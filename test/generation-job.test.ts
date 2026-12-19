@@ -212,7 +212,46 @@ describe('durable generation jobs',()=>{
   expect(await getGenerationJob(agentId)).toMatchObject({status:'failed',blocker:'queue_rejected',result:[{id:'draft-a'}]});
   expect((await getGenerationJob(agentId))!.nextAttemptAt).toBeGreaterThanOrEqual(before+30*60_000);
  });
- it.each(['copy_judgment_schema_rejected', 'copy_judgment_invalid_assessment'])(
+ it('rechecks only a proven spent legacy review once, under lease, keeping its original ledger', async () => {
+  const id = 'review-recheck-' + crypto.randomUUID();
+  const session = new GenerationJobSession(id, (await claimGenerationJob(id, { durableGeneration: true }, 'p'))!);
+  const key = 'call:copy_judgment:frozen';
+  await session.write(job => ({ ...job, stage: 'copy_judgment', failures: 10,
+   checkpoints: { selectedIdeas: ['a', 'b'], reserveIdeas: ['c'], 'tournament:a': 'b', paidRecoveryIdeaIds: ['a','b'],
+    'drafts_ready:a': [{ id:'draft-a' }], 'drafts_ready:b': [{ id:'draft-b' }], [key + ':responses']: ['exact'] } }));
+  await session.finish([], 'AI generation failed');
+  expect(session.job.nextAttemptAt).toBeGreaterThan(Date.now() + 90*60_000);
+  const common = { runId: session.job.id, task: 'copy_judgment', requestKey: key };
+  const first = { ...common, state: 'settled', reason: 'incomplete', observedUsd: .329 };
+  const second = { ...common, state: 'dispatched', reason: 'timeout', responseId: 'exact', reservedUsd: .88944,
+   reconciliationState: 'unavailable', reconciliationReason: 'response_not_found' };
+  const seed = async (override: object) => {
+   const ledger = { attempts: { first, second: { ...second, ...override } } };
+   await storageStore.mutateAiOperationalState(id, 'spend', () => ({ value:ledger, result:undefined }));
+   return structuredClone(ledger);
+  };
+  for (const override of [{ responseId: 'other' }, { requestKey: key + 'other' }, { reconciliationState: 'pending' },
+   { reconciliationReason: undefined }, { recoveredResult: {text: 'recover me'} }, { state: 'reserved' }]) {
+   await seed(override);
+   expect(await claimGenerationJob(id, {}, 'p')).toBeNull();
+  }
+  const ledger = await seed({});
+  const claimed = (await claimGenerationJob(id, {}, 'p'))!;
+  expect(claimed).toMatchObject({ id: session.job.id, status: 'running', checkpoints: {legacyReviewRechecked:true} });
+  expect(await claimGenerationJob(id, {}, 'p')).toBeNull();
+  const retry = new GenerationJobSession(id, claimed);
+  await retry.finish([], 'AI generation failed');
+  expect(await claimGenerationJob(id, {}, 'p')).toBeNull();
+  const due = (await claimGenerationJob(id, {}, 'p', retry.job.nextAttemptAt))!;
+  const active = new GenerationJobSession(id, due);
+  active.selectedOriginalIdeaId = 'a';
+  active.reviewingOriginalIdeaIds = ['a','b'];
+  await active.finish([], 'provider_attempts_exhausted');
+  expect(active.job).toMatchObject({ id: claimed.id, blocker: 'reserve_ready', failures:0, owner:null, checkpoints: {
+   exhaustedIdeaIds:['a','b'], selectedIdeas:[], reserveIdeas:['c'], paidRecoveryIdeaIds:[], [key + ':responses']:['exact'] } });
+  expect(await storageStore.getAiOperationalState(id,'spend')).toEqual(ledger);
+ });
+ it.each(['copy_judgment_schema_rejected', 'copy_judgment_invalid_assessment', 'provider_attempts_exhausted'])(
   'archives paid work and permits a new job after a bounded cooldown for %s', async outcome => {
    const agentId = 'job-recovery-' + crypto.randomUUID();
    const session = new GenerationJobSession(agentId, (await claimGenerationJob(agentId, {}, 'p'))!);

@@ -1317,6 +1317,63 @@ it('tries a budget-admitted tournament fallback before dispatch and preserves ex
   } finally { admission.mockRestore(); vi.unstubAllEnvs(); }
 });
 
+describe('durable provider exhaustion', () => {
+  async function replay() {
+    const openai = vi.fn(), anthropic = vi.fn();
+    const ai = await loadGeneratorWithAiMocks(openai, anthropic);
+    vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+    const { mutateAiOperationalState, getAiOperationalState } = await import('@/lib/kv-storage');
+    const spendContext = { agentId: 'exhausted-replay', operation: 'generation', runId: 'job', requestKey: 'judge' };
+    const options: import('@/lib/ai').GenerateTextOptions = {
+      task: 'copy_judgment', system: 'Judge.', prompt: 'Drafts.', maxTokens: 1000, spendContext,
+    };
+    const common = { ...spendContext, day: '2026-12-17', createdAt: '2026-12-17T12:00:00Z', reservedUsd: 0.5 };
+    const first = { ...common, id: 'first', provider: 'anthropic', model: 'claude-fable-5',
+      state: 'settled', reason: 'incomplete', observedUsd: 0.2 } as const;
+    const second = { ...common, id: 'second', provider: 'openai', model: 'gpt-6-astra',
+      state: 'dispatched', reason: 'timeout', observedUsd: null, reconciliationState: 'unavailable' } as const;
+    const seed = async (extra?: import('@/lib/ai-budget').AiSpendAttempt) => {
+      const ledger = { version: 'account-budget-1', day: common.day, attempts: { first, ...(extra ? { second: extra } : {}) } };
+      await mutateAiOperationalState(spendContext.agentId, 'spend', () => ({ value: ledger, result: undefined }));
+      return structuredClone(ledger);
+    };
+    return { ai, options, seed, second, openai, anthropic,
+      read: () => getAiOperationalState(spendContext.agentId, 'spend') };
+  }
+
+  it('retires the replay after an incomplete judgment and an unrecoverable timeout without releasing either commitment', async () => {
+    const { ai, options, seed, second, openai, anthropic, read } = await replay();
+    const before = await seed({ ...second, reconciliationReason: 'response_not_found' });
+    const replayed = ai.generateText(options);
+    await expect(replayed).rejects.toBeInstanceOf(ai.ProviderAttemptsExhaustedError);
+    await expect(replayed).rejects.toMatchObject({ code: 'provider_attempts_exhausted',
+      message: 'provider_attempts_exhausted', requestedProvider: 'anthropic', fallbackAttempts: [] });
+    expect(await read()).toEqual(before);
+    expect(openai).not.toHaveBeenCalled();
+    expect(anthropic).not.toHaveBeenCalled();
+  });
+
+  it('waits for reservations and ambiguous receipts to reconcile before retiring a request', async () => {
+    const { ai, options, seed, second, openai, anthropic } = await replay();
+    for (const attempt of [second, { ...second, reconciliationState: 'pending' }, { ...second, state: 'reserved' as const }]) {
+      await seed(attempt);
+      await expect(ai.generateText(options)).rejects.toThrow('provider_pending');
+    }
+    expect(openai).not.toHaveBeenCalled();
+    expect(anthropic).not.toHaveBeenCalled();
+  });
+
+  it('honors judge exclusions below the paid cap and keeps a fresh fallback failure retryable', async () => {
+    const { ai, options, seed, openai, anthropic } = await replay();
+    await seed();
+    await expect(ai.generateText({ ...options, excludeProviders: ['openai'] })).rejects.toBeInstanceOf(ai.ProviderAttemptsExhaustedError);
+    openai.mockRejectedValueOnce(new Error('temporary failure'));
+    await expect(ai.generateText(options)).rejects.toThrow('temporary failure');
+    expect(openai).toHaveBeenCalledOnce();
+    expect(anthropic).not.toHaveBeenCalled();
+  });
+});
+
 describe('Google Gemini 4 Carbon third tournament arm', () => {
   const grammarError = 'The specified schema produces a constraint that has too many states for serving.';
   const rejectSchema = (message = grammarError, status = 400) => new Response(JSON.stringify({

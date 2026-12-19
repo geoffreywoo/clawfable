@@ -604,7 +604,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
     trace.outcomeCode = error instanceof EditorialContextError
       ? error.code
       : ['payment_required', 'voice_not_ready', 'budget_exhausted', 'budget_unavailable', 'run_deadline', 'malformed_output',
-        'copy_judgment_failed', 'copy_judgment_invalid_assessment', 'copy_judgment_schema_rejected'].includes(reason)
+        'provider_attempts_exhausted', 'copy_judgment_failed', 'copy_judgment_invalid_assessment', 'copy_judgment_schema_rejected'].includes(reason)
         ? reason as GenerationRunTrace['outcomeCode']
         : 'provider_failure';
     await record(); throw error;

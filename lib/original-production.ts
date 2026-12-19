@@ -1,6 +1,6 @@
 import type { AiModelTarget } from './ai';
 import { AiBudgetError } from './ai-budget';
-import { GenerationJobSession, queuedOriginalSiblingIds } from './generation-job';
+import { GenerationJobSession, isTerminalOriginalRequest, queuedOriginalSiblingIds } from './generation-job';
 import { normalizeCandidateDisposition } from './candidate-disposition';
 import { EXPIRED_ORIGINAL_RECEIPT_MESSAGE } from './source-validity';
 import type { IdeaCandidate, DraftCandidate } from './types';
@@ -50,6 +50,7 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
   deps: OriginalProductionDependencies<Subject, Draft>;
 }): Promise<OriginalProductionResult<Subject, Draft>> {
   session.selectedOriginalIdeaId = undefined;
+  session.reviewingOriginalIdeaIds = undefined;
   const subjects = await session.checkpoint('subjects_ready', deps.loadSubjects);
   const result = (outcome: OriginalProductionResult<Subject, Draft>['outcome'],
     ideas: IdeaCandidate[] = [], drafts: Draft[] = [], selected: RankedPublishingCandidate[] = []) => (
@@ -62,6 +63,7 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
     return deps.ideate(subjects);
   })).map(normalizeCandidateDisposition);
   const attempted = new Set(session.job.checkpoints.attemptedIdeas as string[] || []);
+  const exhausted = new Set(session.job.checkpoints.exhaustedIdeaIds as string[] || []);
   const queued = new Set(session.job.checkpoints.queuedIdeas as string[] || []);
   // Rederive on resume too: older jobs retained siblings in ideas_ready even
   // after acknowledging their winner. A rejected or expired idea holds no slot.
@@ -77,7 +79,7 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
     return recovery.has(id) && !queued.has(id) && Array.isArray(drafts) && drafts.length > 0
       && (!assessment || !!assessment.selected?.length);
   };
-  const available = ideas.filter(idea => !queued.has(idea.id) && !siblings.has(idea.id)
+  const available = ideas.filter(idea => !queued.has(idea.id) && !siblings.has(idea.id) && !exhausted.has(idea.id)
     && (recovery.has(idea.id) ? recoverable(idea.id) : !attempted.has(idea.id))
     && ['generated', 'selected', 'reserve'].includes(idea.status));
   const previousSelection = (session.job.checkpoints.selectedIdeas as string[] || [])[0];
@@ -128,7 +130,7 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
   const writeSelection = async (ids: string[]) => session.write(job => ({ ...job, stage: 'idea_selected', checkpoints: {
     ...job.checkpoints, ideas_ready: ideas, selectedIdeas: ids,
     ...(job.checkpoints.tournamentWinnerIdea ? { tournamentWinnerIdea: null } : {}),
-    reserveIdeas: available.filter(idea => !ids.includes(idea.id)).map(idea => idea.id),
+    reserveIdeas: available.filter(idea => !ids.includes(idea.id) && !exhausted.has(idea.id)).map(idea => idea.id),
   } }));
   await writeSelection(entrants.map(row => row.id));
   session.selectedOriginalIdeaId = selectedIdea.id;
@@ -136,8 +138,23 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
 
   const isRetirableChallengerError = (error: unknown) => (
     (error instanceof AiBudgetError && error.code === 'budget_exhausted')
-    || (error instanceof Error && ['subject_expired', 'stale_evidence', 'malformed_output', EXPIRED_ORIGINAL_RECEIPT_MESSAGE].includes(error.message))
+    || (error instanceof Error && (isTerminalOriginalRequest(error.message)
+      || ['subject_expired', 'stale_evidence', 'malformed_output', EXPIRED_ORIGINAL_RECEIPT_MESSAGE].includes(error.message)))
   );
+  // A spent second writer must neither discard the first draft nor come back
+  // as an unused reserve. Two writers can also share one surviving premise.
+  const retireExhaustedChallenger = async (skipKey: string, reason: string) => {
+    if (challenger && !samePremise) exhausted.add(challenger.id);
+    await session.write(job => {
+      const prior = job.checkpoints;
+      return { ...job, checkpoints: {
+        ...prior, [skipKey]: reason, selectedIdeas: [selectedIdea.id],
+        exhaustedIdeaIds: [...exhausted],
+        attemptedIdeas: [...new Set([...(prior.attemptedIdeas as string[] || []), ...exhausted])],
+        reserveIdeas: (prior.reserveIdeas as string[] || []).filter(id => !exhausted.has(id)),
+      } };
+    });
+  };
 
   let drafts: Draft[] = [];
   let approved: RankedPublishingCandidate[] = [];
@@ -230,7 +247,8 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
       } catch (error) {
         if (!isRetirableChallengerError(error)) throw error;
         const message = error instanceof Error ? error.message : String(error);
-        await retireChallengerSelection(message, isExpiredReason(message));
+        if (isTerminalOriginalRequest(message)) await retireExhaustedChallenger(skipKey, message);
+        else await retireChallengerSelection(message, isExpiredReason(message));
       }
     }
 
@@ -267,7 +285,9 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
           status: artifact.draft.status === 'pending_assessment' ? 'generated' as const : artifact.draft.status,
         },
       }));
+      session.reviewingOriginalIdeaIds = activeEntrants.map(row => row.id);
       const selected = await deps.assessBlindTournament!(evaluating, activeEntrants, subjects);
+      session.reviewingOriginalIdeaIds = undefined;
       const completed = [...evaluating.map(pendingDraft), ...retiredSlot1];
       if (!selected.length && completed.some(row => row.draft.status === 'pending_assessment')) throw new Error('copy_judgment_failed');
       return {
@@ -317,7 +337,9 @@ export async function runOriginalProduction<Subject, Draft extends OriginalDraft
           drafts.push(...second.drafts); approved.push(...second.selected);
         } catch (error) {
           if (!isRetirableChallengerError(error)) throw error;
-          await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, [skipKey]: error instanceof Error ? error.message : String(error) } }));
+          const message = error instanceof Error ? error.message : String(error);
+          if (isTerminalOriginalRequest(message)) await retireExhaustedChallenger(skipKey, message);
+          else await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, [skipKey]: message } }));
         }
       }
       if (session.job.checkpoints[skipKey]) await writeSelection([selectedIdea.id]);

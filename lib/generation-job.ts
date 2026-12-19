@@ -12,6 +12,10 @@ export const GENERATION_JOB_NAMESPACE = 'generation-job';
 // A deterministic rejection after the bounded recovery, or paid invalid
 // assessment, cannot improve on replay. Preserve it in the job archive.
 const terminalCopyErrors = new Set(['copy_judgment_schema_rejected', 'copy_judgment_invalid_assessment']);
+const PROVIDER_ATTEMPTS_EXHAUSTED = 'provider_attempts_exhausted';
+export function isTerminalOriginalRequest(reason: string) {
+  return reason === PROVIDER_ATTEMPTS_EXHAUSTED || terminalCopyErrors.has(reason);
+}
 export interface GenerationJob {
   experimentHoldout?: boolean;
   version: string;
@@ -45,6 +49,30 @@ async function archiveGenerationJob(agentId:string, job:GenerationJob):Promise<v
 export function jobFingerprint(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
+
+// Older workers gave a spent review the same long backoff as an outage.
+// Allow one scheduled recheck of an unambiguous frozen request. The normal
+// model stage still resolves the exact request key, reconciliation and budget.
+async function needsLegacyReviewRecheck(agentId: string, job: GenerationJob | null, policy: string, now: number) {
+  if (!job || job.policy !== policy || job.status !== 'deferred' || job.owner || job.leaseUntil > now
+    || job.expiresAt <= now || job.nextAttemptAt <= now || job.failures < 2
+    || job.blocker !== 'AI generation failed' || job.stage !== 'copy_judgment'
+    || job.checkpoints.legacyReviewRechecked || !(job.input as { durableGeneration?: boolean })?.durableGeneration) return false;
+  const selected = job.checkpoints.selectedIdeas as string[] | undefined;
+  if (!selected?.length || selected.some(id => !Array.isArray(job.checkpoints[`drafts_ready:${id}`])
+    || job.checkpoints[`assessed:${id}`])) return false;
+  const ledger = await getAiOperationalState<AiSpendLedger>(agentId, 'spend');
+  const reviews = Object.values(ledger?.attempts || {}).filter(a => a.runId === job.id && a.task === 'copy_judgment'
+    && a.state !== 'released');
+  const key = reviews[0]?.requestKey;
+  if (reviews.length !== 2 || !key?.startsWith('call:copy_judgment:') || job.checkpoints[key]
+    || reviews.some(a => a.requestKey !== key || a.recoveredResult)) return false;
+  const responses = job.checkpoints[`${key}:responses`];
+  return reviews.some(a => a.state === 'settled' && a.reason === 'incomplete')
+    && reviews.some(a => a.state === 'dispatched' && a.reconciliationState === 'unavailable'
+      && a.reconciliationReason === 'response_not_found' && a.responseId
+      && Array.isArray(responses) && responses.includes(a.responseId));
+}
 export async function claimGenerationJob(agentId: string, input: unknown, policy: string, now = Date.now(), compatiblePolicy?: (job:GenerationJob)=>boolean,
   projectInput?: (input: unknown) => unknown): Promise<GenerationJob | null> {
   const owner = randomUUID();
@@ -52,14 +80,16 @@ export async function claimGenerationJob(agentId: string, input: unknown, policy
   // Archive before replacing the active pointer. A crash or newer worker
   // cannot erase paid artifacts merely because the old job became terminal.
   if (previous) await archiveGenerationJob(agentId,previous);
+  const recheck = await needsLegacyReviewRecheck(agentId, previous, policy, now);
   return mutateAiOperationalState<GenerationJob, GenerationJob | null>(agentId, GENERATION_JOB_NAMESPACE, current => {
     if (current && current.leaseUntil > now && current.owner) return {value: current, result: null, skip: true};
     // A policy change or expired subject cannot reset today's account allowance.
     if (current?.blocker === 'budget_daily_exhausted' && current.nextAttemptAt > now) return {value: current, result: null, skip: true};
-    const batchCooldown = current?.status === 'failed' && (terminalCopyErrors.has(current.blocker || '') || ['quality_empty','no_qualified_context','budget_job_exhausted','queue_rejected'].includes(current.blocker || ''));
+    const batchCooldown = current?.status === 'failed' && (isTerminalOriginalRequest(current.blocker || '') || ['quality_empty','no_qualified_context','budget_job_exhausted','queue_rejected'].includes(current.blocker || ''));
     const expiredBatchCooldown = current?.status === 'failed' && (current.checkpoints.expiredIdeaIds as string[] | undefined)?.length
       && ['subject_expired', 'stale_evidence'].includes(current.blocker || '');
-    if (current && current.nextAttemptAt > now && current.policy === policy && (current.expiresAt > now || batchCooldown || expiredBatchCooldown)) return {value: current, result: null, skip: true};
+    const sameReview = recheck && current?.id === previous?.id && current?.revision === previous?.revision;
+    if (current && !sameReview && current.nextAttemptAt > now && current.policy === policy && (current.expiresAt > now || batchCooldown || expiredBatchCooldown)) return {value: current, result: null, skip: true};
     const hasReserve = current?.status === 'queued' && (current.checkpoints.reserveIdeas as string[] || []).length > 0;
     const reusable = current && (current.policy === policy || compatiblePolicy?.(current)) && current.expiresAt > now && (hasReserve || !['queued','failed'].includes(current.status));
     if (!reusable && current && (current.id !== previous?.id || (current.revision || 0) !== (previous?.revision || 0))) return {value:current,result:null,skip:true};
@@ -68,6 +98,7 @@ export async function claimGenerationJob(agentId: string, input: unknown, policy
       createdAt: now, expiresAt: now + 24*3600_000, owner, leaseUntil: now + 300_000,
       stage: 'subject_ready', status: 'running', blocker: null, nextAttemptAt: 0, failures: 0, checkpoints: {},
     };
+    if (sameReview) value.checkpoints = { ...value.checkpoints, legacyReviewRechecked: true };
     if (reusable && current.policy !== policy) {
       // Re-run deterministic normalization and assessment under the current
       // policy. Preserve raw paid response checkpoints: identical stage
@@ -129,6 +160,8 @@ export class GenerationJobSession {
   deferred = false;
   // Only this lease can attribute an expiry to the idea it actually selected.
   selectedOriginalIdeaId?: string;
+  // A joint assessment spends a single request on every participating idea.
+  reviewingOriginalIdeaIds?: string[];
   constructor(readonly agentId: string, public job: GenerationJob) {}
   async checkpoint<T>(key: string, compute: () => Promise<T>): Promise<T> {
     if (Object.prototype.hasOwnProperty.call(this.job.checkpoints, key)) return structuredClone(this.job.checkpoints[key]) as T;
@@ -143,21 +176,28 @@ export class GenerationJobSession {
   }
   /** Retain completed sibling results from older batches while retiring only obsolete selections. */
   async finishExpiredOriginalIdeas(expiredIds: string[], outcome: string, retained: Array<{ ideaId?: string | null }> = []) {
+    return this.finishUnavailableOriginalIdeas(expiredIds, outcome, retained, 'expiredIdeaIds');
+  }
+  private async finishUnavailableOriginalIdeas(unavailableIds: string[], outcome: string, retained: Array<{ ideaId?: string | null }>,
+    reasonKey: 'exhaustedIdeaIds' | 'expiredIdeaIds') {
     const now = Date.now();
     await this.write(current => {
       const prior = current.checkpoints;
       const survivingIds = [...new Set(retained.flatMap(item => item.ideaId ? [item.ideaId] : []))];
-      const consumed = expiredIds.filter(id => !survivingIds.includes(id));
+      const consumed = unavailableIds.filter(id => !survivingIds.includes(id));
       const attemptedIdeas = [...new Set([...(prior.attemptedIdeas as string[] || []), ...consumed])];
-      const expiredIdeaIds = [...new Set([...(prior.expiredIdeaIds as string[] || []), ...consumed])];
-      const recoverable = (prior.paidRecoveryIdeaIds as string[] || []).filter(id => !expiredIdeaIds.includes(id));
+      const retired = [...new Set([...(prior[reasonKey] as string[] || []), ...consumed])];
+      const excluded = new Set([...retired, ...(prior.expiredIdeaIds as string[] || []), ...(prior.exhaustedIdeaIds as string[] || [])]);
+      const recoverable = (prior.paidRecoveryIdeaIds as string[] || []).filter(id => !excluded.has(id));
       const queued = new Set(prior.queuedIdeas as string[] || []);
       // A funded tournament sibling can still use its own immutable writer and assessment.
       const selection = prior.selectedIdeas as string[] || [];
       const siblingIds = selection.some(id => Object.prototype.hasOwnProperty.call(prior, `tournament:${id}`)) ? selection : [];
-      const reserveIdeas = [...new Set([...(prior.reserveIdeas as string[] || []), ...siblingIds])].filter(id => !expiredIdeaIds.includes(id)
+      const remaining = reasonKey === 'exhaustedIdeaIds' && !consumed.length ? [] : [...(prior.reserveIdeas as string[] || []), ...siblingIds];
+      const reserveIdeas = [...new Set(remaining)].filter(id => !excluded.has(id)
         && !survivingIds.includes(id) && !queued.has(id) && (!attemptedIdeas.includes(id) || recoverable.includes(id)));
-      const checkpoints = { ...prior, attemptedIdeas, expiredIdeaIds, reserveIdeas,
+      const checkpoints = { ...prior, attemptedIdeas, [reasonKey]: retired, reserveIdeas,
+        ...(reasonKey === 'exhaustedIdeaIds' ? { selectedIdeas: [], tournamentWinnerIdea: null } : {}),
         ...(siblingIds.length ? { tournamentWinnerIdea: retained[0]?.ideaId ?? null } : {}),
         ...(prior.paidRecoveryIdeaIds ? { paidRecoveryIdeaIds: recoverable } : {}) };
       if (retained.length) return { ...current, status: 'assessed', result: retained, blocker: null, nextAttemptAt: 0,
@@ -167,6 +207,7 @@ export class GenerationJobSession {
       const resume = fundedSibling ? { ...checkpoints, selectedIdeas: [fundedSibling],
         [`tournament:${fundedSibling}`]: prior[`tournament:${fundedSibling}`] ?? null } : checkpoints;
       return { ...current, owner: null, leaseUntil: 0, result: undefined, checkpoints: resume,
+        failures: reserveIdeas.length ? 0 : current.failures,
         status: reserveIdeas.length ? 'deferred' : 'failed', stage: reserveIdeas.length ? 'ideas_ready' : current.stage,
         blocker: reserveIdeas.length ? 'reserve_ready' : outcome,
         nextAttemptAt: now + (reserveIdeas.length ? 1000 : 30 * 60_000) };
@@ -175,10 +216,17 @@ export class GenerationJobSession {
   async finish(result: unknown[], outcome: string, options: { budgetScope?: AiBudgetExhaustionScope } = {}) {
     const now = Date.now();
     if (outcome === EXPIRED_ORIGINAL_RECEIPT_MESSAGE) outcome = 'subject_expired';
-    const expiredIdea = this.selectedOriginalIdeaId;
-    if (!result.length && expiredIdea && ['subject_expired', 'stale_evidence'].includes(outcome)
-      && (this.job.checkpoints.selectedIdeas as string[] | undefined)?.includes(expiredIdea)) {
-      await this.finishExpiredOriginalIdeas([expiredIdea], outcome);
+    const activeIdea = this.selectedOriginalIdeaId;
+    if (!result.length && (outcome === PROVIDER_ATTEMPTS_EXHAUSTED
+      || (this.job.stage === 'copy_judgment' && terminalCopyErrors.has(outcome) && activeIdea))) {
+      const selection = this.job.checkpoints.selectedIdeas as string[] || [];
+      const failed = this.reviewingOriginalIdeaIds || (activeIdea ? [activeIdea] : []);
+      await this.finishUnavailableOriginalIdeas(failed.filter(id => selection.includes(id)), outcome, [], 'exhaustedIdeaIds');
+      return;
+    }
+    if (!result.length && activeIdea && ['subject_expired', 'stale_evidence'].includes(outcome)
+      && (this.job.checkpoints.selectedIdeas as string[] | undefined)?.includes(activeIdea)) {
+      await this.finishExpiredOriginalIdeas([activeIdea], outcome);
       return;
     }
     const jobBudgetExhausted = outcome === 'budget_exhausted' && options.budgetScope === 'job';

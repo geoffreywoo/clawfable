@@ -25,6 +25,14 @@ function fixture(count = 1): Pick<GenerationJob, 'policy' | 'status' | 'checkpoi
 }
 
 describe('bounded paid-original recovery capture', () => {
+  it('keeps exhausted reviews excluded across a policy change while other paid drafts remain recoverable', () => {
+    const job = fixture(2);
+    job.checkpoints.exhaustedIdeaIds = ['idea-0'];
+    const recovery = captureOriginalPaidRecovery(job)!;
+    expect(recovery.excludedIdeaIds).toEqual(['idea-0']);
+    expect(recovery.entries.map(row => row.idea.id)).toEqual(['idea-1']);
+  });
+
   it('captures preflight-only failures with their exact paid IDs, text, evidence and original policy', () => {
     const job = fixture(2);
     const recovery = captureOriginalPaidRecovery(job)!;

@@ -102,6 +102,16 @@ class AiGenerationTimeoutError extends Error {
   }
 }
 
+/** Replaying this request cannot buy another eligible attempt or recover a result. */
+export class ProviderAttemptsExhaustedError extends Error {
+  readonly code = 'provider_attempts_exhausted';
+
+  constructor() {
+    super('provider_attempts_exhausted');
+    this.name = 'ProviderAttemptsExhaustedError';
+  }
+}
+
 async function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
@@ -956,7 +966,10 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
     const invalidRecovery = recovered?.reason === 'copy_judgment_invalid_assessment'
       || (copyContract && recovered?.provider === 'google' && !validGoogleCopyAssessment(recovered.recoveredResult!.text, copyContract));
     if (recovered?.recoveredResult && !invalidRecovery) return recovered.recoveredResult;
-    if (attempts.some(a=>a.state==='dispatched' && (a.reconciliationState !== 'unavailable' || !a.reconciliationReason))) throw new Error('provider_pending');
+    if (attempts.some(a => a.state === 'reserved'
+      || (a.state === 'dispatched' && (a.reconciliationState !== 'unavailable' || !a.reconciliationReason)))) {
+      throw new Error('provider_pending');
+    }
     if (invalidRecovery) throw new Error('copy_judgment_invalid_assessment');
     if (copyContract) {
       for (const attempt of attempts) {
@@ -1142,6 +1155,13 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
 
   if (deadlineAt !== null && Date.now() >= deadlineAt && !(lastError instanceof AiGenerationTimeoutError)) {
     lastError = new Error(`AI generation exceeded the ${timeoutMs}ms stage deadline`);
+  }
+
+  // Only a replay blocked by prior commitments is terminal. A fresh failure,
+  // budget refusal, pending receipt or copy-schema error keeps its own outcome.
+  if (lastError === null && priorPaidCount > 0 && (priorPaidCount >= maxPaidAttempts
+    || modelChain.every(({ target }) => priorTriedModels.has(`${target.provider}:${target.model}`) || !isProviderConfigured(target.provider)))) {
+    lastError = new ProviderAttemptsExhaustedError();
   }
 
   const failure = lastError instanceof Error ? lastError : new Error('AI generation failed');
