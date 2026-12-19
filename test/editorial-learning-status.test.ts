@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GenerationJob } from '@/lib/generation-job';
 
-const mocks = vi.hoisted(() => ({ active: vi.fn(), archived: vi.fn(), runs: vi.fn(), tweets: vi.fn(), performance: vi.fn(), corpus: vi.fn(), steering: vi.fn() }));
+const mocks = vi.hoisted(() => ({ active: vi.fn(), archived: vi.fn(), runs: vi.fn(), tweets: vi.fn(), performance: vi.fn(), corpus: vi.fn(), steering: vi.fn(), postLog: vi.fn() }));
 vi.mock('@/lib/generation-job', () => ({ getGenerationJob: mocks.active, getGenerationJobRecord: mocks.archived }));
-vi.mock('@/lib/kv-storage', () => ({ getGenerationRuns: mocks.runs, getTweets: mocks.tweets, getPerformanceHistory: mocks.performance, getVoiceCorpusSnapshot: mocks.corpus }));
+vi.mock('@/lib/kv-storage', () => ({ getGenerationRuns: mocks.runs, getTweets: mocks.tweets, getPerformanceHistory: mocks.performance, getVoiceCorpusSnapshot: mocks.corpus, getPostLog: mocks.postLog }));
 vi.mock('@/lib/editorial-steering', () => ({ getEditorialSteering: mocks.steering }));
 
 import { buildEditorialLearningStatus, getEditorialLearningStatus, retainedEditorialJobIds } from '@/lib/editorial-learning-status';
@@ -158,6 +158,21 @@ describe('shared account-owned read service', () => {
   beforeEach(() => {
     vi.clearAllMocks(); mocks.active.mockResolvedValue(job()); mocks.runs.mockResolvedValue([]); mocks.tweets.mockResolvedValue([]);
     mocks.performance.mockResolvedValue([]); mocks.corpus.mockResolvedValue(null); mocks.steering.mockResolvedValue([]); mocks.archived.mockResolvedValue(null);
+    mocks.postLog.mockResolvedValue([]);
+  });
+  it('uses exact corpus matches for origin even if the optional send log fails', async () => {
+    const item = { xTweetId: '2131234567890123456', source: 'timeline', content: 'private example text',
+      postedAt: new Date(now - 72 * 3600000).toISOString(), checkedAt: new Date(now - 53 * 3600000).toISOString(),
+      impressions: 1200, likes: 16, replies: 2, retweets: 1, hasMedia: false, isTextComplete: true };
+    mocks.postLog.mockRejectedValueOnce(new Error('private storage error'));
+    mocks.performance.mockResolvedValue([item]);
+    mocks.corpus.mockResolvedValue({ agentId: 'agent-a', snapshotId: 'corpus', entries: [
+      { ...item, provenance: 'attested_owner_external', dictionAuthorshipAttestationId: 'statement', dispositions: ['topic_signal'] },
+    ] });
+    const report = await getEditorialLearningStatus('agent-a', {}, now);
+    expect(report.authorPerformance?.current.groups.owner.measured).toBe(1);
+    expect(report.gaps).toContain('publication_channel_unavailable');
+    expect(JSON.stringify(report.authorPerformance)).not.toContain(item.content);
   });
   it('counts only verified complete matching external originals in the same topic cohort as the worker', async () => {
     const measurements = Array.from({ length: 9 }, (_, index) => ({
@@ -203,6 +218,7 @@ describe('shared account-owned read service', () => {
     mocks.runs.mockResolvedValue([{ id: 'generation-job-pruned', agentId: 'agent-a', surface: 'original' }]);
     const report = await getEditorialLearningStatus('agent-a', {}, now);
     expect(report.gaps).toEqual(['steering_unavailable', 'performance_unavailable', 'retained_job_unavailable:generation-job-pruned']);
+    expect(report.authorPerformance).toBeNull();
     expect(report.jobs).toHaveLength(1); expect(JSON.stringify(report)).not.toContain('private detail');
   });
 });

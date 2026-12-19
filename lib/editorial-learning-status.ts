@@ -1,9 +1,10 @@
 import { getGenerationJob, getGenerationJobRecord, type GenerationJob } from './generation-job';
-import { getGenerationRuns, getTweets } from './kv-storage';
+import { getGenerationRuns, getPostLog, getTweets } from './kv-storage';
+import { authorPerformance } from './author-performance';
 import { loadEditorialPerformance } from './editorial-performance';
 import { getEditorialSteering, type EditorialSteeringReadback } from './editorial-steering';
 import { buildEditorialTopicOutcomeLearning } from './editorial-topic-learning';
-import type { GenerationRunTrace, Tweet, TweetPerformance } from './types';
+import type { GenerationRunTrace, PostLogEntry, Tweet, TweetPerformance } from './types';
 import { createHash } from 'node:crypto';
 import { EDITORIAL_STEERING_GUIDANCE_LIMIT, EDITORIAL_STEERING_MAX_CHARS, selectEditorialSteeringRows } from './editorial-steering-policy';
 
@@ -126,6 +127,7 @@ export interface EditorialLearningStatusInput {
   steering: EditorialSteeringReadback[];
   tweets: Tweet[];
   performance: TweetPerformance[];
+  postLog?: PostLogEntry[];
   gaps?: string[];
   now?: number;
 }
@@ -165,6 +167,8 @@ export function buildEditorialLearningStatus(input: EditorialLearningStatusInput
       selectedCharacters: resolverPreview.characters, maximumDirections: EDITORIAL_STEERING_GUIDANCE_LIMIT,
       maximumCharacters: EDITORIAL_STEERING_MAX_CHARS,
       isHistoricalJobApplication: false as const, historicalResolverOmissionsAvailable: false as const },
+    authorPerformance: input.gaps?.includes('performance_unavailable') ? null
+      : authorPerformance({ agentId: input.agentId, tweets, performance: input.performance, postLog: input.postLog, now }),
     topicOutcomeLearning: buildEditorialTopicOutcomeLearning({ tweets, performance: input.performance, now }),
     interpretation: { contextInclusionIsNotGuaranteedAdherence: true, consumedIsNotPublication: true,
       publicationVerification: 'app_records_only_no_official_X_readback' as const } };
@@ -174,12 +178,13 @@ export function buildEditorialLearningStatus(input: EditorialLearningStatusInput
 export async function getEditorialLearningStatus(agentId: string, options: { jobId?: string } = {}, now = Date.now()) {
   if (!agentId) throw new EditorialLearningStatusError('Account required');
   if (options.jobId && !validEditorialLearningJobId(options.jobId)) throw new EditorialLearningStatusError('Invalid job ID');
-  const [active, runs, tweets, steeringRead, performanceRead] = await Promise.all([
+  const [active, runs, tweets, steeringRead, performanceRead, postLog] = await Promise.all([
     getGenerationJob(agentId), getGenerationRuns(agentId, 24), getTweets(agentId),
     getEditorialSteering(agentId, now).then(value => ({ value, available: true }), () => ({ value: [] as EditorialSteeringReadback[], available: false })),
     // Use the worker's exact-copy provenance join so verified external posts
     // count toward topic outcomes consistently in the operator view.
     loadEditorialPerformance(agentId).then(value => ({ value, available: true }), () => ({ value: [] as TweetPerformance[], available: false })),
+    getPostLog(agentId, 2000).catch(() => null),
   ]);
   const retainedIds = retainedEditorialJobIds(agentId, runs, active?.id, options.jobId);
   const retained = await Promise.all(retainedIds.map(async id => {
@@ -191,9 +196,10 @@ export async function getEditorialLearningStatus(agentId: string, options: { job
   const gaps = [
     ...(!steeringRead.available ? ['steering_unavailable'] : []),
     ...(!performanceRead.available ? ['performance_unavailable'] : []),
+    ...(!postLog ? ['publication_channel_unavailable'] : []),
     ...retainedIds.filter((_id, index) => !retained[index]).map(id => `retained_job_unavailable:${id}`),
   ];
   return buildEditorialLearningStatus({ agentId, activeJobId: active?.id || null,
     jobs: [...(active ? [active] : []), ...retained.filter((job): job is GenerationJob => job !== null)],
-    steering: steeringRead.value, tweets, performance: performanceRead.value, gaps, now });
+    steering: steeringRead.value, tweets, performance: performanceRead.value, postLog: postLog || [], gaps, now });
 }

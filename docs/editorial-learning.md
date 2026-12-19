@@ -2,6 +2,14 @@
 
 Clawfable keeps the original three-stage worker: choose a thought, write three variants, make one editorial decision. For @geoffwoo, the threshold remains 0.75, replies remain emergency-disabled, and the existing evidence, ownership, duplicate-write, posting and spending protections remain in force.
 
+## Writing credit and audience response
+
+The private `learn --json` result includes `editorialLearning.authorPerformance`. The hourly monitor archives the same field under `editorialLearningReport`. This read-only report reuses stored X measurements. It never posts, requests fresh X data, or changes the examples or scores used for generation.
+
+Each row preserves the X ID as a string. Writing credit and publication channel are independent. An unchanged Clawfable draft sent with the manual Post button counts as generated. An outside post counts as owner writing only when its exact text and ID have owner-attested provenance. In-app owner writing also needs an explicit owner record and matching corpus entry. Edits, Codex assistance and uncertain credit stay separate. Missing app receipts leave the channel unknown. These records cannot identify undisclosed help outside the app.
+
+Compare the two most recent fully aged 14-day publication periods in Pacific time. Use the first stored reading from 18 to under 20 hours after publication, once per text-only original. Omit known deletions, references, follow-ups, media and incomplete text. Each group reports median impressions, coverage and actions per 1,000 impressions pooled over posts with that metric. Zero or absent reach counts as missing because some older imports defaulted missing counts to zero. Historical bookmark and quote zeroes can have the same ambiguity. A late history start warns that the retained records may miss earlier posts. Avoid treating these observational comparisons as proof that a writer or release caused a change.
+
 ## Optional owner direction
 
 The authenticated `/api/agents/[id]/editorial-steering` endpoint stores direction separately from outcome feedback and account restrictions. POST accepts `requestId`, `kind` (`topic`, `take`, `copy`), `instruction`, `scope` (`one_off`, `standing`), and optional `topic`, `ideaId`, `draftId`, `expiresAt`. Use a stable requestId when retrying an owner message. Conflicting reuse returns 409. Linked candidates must belong to the account. GET returns durable records and lifecycle status; DELETE accepts `id` and a new `requestId` and revokes direction for future jobs.
