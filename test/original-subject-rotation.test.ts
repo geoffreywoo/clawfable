@@ -3,7 +3,7 @@ import { DEFAULT_CONTENT_STYLE } from '@/lib/content-style';
 import { BRIEF_FIRST_FAILURE_COOLDOWN_MS } from '@/lib/generation-efficiency';
 import { claimGenerationJob, GenerationJobSession, getGenerationJobRecord, type GenerationJob } from '@/lib/generation-job';
 import { buildGenerationBriefsV2, rankOriginalSubjects } from '@/lib/generation-v2';
-import { nextBriefFailures, quarantinedReturnIds, restingBrief, type BriefFailure } from '@/lib/original-subject-rotation';
+import { nextBriefFailures, quarantinedReturnIds, restingBrief, returnLanePause, type BriefFailure } from '@/lib/original-subject-rotation';
 import type { AccountAnalysis, Tweet } from '@/lib/types';
 import { mutateAiOperationalState } from '@/lib/kv-storage';
 
@@ -53,15 +53,66 @@ describe('scheduled subject rotation', () => {
     expect(third.checkpoints.priorBriefFailures).toHaveLength(4);
   });
 
+  it('gives other sources exactly one round after a failed return and retains the individual cooldown', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    await mutateAiOperationalState('13', 'generation-job', () => ({ value: null, result: null }));
+    const input = { durableGeneration: true };
+    const claim = async () => new GenerationJobSession('13', (await claimGenerationJob('13', input, 'policy'))!);
+    const first = await claim();
+    await first.checkpoint('subjects_ready', async () => [{ id: 'old', sourceLane: 'banger_return' }]);
+    await first.finish([], 'quality_empty');
+    vi.setSystemTime(first.job.nextAttemptAt);
+    const second = await claim();
+    const failures = second.job.checkpoints.priorBriefFailures as BriefFailure[];
+    expect(failures).toEqual([expect.objectContaining({ briefId: 'old', sourceLane: 'banger_return', jobId: first.job.id })]);
+    const pause = returnLanePause([], failures, Date.now());
+    expect(pause).toMatchObject({ failedJobId: first.job.id, at: Date.now() });
+    await second.checkpoint('returnLanePause', async () => pause);
+    await second.checkpoint('subjects_ready', async () => [{ id: 'fresh', sourceLane: 'manual_core_exploit' }]);
+    await second.finish([], 'quality_empty');
+    vi.setSystemTime(second.job.nextAttemptAt);
+    const third = await claim();
+    const retained = third.job.checkpoints.priorBriefFailures as BriefFailure[];
+    expect(retained[0]).toMatchObject({ briefId: 'old', restedByJobId: second.job.id });
+    expect(restingBrief(retained, { id: 'old', qualifiedClaimIds: [] })).toBe(true);
+    expect(returnLanePause([], retained, Date.now())).toBeUndefined();
+    expect(third.job.checkpoints.priorReturnLanePauseAt).toBe(pause!.at);
+  });
+
+  it('counts repeated quarantines on one winner once per distinct draft, including across successful rounds', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    await mutateAiOperationalState('13', 'generation-job', () => ({ value: null, result: null }));
+    const first = { id: '1', status: 'quarantined', priorWinningPostId: '12583', quarantinedAt: new Date(now - 5000).toISOString() } as Tweet;
+    const second = { ...first, id: '2' };
+    expect(returnLanePause([first, first], [], now)).toBeUndefined();
+    expect(returnLanePause([first, { ...second, quarantinedAt: new Date(now - 86_400_000).toISOString() }], [], now)).toBeUndefined();
+    const pause = returnLanePause([first, second], [], now);
+    expect(pause).toEqual({ at: now, quarantinedTweetIds: ['1', '2'] });
+    const input = { durableGeneration: true };
+    const session = new GenerationJobSession('13', (await claimGenerationJob('13', input, 'policy'))!);
+    await session.write(job => ({ ...job, status: 'queued', owner: null, leaseUntil: 0, checkpoints: { returnLanePause: pause } }));
+    const next = (await claimGenerationJob('13', input, 'policy', now + 1000))!;
+    expect(next.checkpoints.priorBriefFailures).toBeUndefined();
+    const prior = next.checkpoints.priorReturnLanePauseAt as number;
+    expect(prior).toBe(now);
+    expect(returnLanePause([first, second], [], now + 1000, prior)).toBeUndefined();
+    const third = { ...first, id: '3', priorWinningPostId: '12438', quarantinedAt: new Date(now + 1000).toISOString() };
+    expect(returnLanePause([first, second, third], [], now + 1000, prior)?.quarantinedTweetIds).toEqual(['1', '2', '3']);
+  });
+
   it('never spends a queued sibling or a live reserve as a failure', () => {
     const job: GenerationJob = { input: { durableGeneration: true }, status: 'failed', id: 'old', createdAt: now,
       version: 'durable-original-2', policy: 'policy', expiresAt: now + 86400000, owner: null,
       leaseUntil: 0, nextAttemptAt: now, stage: 'copy_judgment', failures: 1,
       blocker: 'copy_judgment_invalid_assessment', checkpoints: {
-        subjects_ready: [{ id: 'spent' }, { id: 'failed' }],
+        subjects_ready: [{ id: 'spent', sourceLane: 'banger_return' }, { id: 'failed' },
+          { id: 'directed', ownerSteeringId: 'owner', sourceLane: 'banger_return' }],
         queuedIdeas: ['winner'], ideas_ready: [{ id: 'winner', briefId: 'spent' }],
       } };
     expect(nextBriefFailures(job, now).map(row => row.briefId)).toEqual(['failed']);
+    expect(returnLanePause([], nextBriefFailures(job, now), now)).toBeUndefined();
     expect(nextBriefFailures({ ...job, status: 'deferred' }, now)).toEqual([]);
     expect(nextBriefFailures({ ...job, status: 'queued' }, now)).toEqual([]);
   });

@@ -1,6 +1,6 @@
 import { forecastUpcomingPostingSlots } from './original-post-cadence';
 import {aiBudgetDay, committedAiSpend, getAiBudgetSummary, type AiSpendLedger} from './ai-budget';
-import {getGenerationJob, getGenerationCanary, getRetiredGenerationCanary, type GenerationJob} from './generation-job';
+import {emptyQueueRetryAt, getGenerationJob, getGenerationCanary, getRetiredGenerationCanary, type GenerationJob} from './generation-job';
 import {getAiOperationalState, getGenerationRuns, getTweets, getAgent, getIdeaCandidates, getDraftCandidates, getProtocolSettings, getPostLog} from './kv-storage';
 import type {GenerationRunTrace, Tweet, IdeaCandidate, DraftCandidate} from './types';
 import {editorialRejectionCodes} from './candidate-disposition';
@@ -85,11 +85,13 @@ export async function getReliableGenerationStatus(agentId:string) {
   const campaignCommittedUsd=canary ? Object.values(ledger?.attempts || {}).filter(a=>a.campaignId===canary.id).reduce((n,a)=>n+committedAiSpend(a),0) : 0;
   const targetDepth = Math.max(1, settings.minQueueSize || 5);
   const blocker=dispatch?.state==='dispatched' ? 'x_publication_unresolved' : job?.blocker || null;
-  const {coveredSlots, uncoveredSlots, refillableSlots, beyondFreshHorizonUncoveredSlots, expiringBeforeSlotIds} = forecastUpcomingPostingSlots(agentId, postLog, publishable, targetDepth, settings.postsPerDay);
+  const {slots, coveredSlots, uncoveredSlots, refillableSlots, beyondFreshHorizonUncoveredSlots, expiringBeforeSlotIds} = forecastUpcomingPostingSlots(agentId, postLog, publishable, targetDepth, settings.postsPerDay);
+  const earlyAt = agentId === '13' && !tweets.some(t => t.status === 'queued') && refillableSlots > 0
+    && slots?.[0]?.tweetId === null && Date.parse(slots[0].slotAt) <= Date.now() ? emptyQueueRetryAt(job) : null;
   const nextAction=blocker==='x_publication_unresolved' ? 'Reconcile the official X receipt before another original write.'
     : refillableSlots === 0 && coveredSlots < targetDepth
       ? 'No refill is due. Recheck when a queued draft is consumed or another slot enters the next 24 hours.'
-      : originalGenerationNextAction(job,coveredSlots,targetDepth);
+      : originalGenerationNextAction(job && earlyAt !== null ? { ...job, nextAttemptAt: earlyAt } : job,coveredSlots,targetDepth);
   const trace=runs.find(r=>r.id===job?.id);
   const failureDiagnostics=generationFailureDiagnostics(job?.id,drafts,job?.checkpoints?.selectedIdeas as string[] | undefined);
   return {publishableDepth:publishable.length,coveredSlots,uncoveredSlots,refillableSlots,beyondFreshHorizonUncoveredSlots,expiringBeforeSlotIds,targetDepth,blocker,nextAction,
@@ -102,7 +104,9 @@ export async function getReliableGenerationStatus(agentId:string) {
     rejectionCounts:failureDiagnostics.assessedDrafts ? failureDiagnostics.assessedRejectionCounts : failureDiagnostics.hasActiveSelection ? failureDiagnostics.currentPreflightRejectionCounts : trace?.rejectionCounts || {},
     failureDiagnostics,historicalRejectionCounts:trace?.rejectionCounts || {},
     publication:dispatch?{tweetId:dispatch.tweetId,state:dispatch.state,xTweetId:dispatch.receipt?.tweetId || null,nextReconcileAt:dispatch.nextReconcileAt}:null,
-    job:job?{id:job.id,version:job.version,policy:job.policy,stage:job.stage,status:job.status,blocker:job.blocker,nextAttemptAt:job.nextAttemptAt,expiresAt:job.expiresAt}:null,
+    job:job?{id:job.id,version:job.version,policy:job.policy,stage:job.stage,status:job.status,blocker:job.blocker,nextAttemptAt:earlyAt ?? job.nextAttemptAt,
+      ...(earlyAt !== null ? { regularRetryAt:job.nextAttemptAt } : {}),
+      ...(job.checkpoints.lastEmptyQueueRetryAt ? { lastEmptyQueueRetryAt:job.checkpoints.lastEmptyQueueRetryAt } : {}),expiresAt:job.expiresAt}:null,
     canary:canary?{...canary,runtimeGate:false,retiredAt:retired?.retiredAt || null,archiveNamespace:retired ? 'generation-canary-retired' : null,committedUsd:campaignCommittedUsd,remainingUsd:Math.max(0,canary.limitUsd-campaignCommittedUsd)}:null,
     budget,delivery:summarizeOriginalDelivery(tweets,runs,ledger,aiBudgetDay(),{ideas,drafts}),
   };

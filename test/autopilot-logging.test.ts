@@ -797,6 +797,24 @@ describe('autopilot remote debug logging', () => {
     expect(mocks.generateTweetBatchV2).not.toHaveBeenCalled();
   });
 
+  it('marks an empty worker refill as due only after the first posting slot', async () => {
+    const agent = { ...baseAgent, handle: 'geoffwoo', id: '13' };
+    vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime('2026-12-08T08:00:00Z');
+    try {
+      const settings = { ...baseSettings, postsPerDay: 4, minQueueSize: 2, durableGenerationEnabled: true };
+      mocks.getAnalysis.mockResolvedValue({ agentId: agent.id });
+      mocks.getProtocolSettings.mockResolvedValue(settings);
+      mocks.getQueuedTweets.mockResolvedValue([]);
+      mocks.buildGenerationContext.mockResolvedValue({ ...refillReadyContext, settings, allTweets: [] });
+      await refillQueue(agent, 2, {}, { generationWorker: true });
+      expect(mocks.generateTweetBatchV2).toHaveBeenCalledOnce();
+      expect(mocks.generateTweetBatchV2.mock.calls[0][0].dueWithEmptyQueue).toBeUndefined();
+      vi.setSystemTime('2026-12-08T20:00:00Z');
+      await refillQueue(agent, 2, {}, { generationWorker: true });
+      expect(mocks.generateTweetBatchV2).toHaveBeenLastCalledWith(expect.objectContaining({ dueWithEmptyQueue: true }));
+    } finally { vi.useRealTimers(); }
+  });
+
   it('requests refill when raw depth meets the target but the draft will expire overnight', async () => {
     const agent = { ...baseAgent, handle: 'geoffwoo', id: '13' };
     vi.useFakeTimers({ toFake: ['Date'] }).setSystemTime('2026-12-08T08:00:00Z');

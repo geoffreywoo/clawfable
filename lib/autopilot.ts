@@ -1846,6 +1846,7 @@ export async function refillQueue(
     if (durableGenerationEnabled(agent.id,workerSettings) && !options.generationWorker) return 0;
     const entitlement = await assertAgentAutomationEntitlement(agent.id, { agent });
     let refillCount = Math.min(2, Math.max(0, count));
+    let dueWithEmptyQueue = false;
     if (refillCount <= 0) return 0;
     const analysis = await getAnalysis(agent.id);
     if (!analysis) return 0;
@@ -1865,6 +1866,8 @@ export async function refillQueue(
         context,
       );
       const forecast = forecastUpcomingPostingSlots(agent.id, postLog, valid, settings.minQueueSize, settings.postsPerDay);
+      dueWithEmptyQueue = !!options.generationWorker && currentQueue.length === 0 && forecast.slots?.[0]?.tweetId === null
+        && Date.parse(forecast.slots[0].slotAt) <= Date.now();
       refillCount = Math.min(refillCount, forecast.refillableSlots);
       if (process.env.NODE_ENV !== 'test') {
         console.info('[refill]', JSON.stringify({ agentId: agent.id, requested: count, queued: currentQueue.length, valid: valid.length, coveredSlots: forecast.coveredSlots, minQueueSize: settings.minQueueSize, refillCount }));
@@ -1906,6 +1909,7 @@ export async function refillQueue(
           agentId: agent.id,
           count: refillCount,
           request: { surface: 'original', triggerId: refillTrigger },
+          ...(dueWithEmptyQueue ? { dueWithEmptyQueue: true } : {}),
           durableGeneration: durableGenerationEnabled(agent.id,settings),
           voiceProfile,
           analysis,
