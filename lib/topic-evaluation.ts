@@ -99,17 +99,24 @@ export async function claimTopicTrial({ trialId, arm }: TopicTrial, fingerprint:
   });
 }
 
-export async function runTopicTrial(request: TopicTrial, gitCommit: string) {
+export async function planTopicTrial(request: TopicTrial, gitCommit: string) {
   if (!usesTournamentRouting()) throw new Error('live_routing_unavailable');
   const claims = await getAiOperationalState<TrialClaim[]>('13', 'topic-evaluations');
   const prior = claims?.find(row => row.trialId === request.trialId);
   const started = Date.now();
   const spendContext = await evaluationSpendContext('topic-trial-' + request.trialId, 3);
   if (spendContext.agentId !== '13') throw new Error('primary_agent_unavailable');
-  const { input, session, prompt, editorialContext } = await prepareTopicTrial(request, prior?.started || started);
+  const prepared = await prepareTopicTrial(request, prior?.started || started);
+  const { prompt } = prepared;
   const contextHash = digest(JSON.parse(prompt.prompt));
   if (!await claimTopicTrial(request, digest([gitCommit, request.topic, contextHash]), started))
     throw new Error('trial_already_claimed');
+  return () => executeTopicTrial(request, gitCommit, contextHash, spendContext, prepared);
+}
+
+async function executeTopicTrial(request: TopicTrial, gitCommit: string, contextHash: string,
+  spendContext: Awaited<ReturnType<typeof evaluationSpendContext>>,
+  { input, session, prompt, editorialContext }: Awaited<ReturnType<typeof prepareTopicTrial>>) {
   let ideas: IdeaCandidate[] = [], drafts: DraftCandidate[] = [];
   let trace: GenerationRunTrace | undefined;
   const selected = await generateOriginalProduction({ ...input, jobSession: session, spendContext,

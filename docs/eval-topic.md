@@ -8,4 +8,14 @@ npm exec -- tsx scripts/eval-topic.ts --topic "business software renewals"
 
 The default arm is `discovery`. The CLI reads `CRON_SECRET` from the shell or `.env.astra-audit.local`. Pass `--env-file PATH` to select a file explicitly. Production model keys stay on the deployment. The trial uses the normal evaluation budget and publishing reserve. It does not change the queue or post to X. Keep reports private.
 
-For a paired comparison, record the first run's `trialId` and `gitCommit`. Run the same topic with `--arm control --trial-id UUID --commit SHA` using those values. Matching IDs pin provider routing across eligible arms. Each arm is a separate paid request. The CLI verifies the production commit before dispatch, refuses redirects and never retries. If the connection drops, check spend and trial status before running again.
+The CLI verifies the production commit and refuses redirects. It prints the trial ID, arm and commit to stderr before submitting once. Generation runs on the server. The CLI checks progress every six seconds for up to 800 seconds and prints the finished report to stdout. If submission loses its connection or the trial is already claimed, only read-only status requests follow. The CLI never retries the paid request.
+
+## Retrieve an existing report
+
+Reports stay in a private cache for one hour. If interrupted, use the recorded values with `--result`. This command only reads status and results. It cannot start another trial.
+
+```bash
+npm exec -- tsx scripts/eval-topic.ts --result --trial-id UUID --arm discovery --commit SHA
+```
+
+For a paired comparison, run the same topic with `--arm control --trial-id UUID --commit SHA` using the first run's values. Matching IDs pin provider routing across eligible arms. Each arm is a separate paid request.
