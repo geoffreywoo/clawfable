@@ -1,6 +1,8 @@
+import { selectionEvidence } from './audience-ranking';
 import { hasUnbackedPremise } from './editorial-specificity';
 import { continuousSelectionScore } from './editorial-selection-score';
 export { continuousSelectionScore } from './editorial-selection-score';
+import { quarantinedReturnIds, restingBrief, type BriefFailure } from './original-subject-rotation';
 import { effectiveExplorationRate } from './content-style';
 import { seededBanditRandom } from './bandit-sampling';
 import type { EditorialSteeringGuidance } from './editorial-steering';
@@ -75,6 +77,7 @@ import {
   generateText,
   getModelChainForTask,
   resolveTournamentBlindCriticTarget,
+  SettledInvalidCopyAssessmentError,
   usesTournamentRouting,
   hasTextGenerationProvider,
   PUBLISHING_V2_CONTROL_MODEL_STACK,
@@ -2209,7 +2212,7 @@ export function buildGenerationBriefsV2({
   seedRotationKey = '',
   dynamicIdeaSeeds = [],
   durable = false,
-  topicOutcomeLearning, performance = [], agentId,
+  topicOutcomeLearning, performance = [], agentId, priorBriefFailures = [], restedReturnIds,
   now = new Date(),
 }: {
   count: number;
@@ -2229,6 +2232,8 @@ export function buildGenerationBriefsV2({
   dynamicIdeaSeeds?: FrontierIdeaSeed[];
   durable?: boolean;
   topicOutcomeLearning?: EditorialTopicOutcomeLearning | null;
+  priorBriefFailures?: BriefFailure[];
+  restedReturnIds?: string[];
   performance?: TweetPerformance[];
   agentId?: string;
   now?: Date;
@@ -2401,7 +2406,11 @@ export function buildGenerationBriefsV2({
     return briefs;
   }
 
+  // Retire failed subjects before they consume the finite planning slots.
+  // Explicit requests and owner topic steering above keep their original priority.
+  const failures = durable ? priorBriefFailures.filter(row => row.until > now.getTime()) : [];
   if (durable && performance.length) {
+    const quarantined = new Set(restedReturnIds ?? quarantinedReturnIds(allTweets, now.getTime()));
     const topics = new Map(performance.filter(row => row.topic).map(row => [row.xTweetId, row.topic]));
     for (const tweet of allTweets) if (tweet.xTweetId && tweet.topic) topics.set(tweet.xTweetId, tweet.topic);
     const returnTopic = (post: OriginalRepetitionComparator) => {
@@ -2428,6 +2437,8 @@ export function buildGenerationBriefsV2({
       return domain === 'other' ? 'Prior published opinion' : (DOMAIN_LABELS[domain] || domain.replace(/_/g, ' & '));
     };
     const preferReturn = (post: OriginalRepetitionComparator) => isProactiveReturnWinner(post, now.getTime())
+      && !quarantined.has(post.tweetId)
+      && !restingBrief(failures, { id: stableResearchId('brief', 'banger-return', post.tweetId), qualifiedClaimIds: [] })
       && portfolioAllowsTopic(post.content) && portfolioAllowsTopic(returnTopic(post))
       && !blocks.some(block => matchesDurableRejectedSubject(block, post.content + ' ' + returnTopic(post)));
     const history = buildOriginalRepetitionContext({ tweets: allTweets, performance, agentId, preferReturn,
@@ -2450,6 +2461,7 @@ export function buildGenerationBriefsV2({
     const subject = storySubject(story);
     if (usedStorySubjects.some((used) => researchTokenSimilarity(subject, used) >= 0.52)) return false;
     const brief = storyBrief(story, durable ? currentStoryDocsFor(story) : documents, now.getTime());
+    if (restingBrief(failures, brief)) return false;
     if (trendTopicId) { brief.networkTopicId = brief.trendTopicId = trendTopicId; brief.trendHeadline = story.title; }
     if (durable) brief.evidence = brief.evidence.map(e => {
       const source = documents.find(d => d.id === e.sourceDocumentId);
@@ -2618,9 +2630,11 @@ export function buildGenerationBriefsV2({
       [],
       signal,
     );
+    const id = stableResearchId('brief', 'operator-topic-signal', signal.id);
+    if (restingBrief(failures, { id, qualifiedClaimIds: [] })) continue;
     briefs.push({
       ...brief,
-      id: stableResearchId('brief', 'operator-topic-signal', signal.id),
+      id,
       networkTopicId: signal.id, trendTopicId: signal.id,
       observedAt: signal.observedAt,
       authorOpportunity: operatorTopicSignalAuthorOpportunity(signal),
@@ -2722,6 +2736,7 @@ export function buildGenerationBriefsV2({
     const brief = hydrateDynamicSeedEvidenceV2(nativeBrief, seed, storyCandidates.filter((story) => (
       !briefs.some((existing) => existing.storyClusterId === story.id)
     )), documents, now, voiceProfile);
+    if (restingBrief(failures, brief)) return false;
     if (candidate.topicOutcomeLearning) brief.topicOutcomeLearning = structuredClone(candidate.topicOutcomeLearning);
     if (!portfolioAllowsTopic(`${brief.topic} ${brief.title}`, brief.topic, brief.portfolioCompanyContext)) return false;
     briefs.push(brief);
@@ -2791,9 +2806,11 @@ export function buildGenerationBriefsV2({
     }, committedTweets).allowed
   ) {
     const portfolioBrief = antiFundPortfolioBrief(pendingPortfolioCompany, briefs.length);
-    briefs.push(portfolioBrief);
-    usedTopics.add(topicKey(portfolioBrief.topic));
-    reservedConcreteSubjects.push(pendingPortfolioCompany.name);
+    if (!restingBrief(failures, portfolioBrief)) {
+      briefs.push(portfolioBrief);
+      usedTopics.add(topicKey(portfolioBrief.topic));
+      reservedConcreteSubjects.push(pendingPortfolioCompany.name);
+    }
   }
 
   // If native slots did not consume capacity (e.g. a selected brief was already company-led),
@@ -7570,9 +7587,12 @@ function predictContinuousOutcome(entry: DraftEvaluation, style: ContentStyleCon
   );
   const predicted = blendCalibratedOutcome(empirical, calibration);
   const empiricalWeight = 1 - calibration.calibratedWeight;
+  const context = (entry.brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext;
+  const evidence = selectionEvidence(entry.draft.content, 'wording', context?.ownerComparisons, context?.audienceLearning?.ranking);
   return { rewardPrediction: predicted, predictedEngagementScore: predicted,
     globalPriorWeight: globalPriorWeight * empiricalWeight, localPriorWeight: localPriorWeight * empiricalWeight,
     scoreProvenance: { localPrior, globalPrior, judge, rawJudge, prescriptivePenalty, shapePenalty, predictedReward: predicted, measuredArmCount: arms.evidenceArms,
+      ...(evidence ? { selectionEvidence: evidence } : {}),
       editorialDiagnostics: (entry.draft.diagnosticCodes || []).filter(code => ['generated_writing_pattern', 'final_cringe_risk'].includes(code)),
       globalSamples, globalPriorSource, ...(topic?.id ? { topicPriorId: topic.id } : {}), calibratorFeatures: features,
       predictionVersion: calibration.calibrated ? OUTCOME_CALIBRATOR_VERSION : 'human-spread-2' as const,
@@ -7659,12 +7679,16 @@ function compareApprovedContenders<T>(entries: T[], describe: (entry: T) => Appr
   const calibrated = contenders.every(row => (row.draft.scoreProvenance?.calibration?.calibrationWeight || 0) > 0);
   const ranked = contenders.map(row => {
     const scores = continuousSelectionScore(row.editorial, row.outcome, row.draft.content,
-      row.draft.diagnosticCodes || row.draft.scoreProvenance?.editorialDiagnostics || [], calibrated);
+      row.draft.diagnosticCodes || row.draft.scoreProvenance?.editorialDiagnostics || [], calibrated, row.draft.scoreProvenance?.selectionEvidence);
+    if ('baseSelectionScore' in scores) {
+      const { baseSelectionScore, selectionScore, audienceAdjustment, preferenceAdjustment } = scores;
+      row.draft.scoreProvenance = { ...row.draft.scoreProvenance!, baseSelectionScore, selectionScore, audienceAdjustment, preferenceAdjustment };
+    }
     const receipt = comparison?.contenders.find(candidate => candidate.draftId === row.draft.id);
     if (receipt) Object.assign(receipt, scores);
     return { ...row, ...scores };
   }).sort((a, b) => b.selectionScore - a.selectionScore || b.editorial - a.editorial || a.draft.id.localeCompare(b.draft.id));
-  return { ranked: ranked.map(row => row.entry), comparison };
+  return { ranked, comparison };
 }
 
 /** The durable worker calls this once across the reserves from all funded premises. */
@@ -7684,15 +7708,19 @@ export function selectContinuousTournamentWinner(pool: RankedProtocolTweet[], mo
       scoreProvenance: { ...provenance, predictedReward: empirical,
         predictionVersion: (provenance.rawJudge === undefined ? 'human-spread-1' : 'human-spread-2') as 'human-spread-1' | 'human-spread-2' } };
   });
-  const { ranked: [winner], comparison } = compareApprovedContenders(eligible, row => ({
+  const { ranked: [best], comparison } = compareApprovedContenders(eligible, row => ({
     ...row, id: row.draftCandidateId!, editorialDecision: row.assessmentReceipt!.editorialDecision,
   }), true, model);
-  if (!winner || !comparison) return winner;
+  if (!best) return;
+  const winner = best.draft.scoreProvenance?.selectionEvidence
+    ? { ...best.entry, scoreProvenance: best.draft.scoreProvenance } : best.entry;
+  if (!comparison) return winner;
   const receipt = winner.assessmentReceipt!;
   return { ...winner, assessmentReceipt: createOriginalAssessmentReceipt({ ...winner, agentId: receipt.agentId }, { ...receipt, tournamentComparison: comparison }) };
 }
 
-async function assessContinuousGroup(eligible: DraftEvaluation[], input: GenerateTweetBatchV2Input, calls: GenerationModelCallTrace[]) {
+async function assessContinuousGroup(eligible: DraftEvaluation[], input: GenerateTweetBatchV2Input, calls: GenerationModelCallTrace[],
+  failedCritic?: AiProvider) {
   const writerProviders = [...new Set(
     eligible.map(entry => entry.draft.generationProvider).filter((provider): provider is AiProvider => Boolean(provider)),
   )];
@@ -7710,8 +7738,9 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
   const context = first.idea.contentMode && first.idea.contentMode !== supplied.contentMode
     ? contextForOriginalMode(supplied, first.idea.contentMode) : supplied;
   const chain = getModelChainForTask('copy_judgment', input.modelStack);
-  const independentChain = usesTournamentRouting() && writerProviders.length > 0
-    ? chain.filter(target => !writerProviders.includes(target.provider))
+  const excluded = failedCritic ? [...writerProviders, failedCritic] : writerProviders;
+  const independentChain = usesTournamentRouting() && excluded.length > 0
+    ? chain.filter(target => !excluded.includes(target.provider))
     : chain;
   if (usesTournamentRouting() && writerProviders.length > 0 && independentChain.length === 0) {
     throw new Error('copy_judgment_failed');
@@ -7733,7 +7762,7 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
   const system = `${request.system}\nAssess whether each variant is worthwhile, naturally on voice and ready to publish. Return each supplied id exactly once. ${ORIGINAL_EDITORIAL_CRITIC_VERSION}.${repetitionGuidance}`;
   const requestKey = editorialHash([system, request.prompt, model]);
   const result = await input.originalModelCall!('copy_judgment', { task: 'copy_judgment', modelStack: input.modelStack,
-    ...(usesTournamentRouting() && writerProviders.length > 0 ? { modelChain: independentChain, excludeProviders: writerProviders } : critic ? { modelChain: [critic] } : {}),
+    ...(usesTournamentRouting() && writerProviders.length > 0 ? { modelChain: independentChain, excludeProviders: excluded } : critic ? { modelChain: [critic] } : {}),
     system, prompt: request.prompt, openAiReasoningEffort: 'medium', maxTokens: orderedEligible.length > 3 ? 8192 : 4096, timeoutMs: 90_000,
     jsonSchema: { type: 'object', additionalProperties: false, required: ['assessments'], properties: {
       assessments: { type: 'array', minItems: orderedEligible.length, maxItems: orderedEligible.length,
@@ -7748,7 +7777,7 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
               } } } : {}) } } },
     } },
   }, calls);
-  if (usesTournamentRouting() && writerProviders.includes(result.provider)) {
+  if (usesTournamentRouting() && excluded.includes(result.provider)) {
     throw new Error('copy_judgment_failed');
   }
   const judgedModel = usesTournamentRouting() ? result.providerModel || result.model : result.model;
@@ -7819,13 +7848,37 @@ export async function qualifyContinuousOriginalDrafts({ evaluations, input, call
   }
   // Paid checkpoints and the worker lease are sequential. Each critic sees only its own facts and selected thought.
   const approved: DraftEvaluation[] = [];
-  for (const group of groups.values()) approved.push(...await assessContinuousGroup(group, input, calls));
+  for (const group of groups.values()) {
+    try {
+      approved.push(...await assessContinuousGroup(group, input, calls));
+    } catch (error) {
+      // A third judge can fail after both writer slots have been paid. Keep
+      // only the lead writer's entries so the alternate never sees its own
+      // drafts. The narrower request has a separate, replayable stage key and
+      // uses the same job allowance, evidence, deadline and server checks.
+      if (!(error instanceof Error) || error.message !== 'copy_judgment_invalid_assessment'
+        || !usesTournamentRouting() || process.env.AI_MODEL_POLICY === 'astra_all' || !input.durableGeneration
+        || input.mode === 'preview' || !(error instanceof SettledInvalidCopyAssessmentError)) throw error;
+      const writer = group[0].draft.generationProvider;
+      if (!writer || writer === error.provider || !resolveTournamentBlindCriticTarget([writer, error.provider])) throw error;
+      const retained = group.filter(entry => entry.draft.generationProvider === writer);
+      const alternate = await assessContinuousGroup(retained, input, calls, error.provider);
+      if (retained.length < group.length && !alternate.length) throw error;
+      for (const entry of group) {
+        if (entry.draft.generationProvider === writer) continue;
+        entry.draft.status = 'pending_assessment';
+        entry.draft.failureCategory = 'malformed_assessment';
+        entry.draft.rejectionCodes = ['copy_judgment_invalid_assessment'];
+      }
+      approved.push(...alternate);
+    }
+  }
   const { ranked, comparison } = compareApprovedContenders(approved, row => row.draft, usesTournamentRouting(), input.learnings?.outcomeCalibrator);
-  ranked.forEach(({ draft }, index) => {
+  ranked.forEach(({ entry: { draft } }, index) => {
     draft.status = index === 0 ? 'selected' : 'reserve';
     draft.failureCategory = index === 0 ? undefined : 'selection';
   });
-  return (input.includeTournamentReserves ? ranked : ranked.slice(0, 1)).map(entry => continuousCandidate(entry, input, comparison));
+  return (input.includeTournamentReserves ? ranked : ranked.slice(0, 1)).map(row => continuousCandidate(row.entry, input, comparison));
 }
 
 function continuousCandidate(winner: DraftEvaluation, input: GenerateTweetBatchV2Input, comparison?: TournamentComparison): RankedProtocolTweet {

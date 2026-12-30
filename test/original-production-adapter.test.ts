@@ -269,6 +269,10 @@ describe('production original adapter', () => {
       const [subject] = input.jobSession!.job.checkpoints.subjects_ready as any[];
       const study = subject.editorialContext.audienceLearning;
       expect(study.evidenceIds).toHaveLength(15);
+      expect(['control-v1','decision-v1']).toContain(study.decisionTrial);
+      const outcomes = await storageStore.getGenerationOutcomeEvents('13', 50);
+      expect(outcomes.find(row => row.id === input.jobSession!.job.id + ':terminal')?.metadata.decisionTrial)
+        .toBe(study.decisionTrial);
       const [ideate, write, judge] = harness.generate.mock.calls.map(([request]) => JSON.parse(request.prompt));
       expect(write.context.audienceLearning).toEqual(ideate.sharedContext.audienceLearning);
       expect(judge.originalEditorialContext.audienceLearning).toEqual(write.context.audienceLearning);

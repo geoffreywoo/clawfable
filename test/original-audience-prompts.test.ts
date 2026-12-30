@@ -61,6 +61,21 @@ function checkLesson(value: unknown, ownerExampleIndex: number) {
 }
 
 describe('matched audience learning in original prompts', () => {
+  it('leaves control requests byte-identical and limits the experiment to ideas and copy', () => {
+    const context = frozen(0);
+    const arm = (decisionTrial: 'control-v1' | 'decision-v1') => ({ ...context, audienceLearning: {
+      ...context.audienceLearning, decisionTrial, ranking: { version:'audience-ranking-1' as const, posts:20, contrasts:[] },
+    } });
+    const write = (c: OriginalEditorialContext) => buildOriginalWritingPrompt({ idea:idea('a'),context:c });
+    const ideate = (c: OriginalEditorialContext) => buildOriginalIdeationPrompt([{ briefId:'a',context:c }]);
+    expect(write(arm('control-v1'))).toEqual(write(context));
+    expect(ideate(arm('control-v1'))).toEqual(ideate(context));
+    expect(write(arm('decision-v1')).system).toContain('uncomfortable implication');
+    expect(ideate(arm('decision-v1')).system).toContain('who gets paid');
+    expect(write(arm('decision-v1')).prompt).toEqual(write(context).prompt);
+    expect(final(arm('decision-v1'))).toEqual(final(arm('control-v1')));
+    expect(JSON.stringify(final(arm('decision-v1')))).not.toMatch(/decision-v1|audience-ranking-1/);
+  });
   it('only carries an exact eligible example into the frozen context and tracks its position after sorting', () => {
     const { audienceLearning } = frozen(1);
     const reordered = buildOriginalEditorialContext({ ...base, audienceLearning,

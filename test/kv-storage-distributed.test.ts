@@ -149,6 +149,22 @@ describe('storage across independent server instances', () => {
     });
   });
 
+  it.each(['12583', 'timeline:2137455036133163472', null])('retains the original winner reference %s on all Redis reads', async priorWinningPostId => {
+    const server = redisServer(), storage = independentStorage(server);
+    const queued = editorialTweet({ id: '13098', priorWinningPostId });
+    await server.hset('tweet:13098', queued as any);
+    await server.lpush('agent:13:queue', '13098');
+    await server.lpush('agent:13:tweets', '13098');
+    if (priorWinningPostId === '12583') expect((await server.hgetall('tweet:13098'))?.priorWinningPostId).toBe(12583);
+    const reads = [await storage.getTweet('13098', { fresh: true }),
+      ...(await storage.getQueuedTweets('13')), ...(await storage.getTweets('13'))];
+    expect(reads).toHaveLength(3);
+    for (const read of reads) {
+      expect(read.priorWinningPostId).toBe(priorWinningPostId);
+      expect(read.assessmentReceipt).toEqual(queued.assessmentReceipt);
+    }
+  });
+
   it('normalizes numeric account IDs from KV without invalidating the bound editorial receipt', async () => {
     const server = redisServer(), storage = independentStorage(server);
     const approved = editorialTweet({ id: '12409' });

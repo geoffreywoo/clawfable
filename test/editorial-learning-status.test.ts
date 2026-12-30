@@ -3,7 +3,7 @@ import type { GenerationJob } from '@/lib/generation-job';
 
 const mocks = vi.hoisted(() => ({ active: vi.fn(), archived: vi.fn(), runs: vi.fn(), tweets: vi.fn(), performance: vi.fn(), corpus: vi.fn(), steering: vi.fn(), postLog: vi.fn() }));
 vi.mock('@/lib/generation-job', () => ({ getGenerationJob: mocks.active, getGenerationJobRecord: mocks.archived }));
-vi.mock('@/lib/kv-storage', () => ({ getGenerationRuns: mocks.runs, getTweets: mocks.tweets, getPerformanceHistory: mocks.performance, getVoiceCorpusSnapshot: mocks.corpus, getPostLog: mocks.postLog }));
+vi.mock('@/lib/kv-storage', () => ({ getGenerationRuns: mocks.runs, getTweets: mocks.tweets, getPerformanceHistory: mocks.performance, getVoiceCorpusSnapshot: mocks.corpus, getPostLog: mocks.postLog, getGenerationOutcomeEvents: async () => [] }));
 vi.mock('@/lib/editorial-steering', () => ({ getEditorialSteering: mocks.steering }));
 
 import { buildEditorialLearningStatus, getEditorialLearningStatus, retainedEditorialJobIds } from '@/lib/editorial-learning-status';

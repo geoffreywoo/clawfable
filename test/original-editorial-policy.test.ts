@@ -1,3 +1,4 @@
+import { buildAudienceRanking } from '@/lib/audience-ranking';
 import { describe, expect, it, vi } from 'vitest';
 import { normalizeIdeaCandidatesV2, preflightDraft, qualifyContinuousOriginalDrafts, originalMultiPremiseAssessmentContext, originalReturnComparisonTexts, selectContinuousTournamentWinner, type GenerateTweetBatchV2Input } from '@/lib/generation-v2';
 import { ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, breakoutTakeRankScore, isCurrentOriginalEditorialDecision, originalEditorialPreflightBlockers } from '@/lib/original-editorial-policy';
@@ -565,6 +566,70 @@ it('persists fitted probabilities on the winning draft while leaving the voice, 
   expect(evaluations.slice(1).map(r => r.draft.status)).toEqual(['rejected', 'rejected']);
 });
 
+describe('independent recovery after a settled invalid tournament judgment', () => {
+  const usage = { model:'gemini-4-carbon', inputTokens:100, outputTokens:40, estimatedCostUsd:.0012, durationMs:1 };
+  async function setup() {
+    vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+    vi.stubEnv('OPENAI_API_KEY', 'oai');
+    vi.stubEnv('ANTHROPIC_API_KEY', 'ant');
+    vi.stubEnv('GEMINI_API_KEY', 'gem');
+    const { SettledInvalidCopyAssessmentError } = await import('@/lib/ai');
+    const f = fixture([.87,.93,.81]);
+    f.evaluations[1].draft.generationProvider = 'anthropic';
+    f.evaluations[1].draft.generationModel = 'claude-fable-5';
+    f.evaluations[1].draft.content = 'a private dinner with zero phones, please.';
+    f.call.mockRejectedValueOnce(new SettledInvalidCopyAssessmentError('google',usage));
+    return { ...f, run: () => qualifyContinuousOriginalDrafts({ input:f.input, evaluations:f.evaluations, calls:[] }) };
+  }
+
+  it('narrows the alternate review to independent copy and preserves the threshold and provenance', async () => {
+    try {
+      const {run, call, evaluations, assessments} = await setup();
+      assessments[0].hardBlockers = ['unsupported_fact'];
+      call.mockImplementationOnce(async (_stage, options) => {
+        expect(options.excludeProviders).toEqual(['openai','google']);
+        expect(options.modelChain).toEqual([{provider:'anthropic', model:'claude-fable-5'}]);
+        const candidates = JSON.parse(options.prompt).candidates;
+        expect(candidates.map((row:any)=>row.id)).toEqual(['draft-0','draft-2']);
+        expect(options.prompt).not.toContain(evaluations[1].draft.content);
+        return { provider:'anthropic',model:'claude-fable-5',stopReason:'stop',text:JSON.stringify({
+          assessments: candidates.map((row:any)=>({id:row.id, assessment:assessments[Number(row.id.slice(-1))]})),
+        }) };
+      });
+      const [winner] = await run();
+      expect(call).toHaveBeenCalledTimes(2);
+      expect(winner).toMatchObject({draftCandidateId:'draft-2',generationProvider:'openai',judgeProvider:'anthropic'});
+      expect(evaluations[0].draft.rejectionCodes).toContain('editorial_unsupported_fact');
+      expect(evaluations[1].draft).toMatchObject({status:'pending_assessment',rejectionCodes:['copy_judgment_invalid_assessment']});
+      expect(getOriginalAssessmentReceiptIssue({...winner,agentId:'13'})).toBeNull();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each(['same writer','invalid alternate','no eligible copy','budget exhausted'])('bounds fallback on %s', async failure=>{
+    try {
+      const {run,call,assessments} = await setup();
+      const { SettledInvalidCopyAssessmentError } = await import('@/lib/ai');
+      if (failure === 'budget exhausted') call.mockRejectedValueOnce(new Error('budget_exhausted'));
+      if (failure === 'invalid alternate') call.mockRejectedValueOnce(new SettledInvalidCopyAssessmentError('anthropic',{ ...usage, model:'claude-fable-5' }));
+      if (failure === 'no eligible copy') call.mockResolvedValueOnce({provider:'anthropic',model:'claude-fable-5',stopReason:'stop',
+        text:JSON.stringify({assessments:[0,2].map(i=>({id:'draft-'+i,assessment:{...assessments[i],editorialScore:.3}}))})});
+      await expect(run()).rejects.toThrow(failure === 'same writer' ? 'copy_judgment_failed' :
+        failure === 'budget exhausted' ? 'budget_exhausted' : 'copy_judgment_invalid_assessment');
+      expect(call).toHaveBeenCalledTimes(2);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('does not try the writer or failed judge when no alternate is configured', async()=>{
+    try {
+      const {run,call,evaluations}=await setup();
+      vi.stubEnv('ANTHROPIC_API_KEY','');
+      evaluations.splice(1,1);
+      await expect(run()).rejects.toThrow('copy_judgment_invalid_assessment');
+      expect(call).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllEnvs(); }
+  });
+});
+
 it('accepts google gemini-4-carbon as tournament writer and critic on editorial receipts while rejecting self-judgment', async () => {
   vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
   vi.stubEnv('OPENAI_API_KEY', 'oai');
@@ -824,5 +889,45 @@ it('judges 2 distinct premises together in one multi-premise blind call with iso
       },
     }])!;
     expect(strippedLegacy.scoreProvenance.predictionVersion).toBe('human-spread-1');
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('uses frozen performance only after the quality gate and preserves unadjusted predictions across the tournament', async () => {
+  vi.stubEnv('AI_MODEL_POLICY', 'tournament_v1');
+  vi.stubEnv('OPENAI_API_KEY', 'oai');
+  vi.stubEnv('ANTHROPIC_API_KEY', 'ant');
+  vi.stubEnv('GEMINI_API_KEY', 'gem');
+  try {
+    const f = fixture([.82, .82, .74]);
+    const { ranking } = buildAudienceRanking(Array.from({ length: 10 }, (_, i) => i < 5
+      ? { text: 'a question?', impressions: 2000, clicks: 30, likes: 60, bookmarks: 6 }
+      : { text: 'a thought.', impressions: 1000, clicks: 4, likes: 15, bookmarks: 1 }));
+    const context = f.evaluations[0].brief.editorialContext;
+    const metrics = { posts: 10, medianImpressions: 1000, medianClicksPer1000: 4, medianLikesPer1000: 15 };
+    context.exampleRefs = [{ id: 'only-owner-example' }];
+    context.voiceExamples = ['an unhurried lunch'];
+    context.audienceLearning = { version: 'owner-outcomes-1', ownerExampleId: 'only-owner-example',
+      owner: metrics, generated: metrics, ranking };
+    Object.assign(f.evaluations[1].draft, { content: 'who needs a guest list at dinner?', generationProvider: 'anthropic',
+      generationModel: 'claude-fable-5' });
+    f.evaluations[2].draft.content = 'a dinner tonight?';
+    f.input.originalModelCall = async (_stage, options) => {
+      expect(options.prompt).toContain('owner-outcomes-1');
+      expect(options.prompt).not.toContain('audience-ranking-1');
+      const result = await f.call(_stage, options);
+      return { ...result, provider: 'google', model: 'gemini-4-carbon', stopReason: 'stop' };
+    };
+    const pool = await qualifyContinuousOriginalDrafts({ input: { ...f.input, includeTournamentReserves: true },
+      evaluations: f.evaluations, calls: [] });
+    expect(pool.map(row => row.draftCandidateId)).toEqual(['draft-1', 'draft-0']);
+    expect(f.evaluations[2].draft.rejectionCodes).toContain('editorial_below_threshold');
+    expect(pool[0].predictedEngagementScore).toBe(pool[1].predictedEngagementScore);
+    const winner = selectContinuousTournamentWinner([...pool].reverse())!;
+    expect(winner.draftCandidateId).toBe('draft-1');
+    const scores = winner.scoreProvenance!;
+    expect(scores.selectionScore).toBeCloseTo(scores.baseSelectionScore! + .01);
+    const contender = winner.assessmentReceipt!.tournamentComparison!.contenders.find(row => row.draftId === 'draft-1')!;
+    expect(contender).toMatchObject({ audienceAdjustment: .01, selectionScore: scores.selectionScore, rawEditorial: .82 });
+    expect(getOriginalAssessmentReceiptIssue({ ...winner, agentId: '13' })).toBeNull();
   } finally { vi.unstubAllEnvs(); }
 });

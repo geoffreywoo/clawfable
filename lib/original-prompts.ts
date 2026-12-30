@@ -174,7 +174,9 @@ export function buildOriginalIdeationPrompt(subjects: OriginalIdeationSubject[])
   const agiInstruction = subjects.some(subject => subject.context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION)
     ? ' ' + SECOND_ORDER_AGI_IDEATION : '';
   const spreadInstruction = (subjects.some(subject => subject.context.spreadEvidence?.length) ? ' ' + SPREAD_EVIDENCE_INSTRUCTIONS : '')
-    + (subjects.some(s => audienceForModel(s.context)) ? AUDIENCE_IDEATION : '');
+    + (subjects.some(s => audienceForModel(s.context)) ? AUDIENCE_IDEATION : '')
+    + (subjects.some(s => s.context.audienceLearning?.decisionTrial === 'decision-v1' && audienceForModel(s.context))
+      ? ' For each brief with audienceLearning, vary the argument across the three ideas. Try a concrete transaction and identify who gets paid, a decision someone would change, or a belief whose consequences the believer would personally resist. Drop any interchangeable scarcity forecast. Let the evidence decide which of these angles fits. Preserve the author’s specific reason to care without inventing firsthand access.' : '');
   return {
     system: `${SHARED_INSTRUCTIONS}${subjects.some(subject => subject.context.repetitionHistory) ? ` ${REPETITION_INSTRUCTIONS}` : ''}${voiceInstruction ? ` ${voiceInstruction}` : ''}${takeInstruction}${agiInstruction}${spreadInstruction}
 Merge sharedContext into each subject context; append subject ownerRestrictions to shared rules. Propose three distinct thoughts per briefId. Choose only permittedModes; contentMode is a default. publicMove is one specific judgment, question or consequence; differ in thought, not wording. Rank author fit, substance, interest and originality together; rankScore allocates writing, never publication approval. Keep supportingReasoning private, short or null. Return only required JSON. ${ORIGINAL_PROMPT_VERSION}.`,
@@ -200,7 +202,9 @@ export function buildOriginalWritingPrompt(input: {
   const voiceInstruction = authoredVoiceInstruction(context);
   const grounded = context.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
   const agiInstruction = (context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_WRITING : '')
-    + (audienceForModel(context) ? AUDIENCE_WRITING : '');
+    + (audienceForModel(context) ? AUDIENCE_WRITING : '')
+    + (context.audienceLearning?.decisionTrial === 'decision-v1' && audienceForModel(context)
+      ? ' Keep the uncomfortable implication of the selected thought. Try one compact version that opens on the decision, price, or person affected. Let the last word land without explaining the lesson. Vary openings across versions. Skip routine prediction labels and generic AI setup. Use only supplied evidence for any personal detail.' : '');
   // The persisted candidate includes scoring and planning notes. The new writer
   // receives only the approved thought and its evidentiary boundary.
   const selectedThought: OriginalSelectedThought = grounded ? {

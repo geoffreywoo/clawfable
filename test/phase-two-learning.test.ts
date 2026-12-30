@@ -260,6 +260,18 @@ describe('spaced human returns in funded subject selection', () => {
     expect(emitted([winner, ...recent], [{ ...returning, status: 'posted', postedAt: iso(.5), xTweetId: '123' }])).toBe(false);
   });
 
+  it('rests a quarantined winner for a day and can fund another measured return during that window', () => {
+    const id = 'timeline:' + winner.xTweetId;
+    const blocked = { id: 'attempt', agentId: '13', type: 'original', content: 'A new pitch.', status: 'quarantined',
+      priorWinningPostId: id, quarantinedAt: iso(.1), createdAt: iso(.2) } as Tweet;
+    const other = measurement(901, 250, { postedAt: iso(32), checkedAt: iso(31), content: 'I would buy the physical factory first.' });
+    const pick = (history: TweetPerformance[], quarantined: Tweet) => build([...history, ...recent], [quarantined])
+      .find(brief => brief.sourceLane === 'banger_return')?.priorWinningPostId;
+    expect(pick([winner], blocked)).not.toBe(id);
+    expect(pick([winner, other], blocked)).toBe('timeline:' + other.xTweetId);
+    expect(pick([winner], { ...blocked, quarantinedAt: iso(1) })).toBe(id);
+  });
+
   it('uses the inclusive measured human P90 even when the median ties the threshold', () => {
     const old = { ...winner, likes: 73 };
     const history = [old, ...recent.map(row => ({ ...row, likes: 73 }))];

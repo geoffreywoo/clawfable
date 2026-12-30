@@ -102,6 +102,15 @@ class AiGenerationTimeoutError extends Error {
   }
 }
 
+/** Only a settled invalid judgment may be handed to an independent alternate.
+ * A pending or unpriced response never grants that permission. */
+export class SettledInvalidCopyAssessmentError extends Error {
+  constructor(readonly provider: AiProvider,
+    readonly usage: Pick<AiFallbackAttempt,'model'|'inputTokens'|'outputTokens'|'estimatedCostUsd'|'durationMs'>) {
+    super('copy_judgment_invalid_assessment');
+  }
+}
+
 /** Replaying this request cannot buy another eligible attempt or recover a result. */
 export class ProviderAttemptsExhaustedError extends Error {
   readonly code = 'provider_attempts_exhausted';
@@ -970,17 +979,24 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
       || (a.state === 'dispatched' && (a.reconciliationState !== 'unavailable' || !a.reconciliationReason)))) {
       throw new Error('provider_pending');
     }
-    if (invalidRecovery) throw new Error('copy_judgment_invalid_assessment');
+    const committedPrior = attempts.filter(a => a.state !== 'released');
+    const invalid = invalidRecovery ? recovered : copyContract && committedPrior.find(a =>
+      a.provider === 'google' && a.reason === 'copy_judgment_invalid_assessment');
+    if (invalid) {
+      if (invalid.state === 'settled' && Number.isFinite(invalid.observedUsd) && committedPrior.length === 1 && invalid.provider === 'google') {
+        throw new SettledInvalidCopyAssessmentError(invalid.provider, { model:invalid.model, estimatedCostUsd:invalid.observedUsd,
+          inputTokens:invalid.inputTokens ?? null, outputTokens:invalid.outputTokens ?? null, durationMs:invalid.latencyMs ?? 0 });
+      }
+      throw new Error('copy_judgment_invalid_assessment');
+    }
     if (copyContract) {
       for (const attempt of attempts) {
         if (attempt.provider !== 'google') continue;
-        if (attempt.reason === 'copy_judgment_invalid_assessment') throw new Error(attempt.reason);
         if (attempt.state !== 'released') continue;
         if (attempt.reason === 'google_copy_schema_complexity') retryJson.add(attempt.model);
         if (attempt.reason === 'copy_judgment_schema_rejected') exhausted.add(attempt.model);
       }
     }
-    const committedPrior = attempts.filter(a => a.state !== 'released');
     priorTriedModels = new Set(committedPrior.map(a => `${a.provider}:${a.model}`));
     priorPaidCount = committedPrior.length;
   }
@@ -1079,11 +1095,13 @@ export async function generateText(options: GenerateTextOptions): Promise<Genera
       if (invalidAssessment) {
         // This was a paid response. Preserve its raw receipt, never re-buy it or
         // turn malformed output into a negative editorial signal.
-        lastError = new Error(observedUsd === null ? 'provider_pending' : 'copy_judgment_invalid_assessment');
-        fallbackAttempts.push({ provider: target.provider, model: target.model, reason: 'incomplete',
-          stopReason: result.stopReason, statusCode: null, errorType: 'invalid_assessment',
-          inputTokens: result.inputTokens ?? null, outputTokens: result.outputTokens ?? null,
-          estimatedCostUsd: observedUsd, durationMs: Date.now() - attemptStartedAt });
+        const usage = { model: target.model, inputTokens: result.inputTokens ?? null, outputTokens: result.outputTokens ?? null,
+          estimatedCostUsd: observedUsd, durationMs: Date.now() - attemptStartedAt };
+        lastError = observedUsd === null ? new Error('provider_pending')
+          : reservation && paidAttempts === 1 ? new SettledInvalidCopyAssessmentError(target.provider, usage)
+          : new Error('copy_judgment_invalid_assessment');
+        fallbackAttempts.push({ ...usage, provider: target.provider, reason: 'incomplete',
+          stopReason: result.stopReason, statusCode: null, errorType: 'invalid_assessment' });
         break;
       }
       if (!result.text.trim() || incomplete) {

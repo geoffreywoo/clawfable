@@ -32,6 +32,11 @@ export function observeChoice(dimension: EditorialDimension, topic: string, text
     if (/\d/.test(text)) observed.push('quantified premise');
     if (!observed.length && text.includes('?')) observed.push('question');
   } else {
+    // A challenge to a selective standard carries meaning beyond its casing.
+    // This describes the line, without guessing the owner's reason for choosing it.
+    if (/\b(?:you|your)\b/i.test(text) && /\b(?:only|except|exempt|spares?|unless)\b/i.test(text)
+      && /\b(?:protect\w*|defend\w*|hierarchy|privilege\w*|hypocrisy|double standard)\b/i.test(text))
+      observed.push('challenges who gets protected by a selective standard');
     observed.push(text.length <= 140 ? 'compact' : text.length <= 280 ? 'single tweet length' : 'extended');
     if (/^if\b/i.test(text.trim())) observed.push('conditional opening');
     if (/\b(you|your|yours)\b/i.test(text)) observed.push('direct address');

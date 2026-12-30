@@ -1066,6 +1066,10 @@ function normalizeTweetRecord(tweet: Tweet): Tweet {
     ...tweet,
     id: String(tweet.id),
     agentId: String(tweet.agentId),
+    // Redis hash fields decode short decimal IDs as numbers, while nested
+    // repetition receipts retain the exact string. Never coerce a rounded ID.
+    priorWinningPostId: Number.isSafeInteger(tweet.priorWinningPostId)
+      ? String(tweet.priorWinningPostId) : tweet.priorWinningPostId ?? null,
     originalContent: tweet.originalContent ?? tweet.content,
     editCount: tweet.editCount ?? 0,
     lastEditedAt: tweet.lastEditedAt ?? null,
@@ -3105,6 +3109,7 @@ export async function saveGenerationRun(agentId: string, trace: GenerationRunTra
       metadata: {
         status: trace.status,
         durationMs: trace.durationMs,
+        ...(trace.decisionTrial ? { decisionTrial: trace.decisionTrial } : {}),
         estimatedCostUsd: trace.estimatedCostUsd,
         costDataStatus: trace.costDataStatus || null,
       },
