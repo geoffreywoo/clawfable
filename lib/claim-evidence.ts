@@ -133,7 +133,7 @@ export function productNameAssertions(content: string): string {
 
 function numericClaims(content: string): string[] {
   const claims: string[] = [];
-  const pattern = /(?:[$£€]\s*)?\d[\d,]*(?:\.\d+)?\s*(?:(?:-?fold\b|percentage\s+points?|percent(?:age)?|million|billion|trillion|minutes?|hours?|days?|weeks?|months?|years?|cycles?|parts?|points?|pages?|clips?|hooks?|languages?|tokens?|tons?|api\s+calls?|customers?|users?|plants?|factories?|lines?|suppliers?|samples?|models?|sensors?|chips?|racks?|boards?|incidents?|failures?|defects?|kwh|mwh|gwh|ghz|gb|tb|amps?|nm|mm|cm|kg|kw|mw|gw|kv|ms|us|ns|hz|bn|%|x|k|m|b|w|v)(?![a-z]))?/gi;
+  const pattern = /(?:[$£€]\s*)?\d[\d,]*(?:\.\d+)?\s*(?:(?:-?fold\b|percentage\s+points?|percent(?:age)?|million|billion|trillion|minutes?|hours?|days?|weeks?|months?|years?|cycles?|parts?|points?|pages?|clips?|hooks?|languages?|tokens?|tons?|api\s+calls?|customers?|users?|plants?|factories?|lines?|suppliers?|samples?|models?|sensors?|chips?|racks?|boards?|incidents?|failures?|defects?|kwh|mwh|gwh|ghz|gb|tb|amps?|nm|mm|cm|kg|mg|mcg|milligrams?|micrograms?|kw|mw|gw|kv|ms|us|ns|hz|bn|%|x|k|m|b|w|v)(?![a-z]))?/gi;
   const normalizedContent = content.replace(
     /(\d[\d,]*(?:\.\d+)?)\s*([–—-])\s*(\d[\d,]*(?:\.\d+)?)\s*(percentage\s+points?|percent(?:age)?|%)/gi,
     '$1$4$2$3$4',
@@ -142,7 +142,10 @@ function numericClaims(content: string): string[] {
   for (const match of normalizedContent.matchAll(pattern)) {
     const matchIndex = match.index || 0;
     const before = normalizedContent.slice(Math.max(0, matchIndex - 2), matchIndex);
-    if (/[a-z0-9]-$/i.test(before) || /[a-z]$/i.test(before)) continue;
+    // A model identifier can contain a hyphenated number. A measured
+    // dose still needs support when prefixed by a qualifier like "sub-".
+    const dose = /(?:mg|mcg|milligrams?|micrograms?)$/i.test(match[0]);
+    if ((!dose && /[a-z0-9]-$/i.test(before)) || /[a-z]$/i.test(before)) continue;
     const namePrefix = normalizedContent.slice(Math.max(0, matchIndex - 24), matchIndex);
     if (NON_QUANTITATIVE_NUMBER_PREFIX_RE.test(namePrefix)) continue;
 
@@ -200,6 +203,8 @@ function canonicalNumericClaim(value: string): string {
   return value
     .toLowerCase()
     .replace(/[\s,]+/g, '')
+    .replace(/milligrams?$/, 'mg')
+    .replace(/micrograms?$/, 'mcg')
     // Normalize an explicit multiplier unit, never a bare number or percent.
     .replace(/-?fold$/, 'x')
     .replace(/percentagepoints?/g, 'pp')

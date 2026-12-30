@@ -3,6 +3,14 @@ import { assessClaimEvidence, productNameAssertions } from '@/lib/claim-evidence
 import { assessGeneratedWritingPatterns, scoreWritingPatternReuse } from '@/lib/writing-patterns';
 
 describe('claim evidence', () => {
+  it('requires the right dose unit even inside a hyphenated qualifier', () => {
+    const idea = 'i’d bet a sub-50mg energy drink could find a buyer';
+    expect(assessClaimEvidence(idea).unsupportedNumbers).toEqual(['50mg']);
+    expect(assessClaimEvidence(idea, ['a pack of 50', '50 micrograms']).issue).toContain('unsupported numeric claim');
+    expect(assessClaimEvidence(idea, ['sub-50 milligrams']).issue).toBeNull();
+    expect(assessClaimEvidence('i would test model RX-50').issue).toBeNull();
+  });
+
   it('recognizes a proposed clock name without letting the name substantiate a number', () => {
     const name = 'if i were launching a low caffeine energy drink i’d just call it “3pm”';
     const options = { lockEvidenceConcepts: true, allowForecastTimingNumbers: true };

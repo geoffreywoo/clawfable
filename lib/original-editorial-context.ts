@@ -19,7 +19,7 @@ import { AUTHORED_VOICE_POLICY_VERSION } from './authored-voice-policy';
 import { GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_POLICY_VERSION } from './grounded-take-policy';
 import { EDITORIAL_STEERING_GUIDANCE_LIMIT } from './editorial-steering-policy';
 import { CONCRETE_CHOICE_POLICY } from './concrete-choice';
-import { PREMISE_RECOVERY_POLICY } from './premise-recovery';
+import { PREMISE_RECOVERY_POLICY, type PremiseRecoveryPolicy } from './premise-recovery';
 import { PREMISE_DISCOVERY_POLICY, type PremiseDiscoveryPolicy } from './premise-discovery';
 
 export const ORIGINAL_EDITORIAL_CONTEXT_VERSION = 'original-editorial-context-5';
@@ -68,7 +68,7 @@ export interface OriginalEditorialContext extends EditorialContext {
   premiseJudgePolicy?: 'owner-briefs-1';
   concreteChoicePolicy?: typeof CONCRETE_CHOICE_POLICY;
   premiseDiscoveryPolicy?: PremiseDiscoveryPolicy;
-  premiseRecoveryPolicy?: typeof PREMISE_RECOVERY_POLICY;
+  premiseRecoveryPolicy?: PremiseRecoveryPolicy;
   subject: Pick<SubjectPacket, 'subject' | 'sourceIds' | 'observedAt' | 'expiresAt' | 'permittedModes'>;
   ownerRestrictions: OriginalOwnerGuidance[];
   stylePreferences: OriginalOwnerGuidance[];

@@ -27,3 +27,5 @@ Fresh discovery trials report `recoveryPolicy`. When a source-free opinion fails
 The control arm predates premise discovery. To isolate recovery in a regression test, compare the same saved ideation response with and without the recovery marker, keeping the discovery policy and all other inputs fixed. Count eligibility, entry into writing and final selection separately.
 
 If a writer adds an unsupported explanation after a complete recovered decision, one verbatim opening per writer can compete after fresh preflight. The opening must match the recovered judgment, and the only original blocker must be the unsupported assertion. Check `draft.deterministicRepairs` for `standalone_decision`. The original paid response stays in the stage checkpoint.
+
+The second revision also recognizes an explicit product and quoted name in a launch proposal. It normalizes the private idea to the existing conditional naming form and records the full model wording. This rule cannot infer a name from a launch time. It does not rewrite public drafts.

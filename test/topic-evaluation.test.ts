@@ -200,6 +200,23 @@ describe('private original topic trials', () => {
   });
 
   it.each([
+    ['launch a low-caffeine drink named "6pm" and make the evening the pitch', 'launching a low-caffeine drink', '"6pm"'],
+    ['make a low caffeine soda called “Late Shift”', 'making a low caffeine soda', '“Late Shift”'],
+  ])('preserves an explicit hypothetical label in the action clause (%s)', async (action, product, name) => {
+    const offered = "if i were working in beverages i'd " + action;
+    recoveryHarness(offered);
+    const result = await runTopicTrial({ ...drink, trialId: crypto.randomUUID() }, commit);
+    expect(result.ideas.find(i => i.premiseRecovery)).toMatchObject({
+      publicMove: "if i were " + product + " i'd name it " + name,
+      premiseRecovery: { fullProposal: offered, outcome: 'recovered' },
+    });
+  });
+
+  it.each([
+    ['an actual launch hour', 'if i were building in beverages i’d launch a low caffeine drink at 6pm'],
+    ['a material condition', 'if i were allowed to launch it i’d sell a low caffeine drink named “6pm”'],
+    ['a quantity as a name', 'if i were working in beverages i’d launch a low caffeine drink named “40mg”'],
+    ['an attached claim', 'if i were working in beverages i’d launch a low caffeine drink named “6pm” and sales doubled'],
     ['a dose', 'if i were making a low caffeine drink i’d offer 40mg'],
     ['a spelled dose', 'if i were making a low caffeine drink i’d offer forty milligrams'],
     ['an event', 'if i were making a low caffeine drink i’d use the formula announced today'],
