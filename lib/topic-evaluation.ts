@@ -140,8 +140,8 @@ async function executeTopicTrial(request: TopicTrial, gitCommit: string, context
       : session.job.checkpoints.premiseComparisonSkipped === 'malformed_output' ? 'malformed_output' : null,
     ideas: ideas.map(({ id, publicMove, generatorRankScore, premiseRanking, premiseRecovery, status, rejectionCodes }) =>
       ({ id, publicMove, generatorRankScore, premiseRecovery, comparison: premiseRanking?.comparison, rank: premiseRanking?.score, status, rejectionCodes })),
-    drafts: drafts.map(({ id, ideaId, content, generationModel, status, rejectionCodes, editorialDecision }) =>
-      ({ id, ideaId, content, generationModel, status, rejectionCodes, score: editorialDecision?.assessment?.editorialScore })),
+    drafts: drafts.map(({ id, ideaId, content, generationModel, status, rejectionCodes, deterministicRepairs, editorialDecision }) =>
+      ({ id, ideaId, content, generationModel, status, rejectionCodes, deterministicRepairs, score: editorialDecision?.assessment?.editorialScore })),
     selected: selected.map(row => ({ id: row.draftCandidateId, ideaId: row.ideaId, content: row.content })),
   };
 }

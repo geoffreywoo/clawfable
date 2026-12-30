@@ -110,3 +110,19 @@ export async function recoverOpinionPremises(
   }
   return result;
 }
+
+/** A writer sometimes repeats the complete decision, then adds unsupported
+ * claims. Only an intact opening sentence or paragraph can stand alone.
+ * Compare normalized forms, return the writer's exact words. */
+export function standaloneRecoveredDecision(idea: IdeaCandidate, content: string, codes: string[]) {
+  if (idea.premiseRecovery?.outcome !== 'recovered' || !idea.publicMove || idea.contentMode !== 'opinion'
+    || codes.length !== 1 || codes[0] !== 'unsupported_operator_fact') return null;
+  const opening = content.match(/^([^\n]+?)(?:\n+|(?<=\.)\s+)(?=\S)/)?.[1].trim();
+  if (!opening) return null;
+  const canonical = (text: string) => {
+    const normalized = text.toLowerCase().replace(/[“”]/g, '"').replace(/’/g, "'").replace(/\.$/, '')
+      .replace(/,? i would /, " i'd ").replace(/, i'd /, " i'd ");
+    return proposedProductName(text) ? normalized.replace(/ (?:just )?(?:call|name) it /, ' name it ') : normalized;
+  };
+  return canonical(opening) === canonical(idea.publicMove) ? opening : null;
+}

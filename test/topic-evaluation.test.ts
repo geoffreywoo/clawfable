@@ -7,6 +7,7 @@ import * as account from '@/lib/account-access';
 import * as performance from '@/lib/editorial-performance';
 import * as ownership from '@/lib/owner-authorship';
 import * as soul from '@/lib/soul-parser';
+import { standaloneRecoveredDecision } from '@/lib/premise-recovery';
 import { EDITORIAL_DIMENSIONS } from '@/lib/editorial-contract';
 import { parseTopicTrial, planTopicTrial, type TopicTrial } from '@/lib/topic-evaluation';
 import { GET, POST } from '@/app/api/internal/generation/topic-evaluation/route';
@@ -157,6 +158,35 @@ describe('private original topic trials', () => {
     expect(JSON.parse(calls[2].prompt!).premises.map((p: any) => p.thought)).toContain(choice);
     expect(calls.filter(opt => opt.task === 'tweet_writing').map(opt => JSON.parse(opt.prompt!).idea.publicMove)).toContain(choice);
     unexpected.forEach(spy => expect(spy).not.toHaveBeenCalled());
+  });
+
+  it('rechecks the verbatim opening of a failed draft and sends only that opening to the copy judge', async () => {
+    const { generate } = recoveryHarness(choice);
+    const generateOrdinary = generate.getMockImplementation()!;
+    const opening = 'if i were making a low caffeine drink, i would name it "3PM"';
+    let wrote = false;
+    generate.mockImplementation(async options => {
+      const response = await generateOrdinary(options);
+      if (options.task === 'copy_judgment') {
+        expect(options.prompt).not.toContain('doubled sales');
+        expect(JSON.parse(options.prompt!).candidates.some((c: any) => c.content === opening)).toBe(true);
+      }
+      if (options.task !== 'tweet_writing' || wrote || JSON.parse(options.prompt!).idea.publicMove !== choice) return response;
+      wrote = true;
+      const batch = JSON.parse(response.text);
+      batch.drafts[0].content = opening + '\n\nthe name doubled sales today.';
+      return { ...response, text: JSON.stringify(batch) };
+    });
+    const result = await runTopicTrial({ ...drink, trialId: crypto.randomUUID() }, commit);
+    expect(result.drafts.find(d => d.content === opening)).toMatchObject({
+      deterministicRepairs: ['standalone_decision'], score: .9,
+    });
+    const idea = { contentMode: 'opinion', publicMove: choice, premiseRecovery: { outcome: 'recovered' } } as any;
+    const codes = ['unsupported_operator_fact'];
+    expect(standaloneRecoveredDecision(idea, opening + '. sales doubled today.', codes)).toBe(opening + '.');
+    expect(standaloneRecoveredDecision(idea, opening.replace('3PM', '4PM') + '\ntoday', codes)).toBeNull();
+    expect(standaloneRecoveredDecision(idea, opening + '\ntoday', [...codes, 'account_topic_blocked'])).toBeNull();
+    expect(standaloneRecoveredDecision({ ...idea, premiseRecovery: undefined }, opening + '\ntoday', codes)).toBeNull();
   });
 
   it('retains a complete name while leaving the purpose clause out of the writer prompt', async () => {

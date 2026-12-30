@@ -43,7 +43,7 @@ import {
 import { aiSpendContext, AiBudgetError, GEOFFREY_DAILY_AI_LIMIT_USD, GENERATION_RUN_LIMIT_USD, releaseAiCompletionHold } from './ai-budget';
 import { normalizeCandidateDisposition } from './candidate-disposition';
 import { jobFingerprint, queuedOriginalSiblingIds } from './generation-job';
-import { recoverOpinionPremises, type RecoveryResponse } from './premise-recovery';
+import { recoverOpinionPremises, standaloneRecoveredDecision, type RecoveryResponse } from './premise-recovery';
 import { TopicTrialSession } from './topic-trial-session';
 import { stableResearchId } from './research-utils';
 import type { DraftCandidate, IdeaCandidate, GenerationModelCallTrace, GenerationRunTrace, SemanticBlock, SourceDocument } from './types';
@@ -575,6 +575,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         });
         const raw = parseArray(response.text, 'drafts');
         if (!Array.isArray(raw) || raw.length !== 3 || raw.some(draft => draft.ideaId !== idea.id || typeof draft.content !== 'string' || draft.content.trim().length < 12)) throw new Error('malformed_output');
+        let usedOpening = false;
         return raw.map((entry, index) => {
           const content = normalizeDraftContentV2(entry.content);
           const now = new Date(session.job.createdAt).toISOString();
@@ -586,7 +587,17 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
             voiceAnchorIds: source.editorialContext.exampleRefs.map(e => e.id), evidenceIds: idea.evidenceIds,
             generationModelStack: input.modelStack, generationProvider: response.provider, generationModel: tournament ? response.providerModel || response.model : response.model,
             judgeProvider: null, judgeModel: null, judgeScore: null, mutationRound: 0, status: 'generated', rejectionCodes: [], createdAt: now, updatedAt: now };
-          return preflight(draft, idea, source);
+          const checked = preflight({ ...draft }, idea, source);
+          if (usedOpening || checked.draft.status !== 'rejected' || checked.draft.content !== content) return checked;
+          const opening = standaloneRecoveredDecision(idea, content, checked.draft.rejectionCodes);
+          if (!opening || raw.some(row => normalizeDraftContentV2(row.content) === opening)) return checked;
+          // The paid response retains the full text. Give the excerpt a fresh
+          // identity and preflight from scratch before independent review.
+          const shortened = preflight({ ...draft, id: stableResearchId('draft', draft.id, opening), content: opening,
+            deterministicRepairs: ['standalone_decision'] }, idea, source);
+          if (shortened.draft.status === 'rejected' || shortened.draft.content !== opening) return checked;
+          usedOpening = true;
+          return shortened;
         });
       },
       assess: async (evaluations, idea, subjects, includeReserves, slot) => {
