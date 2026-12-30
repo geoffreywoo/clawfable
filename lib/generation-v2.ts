@@ -2,7 +2,7 @@ import { selectionEvidence } from './audience-ranking';
 import { hasUnbackedPremise } from './editorial-specificity';
 import { continuousSelectionScore } from './editorial-selection-score';
 export { continuousSelectionScore } from './editorial-selection-score';
-import { quarantinedReturnIds, restingBrief, type BriefFailure } from './original-subject-rotation';
+import { quarantinedReturnIds, restingBrief, returnLanePause, type BriefFailure } from './original-subject-rotation';
 import { effectiveExplorationRate } from './content-style';
 import { seededBanditRandom } from './bandit-sampling';
 import type { EditorialSteeringGuidance } from './editorial-steering';
@@ -684,6 +684,8 @@ export interface GenerateTweetBatchV2Input {
   mode?: 'live' | 'manual' | 'preview';
   requireAutopostQuality?: boolean;
   allowQualityRetry?: boolean;
+  /** Current refill worker observed an empty queue and a due posting slot. */
+  dueWithEmptyQueue?: boolean;
   entitlement?: AutomationEntitlement | null;
   persistArtifacts?: boolean;
   onTrace?: (trace: GenerationRunTrace) => void;
@@ -2212,7 +2214,7 @@ export function buildGenerationBriefsV2({
   seedRotationKey = '',
   dynamicIdeaSeeds = [],
   durable = false,
-  topicOutcomeLearning, performance = [], agentId, priorBriefFailures = [], restedReturnIds,
+  topicOutcomeLearning, performance = [], agentId, priorBriefFailures = [], restedReturnIds, priorReturnLanePauseAt,
   now = new Date(),
 }: {
   count: number;
@@ -2234,6 +2236,7 @@ export function buildGenerationBriefsV2({
   topicOutcomeLearning?: EditorialTopicOutcomeLearning | null;
   priorBriefFailures?: BriefFailure[];
   restedReturnIds?: string[];
+  priorReturnLanePauseAt?: number;
   performance?: TweetPerformance[];
   agentId?: string;
   now?: Date;
@@ -2409,7 +2412,7 @@ export function buildGenerationBriefsV2({
   // Retire failed subjects before they consume the finite planning slots.
   // Explicit requests and owner topic steering above keep their original priority.
   const failures = durable ? priorBriefFailures.filter(row => row.until > now.getTime()) : [];
-  if (durable && performance.length) {
+  if (durable && performance.length && !returnLanePause(allTweets, failures, now.getTime(), priorReturnLanePauseAt)) {
     const quarantined = new Set(restedReturnIds ?? quarantinedReturnIds(allTweets, now.getTime()));
     const topics = new Map(performance.filter(row => row.topic).map(row => [row.xTweetId, row.topic]));
     for (const tweet of allTweets) if (tweet.xTweetId && tweet.topic) topics.set(tweet.xTweetId, tweet.topic);

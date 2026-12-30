@@ -110,15 +110,21 @@ function jobReport(job: GenerationJob, tweets: Tweet[]) {
   const resultTweets = tweets.filter(tweet => tweet.generationRunId === job.id && tweet.type !== 'reply'
     && (!tweet.generationSurface || tweet.generationSurface === 'original') && !tweet.followupForTweetId);
   const frozenTopicLearning = object(checkpoints.topic_outcome_learning);
+  const pause = object(checkpoints.returnLanePause);
   const validCreatedAt = Number.isFinite(job.createdAt) && Number.isFinite(new Date(job.createdAt).getTime());
   return {
     jobId: job.id, status: job.status, stage: job.stage, createdAt: validCreatedAt ? new Date(job.createdAt).toISOString() : null,
     gaps: validCreatedAt ? [] : ['job_created_at_missing_or_invalid'],
     contextPrepared: subjects.length > 0, subjects, frozenSteeringIds, contextSteeringIds,
     restedReturnIds: strings(checkpoints.restedReturnIds),
+    ...(pause ? { returnLanePause: { at: pause.at, failedJobId: pause.failedJobId,
+      quarantinedTweetIds: strings(pause.quarantinedTweetIds) } } : {}),
+    ...(typeof checkpoints.lastEmptyQueueRetryAt === 'number' ? { lastEmptyQueueRetryAt: checkpoints.lastEmptyQueueRetryAt } : {}),
     priorBriefFailures: Array.isArray(checkpoints.priorBriefFailures)
       ? checkpoints.priorBriefFailures.flatMap((failure: any) => typeof failure?.briefId === 'string'
-        ? [{ briefId: failure.briefId, jobId: failure.jobId, until: failure.until, reason: failure.reason }] : []) : [],
+        ? [{ briefId: failure.briefId, jobId: failure.jobId, until: failure.until, reason: failure.reason,
+          ...(failure.sourceLane === 'banger_return' ? { sourceLane: failure.sourceLane } : {}),
+          ...(typeof failure.restedByJobId === 'string' ? { restedByJobId: failure.restedByJobId } : {}) }] : []) : [],
     acceptedEditSignalIds: [...new Set(subjects.flatMap(subject => subject.acceptedEditSignalIds))],
     steeringCoverage: frozenSteeringIds.map(id => ({ id,
       subjectIds: subjects.filter(subject => subject.steeringIds.includes(id)).map(subject => subject.subjectId),

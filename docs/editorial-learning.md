@@ -34,6 +34,10 @@ The worker reads numeric references to prior winners as exact strings before che
 
 After a settled invalid Gemini copy assessment, the worker may use one alternate reviewer within the existing budget. It excludes both the failed provider and the writer of the drafts under review. Other drafts remain unassessed. Neither a failed model call nor an automatic quarantine counts as owner criticism.
 
+After a failed automatic return or two distinct quarantined returns in 24 hours, the worker skips automatic returns for one new job. Explicit owner requests and existing paid reserves keep their normal priority. The job report records the triggering IDs and the pause time.
+
+When the queue is empty and a post is due, the worker can start one fresh job after five minutes instead of thirty if copy review exhausted every eligible draft and reserve. The worker records the retry timestamp and can accelerate at most once per rolling hour. Provider waits, active leases, spending limits and publication checks still apply.
+
 ## Optional owner direction
 
 The authenticated `/api/agents/[id]/editorial-steering` endpoint stores direction separately from outcome feedback and account restrictions. POST accepts `requestId`, `kind` (`topic`, `take`, `copy`), `instruction`, `scope` (`one_off`, `standing`), and optional `topic`, `ideaId`, `draftId`, `expiresAt`. Use a stable requestId when retrying an owner message. Conflicting reuse returns 409. Linked candidates must belong to the account. GET returns durable records and lifecycle status; DELETE accepts `id` and a new `requestId` and revokes direction for future jobs.

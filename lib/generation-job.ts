@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { getAiOperationalState, mutateAiOperationalState } from './kv-storage';
-import { nextBriefFailures } from './original-subject-rotation';
+import { lastReturnLanePauseAt, nextBriefFailures } from './original-subject-rotation';
 import { EFFICIENT_GENERATION_POLICY } from './generation-efficiency';
 import { EXPIRED_ORIGINAL_RECEIPT_MESSAGE } from './source-validity';
 import { captureOriginalPaidRecovery, ORIGINAL_PAID_RECOVERY_KEY } from './original-paid-recovery';
@@ -14,6 +14,9 @@ export const GENERATION_JOB_NAMESPACE = 'generation-job';
 // assessment, cannot improve on replay. Preserve it in the job archive.
 const terminalCopyErrors = new Set(['copy_judgment_schema_rejected', 'copy_judgment_invalid_assessment']);
 const MALFORMED_COOLDOWN_MS = 10 * 60_000;
+const QUALITY_COOLDOWN_MS = 30 * 60_000;
+const EMPTY_RETRY_DELAY_MS = 5 * 60_000;
+const EMPTY_RETRY_INTERVAL_MS = 60 * 60_000;
 const PROVIDER_ATTEMPTS_EXHAUSTED = 'provider_attempts_exhausted';
 export function isTerminalOriginalRequest(reason: string) {
   return reason === PROVIDER_ATTEMPTS_EXHAUSTED || reason === 'malformed_output' || terminalCopyErrors.has(reason);
@@ -75,6 +78,20 @@ async function needsLegacyReviewRecheck(agentId: string, job: GenerationJob | nu
       && a.reconciliationReason === 'response_not_found' && a.responseId
       && Array.isArray(responses) && responses.includes(a.responseId));
 }
+/** One early rotation per hour when a due slot has no draft. This can only
+ * shorten the ordinary quality cooldown, never a provider, lease or budget wait. */
+export function emptyQueueRetryAt(current: GenerationJob | null): number | null {
+  if (!current || current.status !== 'failed' || current.blocker !== 'quality_empty'
+    || current.owner || current.result?.length || current.stage !== 'copy_judgment'
+    || !(current.input as { durableGeneration?: boolean })?.durableGeneration
+    || !Array.isArray(current.checkpoints.subjects_ready) || !current.checkpoints.subjects_ready.length
+    || (current.checkpoints.reserveIdeas as string[] | undefined)?.length) return null;
+  const last = current.checkpoints.lastEmptyQueueRetryAt;
+  const earliest = Math.max(current.createdAt, current.nextAttemptAt - QUALITY_COOLDOWN_MS) + EMPTY_RETRY_DELAY_MS;
+  const at = typeof last === 'number' ? Math.max(last + EMPTY_RETRY_INTERVAL_MS, earliest) : earliest;
+  return at < current.nextAttemptAt ? at : null;
+}
+
 export async function claimGenerationJob(agentId: string, input: unknown, policy: string, now = Date.now(), compatiblePolicy?: (job:GenerationJob)=>boolean,
   projectInput?: (input: unknown) => unknown): Promise<GenerationJob | null> {
   const owner = randomUUID();
@@ -98,7 +115,11 @@ export async function claimGenerationJob(agentId: string, input: unknown, policy
     const expiredBatchCooldown = current?.status === 'failed' && (current.checkpoints.expiredIdeaIds as string[] | undefined)?.length
       && ['subject_expired', 'stale_evidence'].includes(current.blocker || '');
     const sameReview = recheck && current?.id === previous?.id && current?.revision === previous?.revision;
-    if (current && !sameReview && current.nextAttemptAt > now && current.policy === policy && (current.expiresAt > now || batchCooldown || expiredBatchCooldown)) return {value: current, result: null, skip: true};
+    const refill = input as { dueWithEmptyQueue?: boolean; durableGeneration?: boolean; surface?: string; mode?: string };
+    const earlyAt = isPrimaryAgentId(agentId) && refill?.dueWithEmptyQueue === true && refill.durableGeneration
+      && refill.mode === 'live' && refill.surface === 'original' ? emptyQueueRetryAt(current) : null;
+    const earlyRetry = earlyAt !== null && now >= earlyAt && current!.nextAttemptAt > now && current!.policy === policy;
+    if (current && !sameReview && !earlyRetry && current.nextAttemptAt > now && current.policy === policy && (current.expiresAt > now || batchCooldown || expiredBatchCooldown)) return {value: current, result: null, skip: true};
     const hasReserve = current?.status === 'queued' && (current.checkpoints.reserveIdeas as string[] || []).length > 0;
     const reparse = current?.blocker === 'malformed_output' && current.policy !== policy;
     const reusable = current && (current.policy === policy || compatiblePolicy?.(current)) && current.expiresAt > now
@@ -110,8 +131,14 @@ export async function claimGenerationJob(agentId: string, input: unknown, policy
       stage: 'subject_ready', status: 'running', blocker: null, nextAttemptAt: 0, failures: 0, checkpoints: {},
     };
     if (!reusable && isPrimaryAgentId(agentId)) {
+      const lastRetry = current?.checkpoints.lastEmptyQueueRetryAt;
+      if (earlyRetry) value.checkpoints.lastEmptyQueueRetryAt = now;
+      else if (typeof lastRetry === 'number' && lastRetry + EMPTY_RETRY_INTERVAL_MS > now)
+        value.checkpoints.lastEmptyQueueRetryAt = lastRetry;
       const failures = nextBriefFailures(current, now);
       if (failures.length) value.checkpoints.priorBriefFailures = failures;
+      const pausedAt = lastReturnLanePauseAt(current, now);
+      if (pausedAt) value.checkpoints.priorReturnLanePauseAt = pausedAt;
     }
     if (sameReview) value.checkpoints = { ...value.checkpoints, legacyReviewRechecked: true };
     if (reusable && current.policy !== policy) {
@@ -265,7 +292,7 @@ export class GenerationJobSession {
       status:result.length ? 'assessed' : operational ? 'deferred' : 'failed',
       blocker:result.length ? null : jobBudgetExhausted ? 'budget_job_exhausted' : dailyBudgetExhausted ? 'budget_daily_exhausted' : this.deferred ? 'stage_deferred' : reserve ? 'reserve_ready' : outcome,
       failures:current.failures + (operational && !this.deferred && !reserve && !dailyBudgetExhausted ? 1 : 0),
-      nextAttemptAt: result.length ? 0 : dailyBudgetExhausted ? nextAiBudgetDayAt(now) : now + (reserve || this.deferred ? 1000 : jobBudgetExhausted || terminalCopyError || ['quality_empty','no_qualified_context'].includes(outcome) ? 30*60_000 : Math.min(120,10*2**current.failures)*60_000),
+      nextAttemptAt: result.length ? 0 : dailyBudgetExhausted ? nextAiBudgetDayAt(now) : now + (reserve || this.deferred ? 1000 : jobBudgetExhausted || terminalCopyError || ['quality_empty','no_qualified_context'].includes(outcome) ? QUALITY_COOLDOWN_MS : Math.min(120,10*2**current.failures)*60_000),
       owner:result.length ? current.owner : null,leaseUntil:result.length ? current.leaseUntil : 0}));
   }
 }

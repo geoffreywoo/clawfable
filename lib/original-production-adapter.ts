@@ -49,7 +49,7 @@ import type { RankedPublishingCandidate } from './publishing-candidate';
 import { compareQueueChallenge } from './queue-challenge';
 import { activeEditorialSteering, claimEditorialSteeringForJob, completeEditorialSteeringJob, type EditorialSteeringGuidance } from './editorial-steering';
 import { selectApprovedEditExamples } from './learning-loop';
-import { quarantinedReturnIds, type BriefFailure } from './original-subject-rotation';
+import { quarantinedReturnIds, returnLanePause, type BriefFailure } from './original-subject-rotation';
 import { buildOriginalRepetitionContext } from './original-repetition';
 import { buildEditorialTopicOutcomeLearning, editorialTopicOutcomePriorFor, type EditorialTopicOutcomeLearning } from './editorial-topic-learning';
 import { buildProductionVoiceStylePreferences, resolveAgentBlogWritingGuide } from './blog-writing-guide';
@@ -435,11 +435,16 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
             return null;
           }
         });
-        const restedReturnIds = target ? [] : quarantinedReturnIds(input.allTweets, Date.now());
+        const now = new Date();
+        const priorBriefFailures = session.job.checkpoints.priorBriefFailures as BriefFailure[] || [];
+        const priorReturnLanePauseAt = Number(session.job.checkpoints.priorReturnLanePauseAt || 0);
+        const restedReturnIds = target ? [] : quarantinedReturnIds(input.allTweets, now.getTime());
+        const pause = !target && !input.requestedTopic
+          ? returnLanePause(input.allTweets, priorBriefFailures, now.getTime(), priorReturnLanePauseAt) : undefined;
         const build = (requestedTopic?: string | null) => buildGenerationBriefsV2({ count: 1, requestedTopic, stories, documents,
           voiceProfile: input.voiceProfile, analysis: input.analysis, learnings: input.learnings, style: input.style,
           trending: input.trending, allTweets: input.allTweets, signals: input.signals, blocks, recentIdeas,
-          priorBriefFailures: session.job.checkpoints.priorBriefFailures as BriefFailure[] | undefined, restedReturnIds,
+          priorBriefFailures, restedReturnIds, priorReturnLanePauseAt, now,
           seedRotationKey: runId, dynamicIdeaSeeds, durable: true, topicOutcomeLearning, agentId: input.agentId, performance: performance || [] });
         const combined = target ? [target.brief] : rankOriginalSubjects(build, { runId, requestedTopic: input.requestedTopic, durable: true, steering,
           style: input.style, voiceProfile: input.voiceProfile });
@@ -449,6 +454,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         // Existing receipt/status readers address this stable artifact name.
         await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, briefs: subjects,
           ...(restedReturnIds.length ? { restedReturnIds } : {}),
+          ...(pause ? { returnLanePause: pause } : {}),
           editorialSteeringUse: { contextIds, topicSelectionId: topicSelectionId || null,
             omittedIds: steering.filter(row => !contextIds.includes(row.id) && row.id !== topicSelectionId).map(row => row.id) } } }));
         return subjects;

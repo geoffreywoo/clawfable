@@ -44,7 +44,7 @@ import { buildEditorialTopicOutcomeLearning } from './editorial-topic-learning';
 import { getCuratedEntityMentionPolicyIssue } from './entity-mentions';
 import { getFrontierIdeaSeeds } from './frontier-idea-seeds';
 import { buildGenerationContext } from './generation-context';
-import { nextBriefFailures } from './original-subject-rotation';
+import { lastReturnLanePauseAt, nextBriefFailures } from './original-subject-rotation';
 import { durableGenerationEnabled, getGenerationJob, jobFingerprint } from './generation-job';
 import { buildGenerationQualityAudit } from './generation-quality-audit';
 import {
@@ -626,8 +626,9 @@ export async function getOperatorTopics(params: OperatorTopicsParams = {}) {
   });
 
   const durable = durableGenerationEnabled(agent.id, context.settings);
-  const priorBriefFailures = durable && !requestedTopic
-    ? nextBriefFailures(await getGenerationJob(agent.id).catch(() => null), Date.now()) : [];
+  const priorJob = durable && !requestedTopic ? await getGenerationJob(agent.id).catch(() => null) : null;
+  const priorBriefFailures = nextBriefFailures(priorJob, Date.now());
+  const priorReturnLanePauseAt = lastReturnLanePauseAt(priorJob, Date.now());
   const effectiveAnalysis = analysis || buildFallbackAnalysis(agent.id);
   const runId = `codex-topics:${agent.id}:${new Date().toISOString().slice(0, 13)}`;
   const build = (requestedTopic?: string | null) => buildGenerationBriefsV2({
@@ -647,7 +648,7 @@ export async function getOperatorTopics(params: OperatorTopicsParams = {}) {
     dynamicIdeaSeeds,
     durable,
     topicOutcomeLearning,
-    seedRotationKey: runId, performance, agentId: agent.id, priorBriefFailures,
+    seedRotationKey: runId, performance, agentId: agent.id, priorBriefFailures, priorReturnLanePauseAt,
   });
   const plannedBriefs = rankOriginalSubjects(build, { runId, requestedTopic, durable, style: context.style,
     steering: selectEditorialSteeringRows(steering, runId).selected, voiceProfile: context.voiceProfile });

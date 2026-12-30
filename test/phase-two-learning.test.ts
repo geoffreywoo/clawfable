@@ -9,6 +9,7 @@ import { observedEditorialExamples, editorialExamplesForTopic, buildCriticCalibr
 import { getPredictedOutcomeValue } from '@/lib/learning-snapshot';
 import { DEFAULT_CONTENT_STYLE, effectiveExplorationRate } from '@/lib/content-style';
 import { buildGenerationBriefsV2, rankOriginalSubjects } from '@/lib/generation-v2';
+import type { BriefFailure } from '@/lib/original-subject-rotation';
 import { buildOriginalRepetitionContext } from '@/lib/original-repetition';
 import { buildOriginalEditorialContext, ORIGINAL_EDITORIAL_CONTEXT_MAX_CHARS } from '@/lib/original-editorial-context';
 import { originalModelContext } from '@/lib/original-prompts';
@@ -216,7 +217,9 @@ describe('spaced human returns in funded subject selection', () => {
     expect(briefs).toContainEqual(expect.objectContaining({ topic, sourceLane: 'manual_core_exploit', trendTopicId: null }));
   });
 
-  const build = (history: TweetPerformance[], tweets: Tweet[] = []) => buildGenerationBriefsV2({
+  const build = (history: TweetPerformance[], tweets: Tweet[] = [],
+    options: { priorBriefFailures?: BriefFailure[]; priorReturnLanePauseAt?: number; requestedTopic?: string } = {}) => buildGenerationBriefsV2({
+    ...options,
     agentId: '13', count: 1, stories: [], documents: [], trending: null, allTweets: tweets, performance: history,
     voiceProfile: profile, style: DEFAULT_CONTENT_STYLE, analysis: { engagementPatterns: { topTopics: [], viralThreshold: 100 } } as AccountAnalysis,
     learnings: null, now: new Date(now), durable: true,
@@ -270,6 +273,22 @@ describe('spaced human returns in funded subject selection', () => {
     expect(pick([winner], blocked)).not.toBe(id);
     expect(pick([winner, other], blocked)).toBe('timeline:' + other.xTweetId);
     expect(pick([winner], { ...blocked, quarantinedAt: iso(1) })).toBe(id);
+  });
+
+  it('skips proactive returns for a single round before considering a different eligible winner', () => {
+    const history = [winner, ...recent];
+    const quarantines = ['12583', '12438'].map((id, i) => ({ id: String(i), agentId: '13', type: 'original',
+      status: 'quarantined', priorWinningPostId: id, quarantinedAt: iso(.1), createdAt: iso(.2) } as Tweet));
+    const failed: BriefFailure = { briefId: 'other-return', jobId: 'last', sourceLane: 'banger_return', reason: 'quality_empty', until: now + 1000 };
+    for (const subjects of [build(history, quarantines), build(history, [], { priorBriefFailures: [failed] })]) {
+      expect(subjects.length).toBeGreaterThan(0);
+      expect(subjects.some(b => b.sourceLane === 'banger_return')).toBe(false);
+    }
+    const resumed = build(history, quarantines, { priorReturnLanePauseAt: now - 500 });
+    expect(resumed.find(b => b.sourceLane === 'banger_return')?.priorWinningPostId).toBe('timeline:' + winner.xTweetId);
+    const directed = build(history, quarantines, { requestedTopic: 'AI', priorBriefFailures: [failed] });
+    expect(directed[0]?.topic).toBe('AI');
+    expect(build(history, [], { priorBriefFailures: [{ ...failed, until: now }] }).some(b => b.sourceLane === 'banger_return')).toBe(true);
   });
 
   it('uses the inclusive measured human P90 even when the median ties the threshold', () => {
