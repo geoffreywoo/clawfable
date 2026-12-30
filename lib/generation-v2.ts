@@ -2,7 +2,7 @@ import { selectionEvidence } from './audience-ranking';
 import { hasUnbackedPremise } from './editorial-specificity';
 import { continuousSelectionScore } from './editorial-selection-score';
 export { continuousSelectionScore } from './editorial-selection-score';
-import { quarantinedReturnIds, restingBrief, returnLanePause, type BriefFailure } from './original-subject-rotation';
+import { quarantinedReturnIds, relatedReturnReason, restingBrief, returnLanePause, type BriefFailure } from './original-subject-rotation';
 import { effectiveExplorationRate } from './content-style';
 import { seededBanditRandom } from './bandit-sampling';
 import type { EditorialSteeringGuidance } from './editorial-steering';
@@ -14,7 +14,7 @@ import { ORIGINAL_PROMPT_VERSION, originalModelContext, originalTakeMode } from 
 import { authoredVoiceInstruction } from './authored-voice-policy';
 import { assessSourceCopy, bindSourceCopyAssessment, SOURCE_COPY_ASSESSMENT_VERSION, SOURCE_COPY_JUDGMENT_SCHEMA, SOURCE_COPY_JUDGE_GUIDANCE, type SourceCopyAssessment } from './source-copy-assessment';
 import { createOriginalAssessmentReceipt, getOriginalAssessmentReceiptIssue } from './original-assessment-receipt';
-import { buildOriginalRepetitionContext, assessOriginalRepetition, compactOriginalRepetitionContext, matchesOriginalCopy, matchesRecentOriginalStory, matchesRecentOriginalSource, sameOriginalSource, hasNewOriginalDevelopment, isProactiveReturnWinner, hasRequiredReturnProof, parseOriginalRepetitionAssessment, type OriginalRepetitionComparator, type OriginalRepetitionContext } from './original-repetition';
+import { unionHumanOriginals, buildOriginalRepetitionContext, assessOriginalRepetition, compactOriginalRepetitionContext, matchesOriginalCopy, matchesRecentOriginalStory, matchesRecentOriginalSource, sameOriginalSource, hasNewOriginalDevelopment, isProactiveReturnWinner, hasRequiredReturnProof, parseOriginalRepetitionAssessment, type OriginalRepetitionComparator, type OriginalRepetitionContext } from './original-repetition';
 import { finalCopyRejectionCodes } from './final-copy-policy';
 import { finishAlternateReview, originalModelRequestKey, runOriginalModelStage } from './original-model-stage';
 import { EDITORIAL_PRINCIPLES as DURABLE_EDITORIAL_CONTRACT, editorialAssessmentRequest, EDITORIAL_ASSESSMENT_SCHEMA, parseEditorialAssessment, candidateEditorialDecision, editorialHash, type EditorialAssessment } from './editorial-contract';
@@ -2214,7 +2214,7 @@ export function buildGenerationBriefsV2({
   seedRotationKey = '',
   dynamicIdeaSeeds = [],
   durable = false,
-  topicOutcomeLearning, performance = [], agentId, priorBriefFailures = [], restedReturnIds, priorReturnLanePauseAt,
+  topicOutcomeLearning, performance = [], agentId, priorBriefFailures = [], restedReturnIds, priorReturnLanePauseAt, onRelatedReturn,
   now = new Date(),
 }: {
   count: number;
@@ -2237,6 +2237,7 @@ export function buildGenerationBriefsV2({
   priorBriefFailures?: BriefFailure[];
   restedReturnIds?: string[];
   priorReturnLanePauseAt?: number;
+  onRelatedReturn?: (tweetId: string, restedId: string, reason: string) => void;
   performance?: TweetPerformance[];
   agentId?: string;
   now?: Date;
@@ -2414,6 +2415,19 @@ export function buildGenerationBriefsV2({
   const failures = durable ? priorBriefFailures.filter(row => row.until > now.getTime()) : [];
   if (durable && performance.length && !returnLanePause(allTweets, failures, now.getTime(), priorReturnLanePauseAt)) {
     const quarantined = new Set(restedReturnIds ?? quarantinedReturnIds(allTweets, now.getTime()));
+    const failedReturns = new Set(failures.filter(row => row.sourceLane === 'banger_return').map(row => row.briefId));
+    // Compare only with the original sources of current failures. Never
+    // extend the timer, follow a chain of matches or affect a directed brief.
+    const restingSources = !requestedTopic && (quarantined.size || failedReturns.size)
+      ? unionHumanOriginals(allTweets, performance, agentId).filter(row => row.status === 'posted'
+        && (quarantined.has(row.id) || (failedReturns.size && failedReturns.has(stableResearchId('brief', 'banger-return', row.id)))))
+      : [];
+    const matchesRested = (post: OriginalRepetitionComparator) => restingSources.some(source => {
+      const reason = relatedReturnReason(post.content, source.content);
+      if (!reason) return false;
+      onRelatedReturn?.(post.tweetId, source.id, reason);
+      return true;
+    });
     const topics = new Map(performance.filter(row => row.topic).map(row => [row.xTweetId, row.topic]));
     for (const tweet of allTweets) if (tweet.xTweetId && tweet.topic) topics.set(tweet.xTweetId, tweet.topic);
     const returnTopic = (post: OriginalRepetitionComparator) => {
@@ -2442,6 +2456,7 @@ export function buildGenerationBriefsV2({
     const preferReturn = (post: OriginalRepetitionComparator) => isProactiveReturnWinner(post, now.getTime())
       && !quarantined.has(post.tweetId)
       && !restingBrief(failures, { id: stableResearchId('brief', 'banger-return', post.tweetId), qualifiedClaimIds: [] })
+      && !matchesRested(post)
       && portfolioAllowsTopic(post.content) && portfolioAllowsTopic(returnTopic(post))
       && !blocks.some(block => matchesDurableRejectedSubject(block, post.content + ' ' + returnTopic(post)));
     const history = buildOriginalRepetitionContext({ tweets: allTweets, performance, agentId, preferReturn,

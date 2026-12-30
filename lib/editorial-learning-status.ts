@@ -117,6 +117,9 @@ function jobReport(job: GenerationJob, tweets: Tweet[]) {
     gaps: validCreatedAt ? [] : ['job_created_at_missing_or_invalid'],
     contextPrepared: subjects.length > 0, subjects, frozenSteeringIds, contextSteeringIds,
     restedReturnIds: strings(checkpoints.restedReturnIds),
+    ...(Array.isArray(checkpoints.relatedReturnRests) ? { relatedReturnRests: checkpoints.relatedReturnRests.flatMap(row =>
+      typeof row?.tweetId === 'string' && typeof row.restedId === 'string' && typeof row.reason === 'string'
+        ? [{ tweetId: row.tweetId, restedId: row.restedId, reason: row.reason }] : []) } : {}),
     ...(pause ? { returnLanePause: { at: pause.at, failedJobId: pause.failedJobId,
       quarantinedTweetIds: strings(pause.quarantinedTweetIds) } } : {}),
     ...(typeof checkpoints.lastEmptyQueueRetryAt === 'number' ? { lastEmptyQueueRetryAt: checkpoints.lastEmptyQueueRetryAt } : {}),
