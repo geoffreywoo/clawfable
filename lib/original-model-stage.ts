@@ -93,7 +93,7 @@ export async function runOriginalModelStage(
     ...spendContext,
     agentId: session.agentId,
     runId: session.job.id,
-    operation: 'generation',
+    operation: spendContext.evaluation ? 'evaluation' : 'generation',
     allocationPolicy: true,
     runLimitUsd: Math.min(limit, GENERATION_RUN_LIMIT_USD),
     requestKey: key,
