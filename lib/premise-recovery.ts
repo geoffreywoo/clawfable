@@ -5,7 +5,8 @@ import type { OriginalPrompt } from './original-prompts';
 import { significantResearchTokens } from './research-utils';
 import type { IdeaCandidate } from './types';
 
-export const PREMISE_RECOVERY_POLICY = 'hypothetical-1';
+export const PREMISE_RECOVERY_POLICY = 'hypothetical-2';
+export type PremiseRecoveryPolicy = 'hypothetical-1' | typeof PREMISE_RECOVERY_POLICY;
 type Subject = GenerationBriefV2 & { editorialContext: OriginalEditorialContext };
 type Row = Record<string, unknown>;
 type Target = { idea: IdeaCandidate; index: number; subject: Subject };
@@ -16,7 +17,8 @@ export type RecoveryResponse = { proposals: Row[]; skipped?: 'budget_exhausted' 
 function targetsFor(ideas: IdeaCandidate[], subjects: Subject[]): Target[] {
   return ideas.flatMap((idea, index) => {
     const subject = subjects.find(s => s.id === idea.briefId);
-    return subject?.editorialContext.premiseRecoveryPolicy === PREMISE_RECOVERY_POLICY
+    const policy = subject?.editorialContext.premiseRecoveryPolicy;
+    return subject && (policy === PREMISE_RECOVERY_POLICY || policy === 'hypothetical-1')
       && subject.evidenceMode === 'operator_opinion' && !subject.sourceDocumentIds.length
       && !subject.editorialContext.subject.sourceIds.length && subject.editorialContext.subject.permittedModes.includes('opinion')
       && idea.contentMode === 'opinion' && !idea.evidenceIds.length && idea.publicMove
@@ -43,14 +45,27 @@ function proposalPrompt(targets: Target[]): OriginalPrompt {
   };
 }
 
+// A private proposal can put the action after the conditional. Translate
+// only an explicit product + literal name into the existing proposal form.
+// Never infer a label from a consumption time, or remove a material condition.
+function proposedLaunch(text: string) {
+  const action = /^if i were (?:building|working|starting out) in [a-z-]+(?: [a-z-]+){0,2},? i(?:['’]d| would) (launch|make|build|sell|start) (an? [a-z-]+(?: [a-z-]+){0,5}) (?:named|called) ("[^"\n]{1,40}"|“[^“”\n]{1,40}”)(?: and make (?:the |that )?[a-z -]{1,60} (?:brand|pitch|positioning))?\.?$/i.exec(text);
+  if (!action) return null;
+  const [, verb, product, label] = action;
+  const gerund = verb.toLowerCase().replace(/e$/, '') + 'ing';
+  const proposed = "if i were " + gerund + ' ' + product + " i'd name it " + label;
+  return proposedProductName(proposed) ? proposed : null;
+}
+
 // Separate a complete, literal name from an appended purpose phrase. Do
 // this only inside private recovery, never by editing a public draft. The
 // returned choice must still pass the normal operator and duplicate checks.
-function decisionText(text: string, idea: IdeaCandidate): string | null {
+function decisionText(text: string, idea: IdeaCandidate, policy: PremiseRecoveryPolicy): string | null {
   if (text.length > 220 || !/^if i (?:were|had to) [^.!?;:\n]+? i(?:['’]d| would) [^.!?;:\n]+\.?$/i.test(text)) return null;
   if (/\b(?:because|since|given that|now that|according to|due to|so that|guarantees?|cures?|prevents?|treats?|proven|milligrams?|micrograms?|grams?|mg|mcg|percent|million|billion)\b/i.test(text)) return null;
   const purpose = /^(.+?["”]) to [a-z][a-z ’'-]+\.?$/i.exec(text);
-  const choice = purpose && proposedProductName(purpose[1]) ? purpose[1] : text;
+  const named = policy === PREMISE_RECOVERY_POLICY ? proposedLaunch(text) : null;
+  const choice = named ?? (purpose && proposedProductName(purpose[1]) ? purpose[1] : text);
   if (/[\d@%$]/.test(choice) && !proposedProductName(choice)) return null;
   const tokens = (value: string) => significantResearchTokens(value.replace(/-/g, ' '));
   const anchors = new Set(tokens(idea.publicMove!));
@@ -73,7 +88,7 @@ export async function recoverOpinionPremises(
   const { proposals, skipped } = await propose(proposalPrompt(targets));
   const complete = proposals.length === targets.length && targets.every(t => proposals.filter(p => p.id === t.idea.id).length === 1);
   const rows = raw.slice(), result = ideas.slice();
-  for (const { idea, index } of targets) {
+  for (const { idea, index, subject } of targets) {
     const proposal = complete ? proposals.find(p => p.id === idea.id) : undefined;
     const offered = typeof proposal?.choice === 'string' ? proposal.choice.trim() : null;
     const score = proposal?.rankScore;
@@ -86,7 +101,7 @@ export async function recoverOpinionPremises(
       keep(skipped ?? 'malformed_output');
       continue;
     }
-    const choice = decisionText(offered, idea);
+    const choice = decisionText(offered, idea, subject.editorialContext.premiseRecoveryPolicy!);
     if (!choice) {
       keep(offered ? 'invalid_choice' : 'abstained');
       continue;
