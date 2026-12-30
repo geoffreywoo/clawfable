@@ -115,3 +115,13 @@ The median reach and median profile clicks per 1,000 impressions must favor the 
 Only approved copy can receive these adjustments. The same rule applies to both writing trial groups. A complete match to at least two observed traits of one choice in the brief’s scoped owner preferences can add 0.008 once. Premise choices apply during idea selection and wording choices apply during draft selection. Owner votes reserved for evaluation do not supply preferences. The system never subtracts points for missing a preference.
 
 Inspect `premiseRanking` on ideas, `scoreProvenance.selectionEvidence` on drafts and `assessmentReceipt.tournamentComparison` on jointly judged candidates. These preserve the base scores, adjustments and resulting ranks when evidence is present. The engagement forecast stays separate. Blind benchmark replay uses the original frozen evidence, so a later viral post cannot change an earlier answer. These associations guide close choices. They do not establish that a feature caused an audience response.
+
+## Expressing an opinion through a decision
+
+Fresh owner briefs freeze `concrete-choice-1`. When appropriate, one of the three existing alternatives shows a decision a reader can use to infer the author's view. A product name can suggest when to use it. A default or a contract term can convey a view on a different subject. The other alternatives stay independent. Editors compare the strength of the inferred argument. There is no length, keyword or naming bonus and no additional model call.
+
+For accepted naming edits, the original pair stays on the private record. The model receives the transferable lesson or an explicit editorial reason through the edit example. Earlier pairs qualify under the same holdout and supersession rules. The private learning report shows `concreteChoicePolicy` and, separately, `nameEditSignalIds` when an edit was included. Inclusion establishes exposure only. It proves neither personal authorship nor improved audience response.
+
+A complete hypothetical name proposal can use a clock label. The label cannot substantiate a numerical claim. Actual launches, additional assertions, doses, company mentions, evidence, repetition and publication checks retain their usual requirements. An in-flight original without the policy keeps its prior prompt and candidate eligibility.
+
+To evaluate a change, replay a frozen pre-edit brief without the correction, compare the original and updated prompts blind, then check the generated copy through the real preflight. Include an unrelated subject to check transfer. Keep offline editor rankings separate from measured outcomes on published posts.

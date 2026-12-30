@@ -1,3 +1,5 @@
+import { proposedProductName } from './concrete-choice';
+
 export interface ClaimEvidenceAssessment {
   risk: number;
   hasPersonalExperienceClaim: boolean;
@@ -10,6 +12,8 @@ export interface ClaimEvidenceAssessment {
 }
 
 export interface ClaimEvidenceOptions {
+  /** False only when replaying a frozen original from before this policy. */
+  allowProposedNames?: boolean;
   lockEvidenceConcepts?: boolean | 'asserted';
   allowForecastTimingNumbers?: boolean;
 }
@@ -116,6 +120,15 @@ function personalClaimIsSupported(content: string, supportTexts: string[]): bool
   }
 
   return false;
+}
+
+// Mask just the subjunctive launch verb and clock label, leaving the rest
+// for standard claim checks, including spelled-out quantities.
+export function productNameAssertions(content: string): string {
+  const kind = proposedProductName(content);
+  if (!kind) return content;
+  const assertion = content.replace(/^(\s*if (?:i|we) were )launching\b/i, '$1considering');
+  return kind === 'clock' ? assertion.replace(/\d{1,2} ?[ap]m/i, 'label') : assertion;
 }
 
 function numericClaims(content: string): string[] {
@@ -288,13 +301,15 @@ export function assessClaimEvidence(
   const assertions = withoutHypotheticalOperatorRole(content);
   const hasPersonalExperienceClaim = PERSONAL_EXPERIENCE_PATTERNS.some((pattern) => pattern.test(assertions));
   const personalExperienceSupported = !hasPersonalExperienceClaim || personalClaimIsSupported(content, cleanSupport);
+  const numericContent = options.allowProposedNames === false ? content : productNameAssertions(content);
+  const numericSupport = options.allowProposedNames === false ? cleanSupport : cleanSupport.map(productNameAssertions);
   const allowedForecastTiming = options.allowForecastTimingNumbers
     ? forecastTimingClaims(content)
     : new Set<string>();
-  const unsupportedNumbers = numericClaims(content).filter((claim) => (
-    !allowedForecastTiming.has(claim) && !numericClaimSupported(claim, cleanSupport)
+  const unsupportedNumbers = numericClaims(numericContent).filter((claim) => (
+    !allowedForecastTiming.has(claim) && !numericClaimSupported(claim, numericSupport)
   ));
-  const crossClaimNumericSynthesis = crossClaimNumbers(content, cleanSupport);
+  const crossClaimNumericSynthesis = crossClaimNumbers(numericContent, numericSupport);
   const conceptClaims = options.lockEvidenceConcepts === 'asserted'
     ? content.split(/(?<=[.!?])\s+|\n+/).filter(assertsExternalMechanism).join(' ') : content;
   const unsupportedConcepts = options.lockEvidenceConcepts ? unsupportedEvidenceConcepts(conceptClaims, cleanSupport) : [];

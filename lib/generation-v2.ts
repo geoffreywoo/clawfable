@@ -21,6 +21,7 @@ import { EDITORIAL_PRINCIPLES as DURABLE_EDITORIAL_CONTRACT, editorialAssessment
 import { blendCalibratedOutcome, criticCalibratorFeatures, extractCalibratorFeatures, predictOutcomeCalibrator, OUTCOME_CALIBRATOR_VERSION, type OutcomeCalibrator } from './outcome-calibrator';
 import { ORIGINAL_PRODUCTION_VERSION, ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, originalEditorialPreflightBlockers, breakoutTakeRankScore, type OriginalEditorialDecision } from './original-editorial-policy';
 import { GROUNDED_TAKE_POLICY_VERSION } from './grounded-take-policy';
+import { CONCRETE_CHOICE_POLICY } from './concrete-choice';
 import { buildSubjectPacket, type SubjectPacket } from './subject-packet';
 import { attributedSourceClaim, EXPIRED_ORIGINAL_RECEIPT_MESSAGE, isCurrentSourceEvidence, sourceEvidenceWindow } from './source-validity';
 import { GenerationJobSession, claimGenerationJob, claimChallengeJob, jobFingerprint, GENERATION_JOB_VERSION, retireGenerationCanary } from './generation-job';
@@ -102,7 +103,7 @@ import {
   upsertDraftCandidates,
   upsertIdeaCandidates,
 } from './kv-storage';
-import { assessClaimEvidence, withoutHypotheticalOperatorRole } from './claim-evidence';
+import { assessClaimEvidence, withoutHypotheticalOperatorRole, productNameAssertions } from './claim-evidence';
 import {
   assessAccountTaste,
   buildGeoffreyNativeV2WriterContract,
@@ -119,7 +120,7 @@ import {
 import { getAutonomyConfidenceThreshold } from './autonomy-policy';
 import { isUnderTestedBanditArm, scoreLearnedArmPrior, scoreTopicBanditSignal, type TopicBanditSignal } from './bandit';
 import { DYNAMIC_SEED_TTL_DAYS, pruneExpiredDynamicSeeds, type DynamicIdeaSeed } from './seed-synthesis';
-import { selectApprovedEditExamples, type ApprovedEditExample } from './learning-loop';
+import { modelEditExample, selectApprovedEditExamples, type ApprovedEditExample } from './learning-loop';
 import { editorialTopicKey, editorialTopicOutcomePriorFor, type EditorialTopicOutcomeLearning, type EditorialTopicOutcomePrior } from './editorial-topic-learning';
 import { canonicalizeLearningTopic } from './learning-topic';
 import { getAuthorityProofIssue } from './virality-signals';
@@ -3628,6 +3629,14 @@ function ideaText(idea: Pick<IdeaCandidate, 'publicMove' | 'claim' | 'tension' |
   return `${ideaPublicMove(idea)} ${idea.claim} ${idea.tension} ${idea.implication}`;
 }
 
+// A literal name proposal can occupy one field. Preserve all other claims
+// in the combined check, including numbers and factual assertions elsewhere.
+function ideaAssertionText(idea: IdeaCandidate): string {
+  return [ideaPublicMove(idea), idea.claim, idea.tension, idea.implication]
+    .map(field => productNameAssertions(String(field)))
+    .join(' ');
+}
+
 /** Shared by the legacy and durable writers; the final gate enforces the same rule. */
 function buildVerifiedEntityMentionPolicyV2(verifiedEntityMentions: VerifiedEntityMention[]) {
   return {
@@ -3922,13 +3931,13 @@ export function isGenericInvestorSelectionTemplateV2(content: string): boolean {
   return /^(?:the\s+)?(?:[a-z0-9&+/-]+\s+){0,6}(?:startup|company|agent|product)\s+i(?:['’]d|\s+would)\s+(?:back|buy|bet\s+on)\b/i.test(opening);
 }
 
-export function hasUnsupportedOperatorEvidenceV2(text: string, lockEvidenceConcepts = true, now = Date.now()): boolean {
+export function hasUnsupportedOperatorEvidenceV2(text: string, lockEvidenceConcepts = true, now = Date.now(), allowProposedNames = true): boolean {
   const explicitNearTermForecast = hasExplicitNearTermOperatorForecast(text);
-  const assessment = assessClaimEvidence(text, [], { allowForecastTimingNumbers: explicitNearTermForecast,
+  const assessment = assessClaimEvidence(text, [], { allowProposedNames, allowForecastTimingNumbers: explicitNearTermForecast,
     lockEvidenceConcepts: lockEvidenceConcepts ? 'asserted' : false });
   const unsupportedNumbers = OPERATOR_SPECULATIVE_NUMBER_POSTURE.test(text)
-    ? assessClaimEvidence(withoutSpeculativeOperatorNumbers(text, now), []).unsupportedNumbers : assessment.unsupportedNumbers;
-  return unsupportedOperatorFact(withoutHypotheticalOperatorRole(text), now)
+    ? assessClaimEvidence(withoutSpeculativeOperatorNumbers(text, now), [], { allowProposedNames }).unsupportedNumbers : assessment.unsupportedNumbers;
+  return unsupportedOperatorFact(withoutHypotheticalOperatorRole(allowProposedNames ? productNameAssertions(text) : text), now)
     || !assessment.personalExperienceSupported || unsupportedNumbers.length > 0
     || assessment.unsupportedQuotes.length > 0 || assessment.unsupportedEvidenceConcepts.length > 0;
 }
@@ -4225,6 +4234,8 @@ export function normalizeIdeaCandidatesV2({
     if (!brief) return [];
     const originalContext = simpleContract
       ? (brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext : undefined;
+    // Preserve the qualified set (and paid judge request key) on resumed jobs.
+    const allowProposedNames = originalContext?.concreteChoicePolicy === CONCRETE_CHOICE_POLICY;
     const rawPublicMove = stringField(entry, 'publicMove', 280) || stringField(entry, 'public_move', 280);
     const publicMove = normalizeDirectComparisonPublicMoveV2(rawPublicMove, brief);
     const claim = stringField(entry, 'claim', 240) || (simpleContract ? brief.evidenceMode === 'verified_source' ? brief.evidence.find(e=>Array.isArray(entry.evidenceIds) && entry.evidenceIds.includes(e.sourceDocumentId))?.claim || '' : publicMove : '');
@@ -4304,7 +4315,7 @@ export function normalizeIdeaCandidatesV2({
       ], 20);
       if (claimTexts.length === 0) candidate.rejectionCodes.push('unresolvable_verified_evidence');
       else if ([candidate.claim, ...(simpleContract ? [publicMove] : [])].some(text => assessClaimEvidence(
-        text, evidenceSupport, { lockEvidenceConcepts: true, allowForecastTimingNumbers: true },
+        text, evidenceSupport, { lockEvidenceConcepts: true, allowForecastTimingNumbers: true, allowProposedNames },
       ).issue) || (
         Math.max(...claimTexts.map((claim) => researchTokenSimilarity(candidate.claim, claim))) < 0.12
         && !claimTexts.some((claim) => hasDistinctiveEvidencePhrase(candidate.claim, claim))
@@ -4315,7 +4326,9 @@ export function normalizeIdeaCandidatesV2({
     if (hasUnbackedPremise(publicMove, citedOriginalFacts(brief, candidate, documents))) {
       candidate.rejectionCodes.push('claim_evidence');
     }
-    if (brief.evidenceMode === 'operator_opinion' && hasUnsupportedOperatorEvidenceV2(ideaText(candidate), true, Date.parse(now))) {
+    if (brief.evidenceMode === 'operator_opinion' && hasUnsupportedOperatorEvidenceV2(
+      allowProposedNames ? ideaAssertionText(candidate) : ideaText(candidate), true, Date.parse(now), allowProposedNames,
+    )) {
       candidate.rejectionCodes.push('unsupported_operator_fact');
     }
     if (getVoiceProfileTopicPolicyIssue(
@@ -5751,7 +5764,7 @@ export function buildTweetWritingPromptV2(
     } : null,
     approvedEditExamples: approvedEditExamples.length > 0 ? {
       instruction: 'These paired drafts show choices this author explicitly accepted. Prefer the after-state judgment, rhythm, and amount of explanation. Transfer the editorial change only; neither version supplies a new fact, premise, personal experience, distinctive wording, or sentence skeleton for this post.',
-      examples: approvedEditExamples,
+      examples: approvedEditExamples.map(modelEditExample),
     } : null,
     sameSubjectNativeReactionPattern: subjectNativeReactionPattern ? {
       ...subjectNativeReactionPattern,
@@ -6244,7 +6257,10 @@ export function preflightDraft({
     allowedMentions: verifiedEntityMentions.map((entry) => entry.handle),
   });
   const authorityIssue = getAuthorityProofIssue(content);
+  const preflightEditorialContext = (brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext || input.originalEditorialContext;
+  const allowProposedNames = preflightEditorialContext?.concreteChoicePolicy === CONCRETE_CHOICE_POLICY;
   const claimIssue = brief.evidenceMode === 'verified_source' && assessClaimEvidence(content, claims, {
+    allowProposedNames,
     lockEvidenceConcepts: true,
     allowForecastTimingNumbers: true,
   }).issue;
@@ -6334,8 +6350,7 @@ export function preflightDraft({
   if (brief.evidenceMode === 'verified_source' && (claimIssue || !documents.some(doc => idea.evidenceIds.includes(doc.id)))) codes.push('claim_evidence');
   if (!codes.includes('claim_evidence') && hasUnbackedPremise(content, citedOriginalFacts(brief, idea, documents))) codes.push('claim_evidence');
   if (sourceAttributionIssue) codes.push('source_attribution_dropped');
-  if (brief.evidenceMode === 'operator_opinion' && hasUnsupportedOperatorEvidenceV2(content)) codes.push('unsupported_operator_fact');
-  const preflightEditorialContext = (brief as GenerationBriefV2 & { editorialContext?: OriginalEditorialContext }).editorialContext || input.originalEditorialContext;
+  if (brief.evidenceMode === 'operator_opinion' && hasUnsupportedOperatorEvidenceV2(content, true, Date.now(), allowProposedNames)) codes.push('unsupported_operator_fact');
   const temporalGrounding = assessTemporalGrounding(content, {
     asOfDate: (brief.subjectPacket?.observedAt || brief.observedAt)?.slice(0, 10),
     supportTexts: [
@@ -6791,7 +6806,7 @@ export function originalMultiPremiseAssessmentContext(
   const sharedKeys = [
     'author', 'voiceExamples', 'breakoutExampleIndices', 'stylePreferences',
     'recentShapes', 'saturatedShapes', 'authoredVoicePolicy', 'groundedTakePolicy', 'secondOrderAgiPolicy',
-    'premiseJudgePolicy', 'ownerComparisons',
+    'premiseJudgePolicy', 'concreteChoicePolicy', 'ownerComparisons',
     'viralityLessons', 'frontierForecastProfile', 'contrastiveRegister', 'acceptedEdits', 'audienceLearning',
     'editorialSteering', 'spreadEvidence', 'previousPremises',
   ] as const;
@@ -6984,7 +6999,7 @@ async function judgeDraftsOnce(
         priorWritingRejections: getV2EditorialFeedbackLessons(blocks, ['copy']),
         approvedEditExamples: {
           instruction: 'Use these accepted edits to compare editorial judgment and voice, never as evidence for the candidate\'s facts or as wording to reuse.',
-          examples: selectApprovedEditExamples(input.signals, eligible.map(entry => entry.idea.topic).join(' ')),
+          examples: selectApprovedEditExamples(input.signals, eligible.map(entry => entry.idea.topic).join(' ')).map(modelEditExample),
         },
         operatorPremiseExclusions: operatorPremiseExclusions(
           input,

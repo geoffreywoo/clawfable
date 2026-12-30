@@ -1,8 +1,44 @@
 import { describe, expect, it } from 'vitest';
-import { assessClaimEvidence } from '@/lib/claim-evidence';
+import { assessClaimEvidence, productNameAssertions } from '@/lib/claim-evidence';
 import { assessGeneratedWritingPatterns, scoreWritingPatternReuse } from '@/lib/writing-patterns';
 
 describe('claim evidence', () => {
+  it('recognizes a proposed clock name without letting the name substantiate a number', () => {
+    const name = 'if i were launching a low caffeine energy drink i’d just call it “3pm”';
+    const options = { lockEvidenceConcepts: true, allowForecastTimingNumbers: true };
+    for (const proposal of [name, 'If we were launching a timer app, we would name it "11 AM".',
+      'if i were making a low caffeine energy drink i’d just call it 3pm',
+      'if i were launching a timer app i’d call it “Day Shift”']) {
+      expect(assessClaimEvidence(proposal, [], options)).toMatchObject({ unsupportedNumbers: [], issue: null });
+      expect(productNameAssertions(proposal)).not.toMatch(/launching|\d/);
+    }
+    expect(assessClaimEvidence('orders peak at 3pm', [name], options).unsupportedNumbers).toContain('3');
+    expect(assessClaimEvidence(name + '\nwe tested 3 batches.', [], options)).toMatchObject({
+      personalExperienceSupported: false, unsupportedNumbers: ['3'],
+    });
+    expect(assessClaimEvidence('if i were launching a two shifts app i’d call it “3pm”', [], options)
+      .unsupportedNumbers).toContain('2shifts');
+  });
+
+  it.each([
+    'we launched an energy drink called “3pm”',
+    'the next product launch will be at 3pm',
+    'if i were launching a drink i’d call it “3pm”. we are launching it tomorrow',
+    'if i were launching a drink you’d call it “3pm”',
+    'if i were launching a drink i’d call it at 3pm',
+    'if i were launching a drink i’d call it 3pm because 3pm works',
+    'if i were launching a drink i’d call it “3pm"',
+    'if i were launching a drink i’d call it “13pm”',
+    'if i were launching a drink i’d call it “3”',
+    'if i were launching a drink i’d call it “3mg”',
+    'if i were launching a drink i’d call it “3pm” because caffeine is safe until then',
+    'if i were launching a drink i’d call it “3pm” and sell 30 million cans',
+  ])('keeps numeric evidence requirements for %s', text => {
+    expect(productNameAssertions(text)).toBe(text);
+    expect(assessClaimEvidence(text, [], { allowForecastTimingNumbers: true }).issue)
+      .toContain('unsupported numeric claim');
+  });
+
   it('recognizes a hypothetical role in copy and refuses to use it as evidence of actual work history', () => {
     const conditional = 'If I ran a restaurant, I would rent a robot dishwasher by the glass.';
     expect(assessClaimEvidence(conditional).issue).toBeNull();

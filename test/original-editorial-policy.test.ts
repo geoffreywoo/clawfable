@@ -9,6 +9,7 @@ import { EDITORIAL_DIMENSIONS, EDITORIAL_HARD_BLOCKERS, editorialAssessmentReque
 import { GROUNDED_TAKE_POLICY_VERSION } from '@/lib/grounded-take-policy';
 import { buildSubjectPacket } from '@/lib/subject-packet';
 import { buildOriginalEditorialContext } from '@/lib/original-editorial-context';
+import { buildOriginalPremiseJudgePrompt } from '@/lib/original-premise-judgment';
 import { getGeneratedPublishIssue } from '@/lib/generation-origin';
 import { assessOriginalRepetition, buildOriginalRepetitionContext } from '@/lib/original-repetition';
 import { isNearDuplicate } from '@/lib/survivability';
@@ -405,6 +406,55 @@ describe('continuous original editorial decision', () => {
     expect(assessed.draft.rejectionCodes).toContain('claim_evidence');
     const [paid] = await qualifyContinuousOriginalDrafts({ input, evaluations: [draft], calls: [] });
     expect(getGeneratedPublishIssue(paid, { agentId: '13', accountHandle: 'geoffwoo' })).toContain('unsupported factual premise');
+  });
+
+  it('keeps the same premise judge request and draft eligibility when resuming unmarked original briefs', () => {
+    const { input, evaluations: [entry] } = fixture();
+    const brief = structuredClone(entry.brief);
+    delete brief.editorialContext.concreteChoicePolicy;
+    const proposal = 'if i were making a low caffeine energy drink i’d just call it 3pm';
+    const ideas = ['I prefer to have dinner in a quiet place.', 'I like to keep a table open for a friend.', proposal];
+    const qualified = normalizeIdeaCandidatesV2({
+      agentId: input.agentId, runId: 'legacy', briefs: [brief], voiceProfile: input.voiceProfile,
+      raw: ideas.map(publicMove => ({ briefId: brief.id, publicMove, contentMode: 'opinion', evidenceIds: [] })),
+      recentPosts: [], blocks: [], simpleContract: true, now: '2026-12-08T00:00:00Z',
+    });
+    const eligible = qualified.filter(row => !row.rejectionCodes.length);
+    expect(eligible.map(row => row.publicMove)).toEqual(ideas.slice(0, 2));
+    expect(buildOriginalPremiseJudgePrompt([brief], eligible)).toEqual(buildOriginalPremiseJudgePrompt([brief], qualified.slice(0, 2)));
+    for (const content of [proposal, 'if i were launching a timer app i’d just call it “Day Shift”']) {
+      const draft = preflightDraft({ ...entry, brief, draft: { ...entry.draft, content }, documents: [], input, blocks: [] }).draft;
+      expect(draft.rejectionCodes).toContain('unsupported_operator_fact');
+    }
+  });
+
+  it('passes a hypothetical product name through to the editor and blocks extra claims', () => {
+    const { input, evaluations } = fixture();
+    const preflight = (content: string) => {
+      const entry = structuredClone(evaluations[0]);
+      entry.draft.content = content;
+      entry.idea.publicMove = entry.idea.claim = 'I would make a low caffeine drink for the afternoon.';
+      return preflightDraft({ ...entry, documents: [], input, blocks: [] }).draft;
+    };
+    const name = 'if i were launching a low caffeine energy drink i’d just call it “3pm”';
+    const brief = evaluations[0].brief;
+    const ideaCodes = (claim?: string) => normalizeIdeaCandidatesV2({
+      agentId: input.agentId, runId: 'name-proposal', briefs: [brief],
+      raw: [{ briefId: brief.id, publicMove: name, claim, contentMode: 'opinion', evidenceIds: [] }],
+      voiceProfile: input.voiceProfile, recentPosts: [], blocks: [], simpleContract: true, now: '2026-12-08T00:00:00Z',
+    })[0].rejectionCodes;
+    expect(ideaCodes()).not.toContain('unsupported_operator_fact');
+    expect(ideaCodes('we launched an energy drink')).toContain('unsupported_operator_fact');
+    expect(ideaCodes('we sold 3 million units')).toContain('unsupported_operator_fact');
+    for (const text of [name, 'if i were making a low caffeine energy drink i’d just call it 3pm',
+      'if we were launching an alarm app we would name it "11 AM"']) {
+      expect(preflight(text).rejectionCodes).toEqual([]);
+    }
+    for (const text of [name + '. we tested 8 samples.', 'we are launching a low caffeine energy drink called “3pm”',
+      'if i were making a drink i’d call it “20mg”', 'our low caffeine energy drink sells best at 3pm']) {
+      expect(preflight(text).rejectionCodes).toContain('unsupported_operator_fact');
+    }
+    expect(preflight(name.replace('a low', 'a @Ketone low')).rejectionCodes.length).toBeGreaterThan(0);
   });
 
   it('keeps duplicate and unsupported factual preflight blockers', () => {

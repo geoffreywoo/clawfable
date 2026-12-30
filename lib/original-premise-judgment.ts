@@ -2,6 +2,7 @@ import type { OriginalEditorialContext } from './original-editorial-context';
 import type { GenerationBriefV2 } from './generation-v2';
 import type { IdeaCandidate } from './types';
 import { originalModelContext } from './original-prompts';
+import { CHOICE_JUDGMENT, CONCRETE_CHOICE_POLICY } from './concrete-choice';
 import { AUDIENCE_RANKING, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
 import { isNegativeSteeringInstruction } from './editorial-steering-policy';
 import type { EditorialSteeringGuidance } from './editorial-steering';
@@ -44,6 +45,7 @@ function judgeContext(context: OriginalEditorialContext) {
 
 export function buildOriginalPremiseJudgePrompt(subjects: Subject[], qualified: Premise[]) {
   const system = COMPARISON
+    + (subjects.every(s => s.editorialContext.concreteChoicePolicy === CONCRETE_CHOICE_POLICY) ? CHOICE_JUDGMENT : '')
     + (subjects.every(s => s.editorialContext.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION) ? ' ' + SECOND_ORDER_AGI_RANKING : '');
   const premises = qualified.map(row => ({
     id: row.id,

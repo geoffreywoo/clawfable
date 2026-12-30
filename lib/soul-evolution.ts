@@ -25,7 +25,7 @@ import {
 import { parseSoulMd } from './soul-parser';
 import { generateText, resolvePublishingV2ModelStacks } from './ai';
 import { formatVoiceDirectiveRule, getActiveVoiceDirectiveRules } from './voice-directives';
-import { selectApprovedEditExamples, recoverEditLearningSignals, selectRecentRejectionLines } from './learning-loop';
+import { modelEditExample, selectApprovedEditExamples, recoverEditLearningSignals, selectRecentRejectionLines } from './learning-loop';
 import { filterLearningEvidence } from './learning-evidence';
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -294,7 +294,7 @@ async function evolveSoul(
         likes: row.likes, reposts: row.retweets, quotes: row.quotes ?? null, bookmarks: row.bookmarks ?? null }));
     const evidence = {
       humanP90: measured(examples.winners), botFlops: measured(examples.flops),
-      acceptedEdits: selectApprovedEditExamples(recoverEditLearningSignals(signals, tweets), undefined, 4),
+      acceptedEdits: selectApprovedEditExamples(recoverEditLearningSignals(signals, tweets), undefined, 4).map(modelEditExample),
       voiceComplaints: complaints.filter(row => row.confidence >= .8).slice(0, 5).map(({ parentXTweetId, tags }) => ({ parentXTweetId, tags })),
       editorialSteering: steering
         .filter((row) => row.scope === 'standing')

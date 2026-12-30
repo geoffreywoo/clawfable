@@ -21,6 +21,18 @@ const project = (overrides = {}) => buildEditorialLearningStatus({ agentId: 'age
   jobs: [], steering: [], tweets: [], performance: [], now, ...overrides } as any);
 
 describe('editorial learning evidence projection', () => {
+  it('distinguishes a frozen writing policy from a specific accepted naming edit', () => {
+    const row = subject('opinion', [], ['a', 'b']);
+    const report = project({ jobs: [job(undefined, { subjects_ready: [{ ...row, editorialContext: {
+      ...row.editorialContext, concreteChoicePolicy: 'concrete-choice-1',
+      acceptedEdits: row.editorialContext.acceptedEdits.map((edit, i) => i ? edit : { ...edit, transformation: 'proposed_name' }),
+    } }, subject('prior')] })] });
+    expect(report.jobs[0].subjects[0]).toMatchObject({ concreteChoicePolicy: 'concrete-choice-1',
+      nameEditSignalIds: ['a'], acceptedEditSignalIds: ['a', 'b'] });
+    expect(report.jobs[0].subjects[1]).not.toHaveProperty('concreteChoicePolicy');
+    expect(JSON.stringify(report)).not.toContain('private before');
+  });
+
   it('reports the frozen learning evidence for the relevant subject without exposing the text', () => {
     const row = subject('coached');
     const report = project({ jobs: [job(undefined, { subjects_ready: [{ ...row, editorialContext: {
