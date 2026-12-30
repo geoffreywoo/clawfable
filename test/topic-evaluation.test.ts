@@ -38,7 +38,7 @@ function setup() {
   vi.spyOn(soul, 'parseSoulMd').mockReturnValue({ tone: 'direct', communicationStyle: 'blunt',
     ownerThesis: 'hidden-answer', summary: 'An investor', topics: ['finance'], antiGoals: [] });
   vi.spyOn(voice, 'selectOriginalProductionVoiceExamples').mockImplementation(({ excludeExample }) =>
-    ['the balance sheet can wait.', 'tuesday works for me.', 'my money is on the rookies.', 'software hidden-answer']
+    ['the balance sheet can wait.', 'tuesday works for me.', 'my money is on the rookies.', 'software caffeine hidden-answer']
       .filter(content => !excludeExample?.(content)).map((content,i) => ({
         content, id: 'v'+i, provenance: 'operator_composed', dispositions: ['diction_anchor'],
       })));
@@ -110,6 +110,117 @@ describe('private original topic trials', () => {
     expect(prior.runId).not.toBe(fresh.runId);
     expect(generate).toHaveBeenCalledTimes(10);
     unexpected.forEach(spy => expect(spy).not.toHaveBeenCalled());
+  });
+
+  const rejected = 'the real low-caffeine buyer skips the 3pm coffee today.';
+  const choice = 'if i were making a low caffeine drink i’d call it “3pm”';
+  const drink = { ...trial, topic: 'Low-caffeine energy demand', trialId: 'f45ae696-c41b-4edf-8f03-801c51ecd902' };
+  function recoveryHarness(proposal: string | Error, firstMode = 'opinion', sibling?: string) {
+    const { generate, unexpected } = setup();
+    const ordinary = generate.getMockImplementation()!;
+    generate.mockImplementation(async options => {
+      const data = JSON.parse(options.prompt!);
+      if (data.rejected) {
+        expect(data.rejected).toHaveLength(1);
+        expect(data.rejected[0].thought).toBe(rejected);
+        if (proposal instanceof Error) throw proposal;
+        return { ...options.modelChain![0], stopReason: 'stop',
+          text: JSON.stringify({ proposals: [{ id: data.rejected[0].id, choice: proposal, rankScore: .95 }] }) };
+      }
+      const response = await ordinary(options);
+      if (options.task !== 'idea_generation') {
+        expect(options.prompt).not.toContain(rejected);
+        expect(options.prompt).not.toContain('unsafe private claim');
+        return response;
+      }
+      const payload = JSON.parse(response.text);
+      if (sibling) payload.ideas[1].publicMove = sibling;
+      Object.assign(payload.ideas[0], { publicMove: rejected, contentMode: firstMode,
+        rankScore: .52, supportingReasoning: 'unsafe private claim' });
+      return { ...response, text: JSON.stringify(payload) };
+    });
+    return { generate, unexpected };
+  }
+
+  it('checks an independent decision in the rejected slot, then sends only the revision to the judges and writers', async () => {
+    const { generate, unexpected } = recoveryHarness(choice);
+    const result = await runTopicTrial(drink, commit);
+    expect(result.ideas).toHaveLength(3);
+    const revised = result.ideas.find(i => i.premiseRecovery);
+    expect(revised).toMatchObject({ publicMove: choice, generatorRankScore: .95, rejectionCodes: [], comparison: .91,
+      premiseRecovery: { outcome: 'recovered', original: { publicMove: rejected, generatorRankScore: .52, rejectionCodes: ['unsupported_operator_fact'] } } });
+    expect(revised!.id).not.toBe(revised!.premiseRecovery!.original.id);
+    const calls = generate.mock.calls.map(([options]) => options);
+    expect(calls.filter(opt => opt.task === 'idea_generation')).toHaveLength(2);
+    expect(calls[1].modelChain![0]).toEqual(calls[0].modelChain![0]);
+    expect(calls[0].prompt).not.toContain('3pm');
+    expect(JSON.parse(calls[2].prompt!).premises.map((p: any) => p.thought)).toContain(choice);
+    expect(calls.filter(opt => opt.task === 'tweet_writing').map(opt => JSON.parse(opt.prompt!).idea.publicMove)).toContain(choice);
+    unexpected.forEach(spy => expect(spy).not.toHaveBeenCalled());
+  });
+
+  it('retains a complete name while leaving the purpose clause out of the writer prompt', async () => {
+    const offered = choice + ' to signal the occasion after lunch';
+    const { generate } = recoveryHarness(offered);
+    const result = await runTopicTrial({ ...drink, trialId: crypto.randomUUID() }, commit);
+    expect(result.ideas.find(i => i.premiseRecovery)).toMatchObject({
+      publicMove: choice, premiseRecovery: { fullProposal: offered, outcome: 'recovered' },
+    });
+    for (const [call] of generate.mock.calls) expect(call.prompt).not.toContain('to signal the occasion');
+  });
+
+  it.each([
+    ['a dose', 'if i were making a low caffeine drink i’d offer 40mg'],
+    ['a spelled dose', 'if i were making a low caffeine drink i’d offer forty milligrams'],
+    ['an event', 'if i were making a low caffeine drink i’d use the formula announced today'],
+    ['a factual tail', choice + '. sales doubled.'],
+    ['a medical promise', 'if i were making a low caffeine drink i’d market it because it cures insomnia'],
+    ['a different subject', 'if i were designing the car i’d paint it red'],
+    ['no decision', ''],
+  ])('keeps the rejection for %s while funding the other eligible ideas', async (_, text) => {
+    recoveryHarness(text);
+    const result = await runTopicTrial({ ...drink, trialId: crypto.randomUUID() }, commit);
+    const failed = result.ideas.find(i => i.premiseRecovery);
+    expect(failed).toMatchObject({ publicMove: rejected, status: 'rejected', rejectionCodes: ['unsupported_operator_fact'],
+      premiseRecovery: { outcome: 'kept_rejected' } });
+    expect(result.ideas.filter(i => i.status !== 'rejected')).toHaveLength(2);
+    expect(result.selected).toHaveLength(1);
+  });
+
+  it('skips optional recovery when budget admission fails and keeps both healthy contenders', async () => {
+    recoveryHarness(new budget.AiBudgetError('budget_exhausted', 'job'));
+    const result = await runTopicTrial({ ...drink, trialId: crypto.randomUUID() }, commit);
+    expect(result.ideas.find(i => i.premiseRecovery)?.premiseRecovery?.reason).toBe('budget_exhausted');
+    expect(result.selected).toHaveLength(1);
+  });
+
+  it('a higher-scoring duplicate cannot displace an eligible sibling', async () => {
+    recoveryHarness(choice, 'opinion', choice);
+    const result = await runTopicTrial({ ...drink, trialId: crypto.randomUUID() }, commit);
+    expect(result.ideas.find(i => i.premiseRecovery)).toMatchObject({
+      publicMove: rejected, status: 'rejected', premiseRecovery: { reason: 'duplicate_idea_in_brief' },
+    });
+    expect(result.ideas.find(i => i.publicMove === choice)).toMatchObject({ generatorRankScore: .87, rejectionCodes: [] });
+  });
+
+  it('leaves old jobs and optional timeouts alone', async () => {
+    const { generate } = recoveryHarness(Object.assign(new Error('timeout'), { name: 'AiGenerationTimeoutError' }));
+    const prior = await runTopicTrial({ ...drink, arm: 'control', trialId: crypto.randomUUID() }, commit);
+    expect(prior.recoveryPolicy).toBeNull();
+    expect(prior.ideas.some(i => i.premiseRecovery)).toBe(false);
+    const result = await runTopicTrial({ ...drink, trialId: crypto.randomUUID() }, commit);
+    expect(result.ideas.find(i => i.premiseRecovery)?.premiseRecovery?.reason).toBe('timeout');
+    expect(result.selected).toHaveLength(1);
+    expect(generate.mock.calls.filter(([o]) => o.task === 'idea_generation')).toHaveLength(3);
+  });
+
+  it('never converts a prediction into an opinion or retrofits earlier prompts', async () => {
+    const { generate } = recoveryHarness(choice, 'prediction');
+    for (const arm of ['control', 'discovery'] as const) {
+      const result = await runTopicTrial({ ...drink, arm, trialId: crypto.randomUUID() }, commit);
+      expect(result.ideas.every(i => !i.premiseRecovery)).toBe(true);
+    }
+    expect(generate.mock.calls.filter(([o]) => o.task === 'idea_generation')).toHaveLength(2);
   });
 
   it('stops before dispatch if the evaluator cannot fund the primary account', async () => {

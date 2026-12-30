@@ -79,7 +79,10 @@ export async function prepareTopicTrial({ topic, arm, trialId }: TopicTrial, cre
     verifiedEntityMentions: brief.verifiedEntityMentions,
   });
   if (editorialContext.voiceExamples.length < MIN_ORIGINAL_VOICE_EXAMPLES) throw new Error('voice_not_ready');
-  if (arm === 'control') delete editorialContext.premiseDiscoveryPolicy;
+  if (arm === 'control') {
+    delete editorialContext.premiseDiscoveryPolicy;
+    delete editorialContext.premiseRecoveryPolicy;
+  }
   const prompt = buildOriginalIdeationPrompt([{ briefId: brief.id, context: editorialContext, ideaCues: originalIdeaCues(brief) }]);
   const runId = 'topic-eval-' + trialId + '-' + arm;
   const session = new TopicTrialSession(agentId, trialId, runId, createdAt, { ...brief, subjectPacket: subject, editorialContext });
@@ -128,14 +131,15 @@ async function executeTopicTrial(request: TopicTrial, gitCommit: string, context
   }));
   return {
     ...request, gitCommit, runId: session.job.id, routing: activeAiModelPolicy(),
-    policy: editorialContext.premiseDiscoveryPolicy || 'control', outcome: trace?.outcomeCode,
+    policy: editorialContext.premiseDiscoveryPolicy || 'control', recoveryPolicy: editorialContext.premiseRecoveryPolicy ?? null,
+    outcome: trace?.outcomeCode,
     input: { voiceExamples: editorialContext.voiceExamples.length, ideaPromptHash: digest(prompt),
       contextHash, topicOnly: true },
     calls,
     premiseComparisonSkipped: session.job.checkpoints.premiseComparisonSkipped === 'budget_exhausted' ? 'budget_exhausted'
       : session.job.checkpoints.premiseComparisonSkipped === 'malformed_output' ? 'malformed_output' : null,
-    ideas: ideas.map(({ id, publicMove, generatorRankScore, premiseRanking, status, rejectionCodes }) =>
-      ({ id, publicMove, generatorRankScore, comparison: premiseRanking?.comparison, rank: premiseRanking?.score, status, rejectionCodes })),
+    ideas: ideas.map(({ id, publicMove, generatorRankScore, premiseRanking, premiseRecovery, status, rejectionCodes }) =>
+      ({ id, publicMove, generatorRankScore, premiseRecovery, comparison: premiseRanking?.comparison, rank: premiseRanking?.score, status, rejectionCodes })),
     drafts: drafts.map(({ id, ideaId, content, generationModel, status, rejectionCodes, editorialDecision }) =>
       ({ id, ideaId, content, generationModel, status, rejectionCodes, score: editorialDecision?.assessment?.editorialScore })),
     selected: selected.map(row => ({ id: row.draftCandidateId, ideaId: row.ideaId, content: row.content })),

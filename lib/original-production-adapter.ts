@@ -43,6 +43,7 @@ import {
 import { aiSpendContext, AiBudgetError, GEOFFREY_DAILY_AI_LIMIT_USD, GENERATION_RUN_LIMIT_USD, releaseAiCompletionHold } from './ai-budget';
 import { normalizeCandidateDisposition } from './candidate-disposition';
 import { jobFingerprint, queuedOriginalSiblingIds } from './generation-job';
+import { recoverOpinionPremises, type RecoveryResponse } from './premise-recovery';
 import { TopicTrialSession } from './topic-trial-session';
 import { stableResearchId } from './research-utils';
 import type { DraftCandidate, IdeaCandidate, GenerationModelCallTrace, GenerationRunTrace, SemanticBlock, SourceDocument } from './types';
@@ -186,6 +187,8 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
     trace.draftCandidateIds = drafts.map(draft => draft.id);
     trace.rejectionCounts = countRejections(ideas, drafts);
     trace.stageCounts = { ...trace.stageCounts, ideasGenerated: ideas.length, ideasEligible: ideas.filter(i => i.status !== 'rejected').length,
+      premiseRecoveryAttempts: ideas.filter(i => i.premiseRecovery).length,
+      premisesRecovered: ideas.filter(i => i.premiseRecovery?.outcome === 'recovered').length,
       ideasSelected: ideas.filter(i => i.status === 'selected').length, draftsGenerated: drafts.length,
       draftsSelected: trace.selectedDraftIds.length, ideaGenerationCalls: trace.modelCalls.filter(c => c.stage === 'idea_generation').length,
       ideaJudgmentCalls: trace.modelCalls.filter(c => c.stage === 'idea_judgment').length, writingCalls: trace.modelCalls.filter(c => c.stage === 'tweet_writing').length,
@@ -205,7 +208,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
   // cannot retry, purchase rewrites, or silently switch to the candidate policy.
   const assessmentInput: GenerateTweetBatchV2Input = { ...input, count: 1,
     ...(continuous ? { originalEditorialPolicy: ORIGINAL_EDITORIAL_POLICY_VERSION } : {}),
-    originalModelCall: async (stage, options, _calls, role) => call(stage, { ...options, timeoutMs: 90_000 }, role === 'alternate_review'),
+    originalModelCall: async (stage, options, _calls, role) => call(stage, { ...options, timeoutMs: trial ? 180_000 : 90_000 }, role === 'alternate_review'),
   };
   await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, originalProductionVersion: ORIGINAL_PRODUCTION_VERSION,
     originalRoutingPolicy: activeAiModelPolicy(), editorialRelease } }));
@@ -353,6 +356,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         const previous = retained.filter(row => row.briefId === idea.briefId && row.publicMove === idea.publicMove);
         return previous.length === 1 ? [{ ...idea, id: previous[0].id, supportingReasoning: previous[0].supportingReasoning,
           ...(previous[0].premiseRanking ? { premiseRanking: previous[0].premiseRanking } : {}),
+          ...(previous[0].premiseRecovery ? { premiseRecovery: previous[0].premiseRecovery } : {}),
           generatorRankScore: previous[0].generatorRankScore }] : [];
       });
       const paidDrafts: Record<string, DraftEvaluation[]> = {}, recoveryIds: string[] = [];
@@ -489,10 +493,40 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         const raw = parseArray(response.text, 'ideas');
         if (!Array.isArray(raw) || raw.length !== subjects.length * 3
           || subjects.some(s => raw.filter(i => i.briefId === s.id && s.subjectPacket!.permittedModes.includes(i.contentMode) && Array.isArray(i.evidenceIds) && i.evidenceIds.every(id => s.sourceDocumentIds.includes(id))).length !== 3)) throw new Error('malformed_output');
-        const normalized = normalizeIdeaCandidatesV2({ raw, agentId: input.agentId, runId, briefs: subjects,
-          voiceProfile: input.voiceProfile, recentPosts: input.recentPosts, blocks, documents, simpleContract: true,
-          surface: 'original', now: new Date(session.job.createdAt).toISOString() });
-        const candidates = normalized.map(idea => {
+        const normalize = (rows: Record<string, unknown>[]) => normalizeIdeaCandidatesV2({
+          raw: rows, agentId: input.agentId, runId, briefs: subjects, voiceProfile: input.voiceProfile,
+          recentPosts: input.recentPosts, blocks, documents, simpleContract: true,
+          surface: 'original', now: new Date(session.job.createdAt).toISOString(),
+        });
+        const normalized = normalize(raw);
+        // The original request is unchanged. Only a fresh, opted-in subject
+        // can incur a single extra batch, before any comparison is purchased.
+        const reviewed = await recoverOpinionPremises(raw, normalized, subjects, normalize, proposal =>
+          session.checkpoint<RecoveryResponse>('opinion_recovery', async () => {
+            try {
+              const revision = await call('idea_generation', {
+                ...proposal, modelStack: input.modelStack,
+                modelChain: [{ provider: response.provider, model: response.model }],
+                excludeProviders: (['openai', 'anthropic', 'google'] as const).filter(p => p !== response.provider),
+                openAiReasoningEffort: 'low', timeoutMs: 45_000, maxTokens: 1400, temperature: .5,
+              });
+              return { proposals: parseArray(revision.text, 'proposals') };
+            } catch (error) {
+              // Freeze optional skips too. A resume must produce the same
+              // premise pool and judge key. Unknown spend and lease errors
+              // remain the responsibility of the durable worker.
+              if (error instanceof AiBudgetError && error.code === 'budget_exhausted')
+                return { proposals: [], skipped: 'budget_exhausted' };
+              if (error instanceof Error && (error.message === 'malformed_output' || error.message === 'provider_attempts_exhausted'))
+                return { proposals: [], skipped: error.message };
+              // The optional call can time out while healthy ideas remain.
+              // Keep its reservation and never dispatch it a second time.
+              if (error instanceof Error && error.name === 'AiGenerationTimeoutError')
+                return { proposals: [], skipped: 'timeout' };
+              throw error;
+            }
+          }));
+        const candidates = reviewed.map(idea => {
           if (idea.generatorRankScore !== undefined) return idea;
           const original = raw.find(row => row.briefId === idea.briefId && row.publicMove === idea.publicMove);
           return { ...idea, supportingReasoning: original?.supportingReasoning || '', generatorRankScore: Number.isFinite(original?.rankScore) ? original.rankScore : 0 };
