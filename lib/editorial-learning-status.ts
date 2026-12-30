@@ -71,6 +71,7 @@ function jobReport(job: GenerationJob, tweets: Tweet[]) {
     const audience = object(context.audienceLearning);
     return [{ subjectId: typeof subject.id === 'string' ? subject.id : `retained-subject-${index}`,
       contextVersion: typeof context.contextVersion === 'string' ? context.contextVersion : null,
+      ...(context.domainTake ? { domainTake: context.domainTake } : {}),
       ...(context.concreteChoicePolicy ? { concreteChoicePolicy: context.concreteChoicePolicy } : {}),
       ...(Array.isArray(context.acceptedEdits) && context.acceptedEdits.some((e: any) => e?.transformation === 'proposed_name')
         ? { nameEditSignalIds: strings(context.acceptedEdits.filter((e: any) => e?.transformation === 'proposed_name').map((e: any) => e.signalId)) } : {}),

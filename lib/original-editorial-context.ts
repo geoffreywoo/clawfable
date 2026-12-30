@@ -18,6 +18,7 @@ import { originalModelContext } from './original-prompts';
 import { AUTHORED_VOICE_POLICY_VERSION } from './authored-voice-policy';
 import { GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_POLICY_VERSION } from './grounded-take-policy';
 import { EDITORIAL_STEERING_GUIDANCE_LIMIT } from './editorial-steering-policy';
+import { domainTakeForSubject, type DomainTake } from './domain-take';
 import { CONCRETE_CHOICE_POLICY } from './concrete-choice';
 import { PREMISE_RECOVERY_POLICY, type PremiseRecoveryPolicy } from './premise-recovery';
 import { PREMISE_DISCOVERY_POLICY, type PremiseDiscoveryPolicy } from './premise-discovery';
@@ -67,6 +68,7 @@ export interface OriginalEditorialContext extends EditorialContext {
   /** Older paid jobs must replay the exact original premise comparison request. */
   premiseJudgePolicy?: 'owner-briefs-1';
   concreteChoicePolicy?: typeof CONCRETE_CHOICE_POLICY;
+  domainTake?: DomainTake;
   premiseDiscoveryPolicy?: PremiseDiscoveryPolicy;
   premiseRecoveryPolicy?: PremiseRecoveryPolicy;
   subject: Pick<SubjectPacket, 'subject' | 'sourceIds' | 'observedAt' | 'expiresAt' | 'permittedModes'>;
@@ -288,6 +290,7 @@ export function buildOriginalEditorialContext(input: {
   const examples = eligibleOriginalVoiceExamples(input.voiceExamples).slice(0, ORIGINAL_VOICE_EXAMPLE_LIMIT);
   const saturatedShapes = input.recentOriginals?.length ? getSaturatedShapes(input.recentOriginals) : [];
   const calibrationFlops = (input.calibrationFlops || []).slice(0, 2).map(flop => ({ ...flop }));
+  const domainTake = domainTakeForSubject(input.subject, input.editorialTopic);
   const context: OriginalEditorialContext = {
     contextVersion: ORIGINAL_EDITORIAL_CONTEXT_VERSION,
     premiseJudgePolicy: 'owner-briefs-1',
@@ -298,6 +301,7 @@ export function buildOriginalEditorialContext(input: {
       groundedTakePolicy: GROUNDED_TAKE_POLICY_VERSION,
       concreteChoicePolicy: CONCRETE_CHOICE_POLICY,
       premiseDiscoveryPolicy: PREMISE_DISCOVERY_POLICY,
+      ...(domainTake ? { domainTake } : {}),
       premiseRecoveryPolicy: PREMISE_RECOVERY_POLICY,
       secondOrderAgiPolicy: SECOND_ORDER_AGI_POLICY_VERSION,
     } : {}),

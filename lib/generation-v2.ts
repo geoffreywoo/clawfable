@@ -6806,7 +6806,7 @@ export function originalMultiPremiseAssessmentContext(
   const sharedKeys = [
     'author', 'voiceExamples', 'breakoutExampleIndices', 'stylePreferences',
     'recentShapes', 'saturatedShapes', 'authoredVoicePolicy', 'groundedTakePolicy', 'secondOrderAgiPolicy',
-    'premiseJudgePolicy', 'concreteChoicePolicy', 'ownerComparisons',
+    'premiseJudgePolicy', 'concreteChoicePolicy', 'domainTake', 'ownerComparisons',
     'viralityLessons', 'frontierForecastProfile', 'contrastiveRegister', 'acceptedEdits', 'audienceLearning',
     'editorialSteering', 'spreadEvidence', 'previousPremises',
   ] as const;

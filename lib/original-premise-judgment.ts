@@ -2,7 +2,7 @@ import type { OriginalEditorialContext } from './original-editorial-context';
 import type { GenerationBriefV2 } from './generation-v2';
 import type { IdeaCandidate } from './types';
 import { originalModelContext } from './original-prompts';
-import { CHOICE_JUDGMENT, CONCRETE_CHOICE_POLICY } from './concrete-choice';
+import { inviteAgi, judgmentForSubjects } from './domain-take';
 import { DECISION_FIRST_JUDGMENT, PREMISE_DISCOVERY_JUDGMENT, useDecisionFirst, usePremiseDiscovery } from './premise-discovery';
 import { AUDIENCE_RANKING, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
 import { isNegativeSteeringInstruction } from './editorial-steering-policy';
@@ -40,16 +40,20 @@ function judgeContext(context: OriginalEditorialContext) {
     return chosenTraits.length || row.reason ? [{ ...row, chosenTraits }] : [];
   });
   const ownerComparisons = premises?.length ? premises : undefined;
-  return { authorSummary: author.summary, ownerThesis: author.ownerThesis, ownerRestrictions, stylePreferences,
+  return { ...(context.domainTake ? { domainTake: context.domainTake } : {}), authorSummary: author.summary, ownerThesis: author.ownerThesis, ownerRestrictions, stylePreferences,
     editorialSteering, voiceExamples, breakoutExampleIndices, acceptedEdits, ownerComparisons, audienceLearning, contrastiveRegister, supportedFacts, unresolvedClaims, asOfDate };
 }
 
 export function buildOriginalPremiseJudgePrompt(subjects: Subject[], qualified: Premise[]) {
-  const contexts = subjects.map(s => s.editorialContext);
+  const used = new Set(qualified.map(row => row.briefId));
+  // Scope the new comparison to surviving briefs. Legacy requests retain
+  // their original system text even if one brief never made the shortlist.
+  const compared = subjects.some(s => s.editorialContext.domainTake) ? subjects.filter(s => used.has(s.id)) : subjects;
+  const contexts = compared.map(s => s.editorialContext);
   const system = COMPARISON
-    + (subjects.every(s => s.editorialContext.concreteChoicePolicy === CONCRETE_CHOICE_POLICY) ? CHOICE_JUDGMENT : '')
-    + (useDecisionFirst(contexts) ? DECISION_FIRST_JUDGMENT : usePremiseDiscovery(contexts) ? PREMISE_DISCOVERY_JUDGMENT : '')
-    + (subjects.every(s => s.editorialContext.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION) ? ' ' + SECOND_ORDER_AGI_RANKING : '');
+    + judgmentForSubjects(contexts, 'premise')
+    + (contexts.some(c => c.domainTake) ? '' : useDecisionFirst(contexts) ? DECISION_FIRST_JUDGMENT : usePremiseDiscovery(contexts) ? PREMISE_DISCOVERY_JUDGMENT : '')
+    + (contexts.every(inviteAgi) && contexts.every(c => c.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION) ? ' ' + SECOND_ORDER_AGI_RANKING : '');
   const premises = qualified.map(row => ({
     id: row.id,
     topic: row.topic,
@@ -70,7 +74,6 @@ export function buildOriginalPremiseJudgePrompt(subjects: Subject[], qualified: 
 
   // No irrelevant example from a rejected brief. Common fields appear once,
   // every other field belongs to its own brief, independent of input order.
-  const used = new Set(qualified.map(row => row.briefId));
   const rows = subjects.filter(s => used.has(s.id)).map(s => ({ id: s.id, data: judgeContext(s.editorialContext) }));
   const useAudience = rows.some(row => row.data.audienceLearning);
   if (!rows.length || rows.length !== used.size) throw new Error('original_premise_context_missing');

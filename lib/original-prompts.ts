@@ -5,7 +5,8 @@ import { AUTHORED_VOICE_POLICY_VERSION, authoredVoiceInstruction } from './autho
 import { AUDIENCE_IDEATION, AUDIENCE_WRITING, GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_IDEATION,
   SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_WRITING } from './grounded-take-policy';
 import type { originalIdeaCues } from './generation-v2';
-import { CHOICE_IDEAS, CHOICE_WRITING, CONCRETE_CHOICE_POLICY } from './concrete-choice';
+import { inviteAgi, domainIdeaInstructions, DOMAIN_WRITING } from './domain-take';
+import { NAME_EDIT_LESSON, CHOICE_IDEAS, CHOICE_WRITING, CONCRETE_CHOICE_POLICY } from './concrete-choice';
 import { DECISION_FIRST_IDEAS, PREMISE_DISCOVERY_IDEAS, useDecisionFirst, usePremiseDiscovery } from './premise-discovery';
 
 export const ORIGINAL_PROMPT_VERSION = 'original-prompts-5';
@@ -102,6 +103,7 @@ export function originalModelContext(context: OriginalEditorialContext, options:
     author: context.author, subject: context.subject, contentMode: context.contentMode,
     ...(context.premiseJudgePolicy === 'owner-briefs-1' ? { premiseJudgePolicy: context.premiseJudgePolicy } : {}),
     ...(context.concreteChoicePolicy === CONCRETE_CHOICE_POLICY ? { concreteChoicePolicy: context.concreteChoicePolicy } : {}),
+    ...(context.domainTake ? { domainTake: context.domainTake } : {}),
     ...(context.ownerComparisons?.length ? {
       ownerComparisons: context.ownerComparisons.map(({ topicA, topicB, premise, wording, reason, chosenTraits }) =>
         ({ topicA, topicB, premise, wording, reason, ...(chosenTraits?.length ? {
@@ -141,7 +143,10 @@ export function originalModelContext(context: OriginalEditorialContext, options:
     ...(context.spreadEvidence?.length ? { spreadEvidence: context.spreadEvidence.map(({ feature, shape, withShape, otherShapes }) =>
       ({ feature, shape, withShape, otherShapes })) } : {}),
     ...(context.acceptedEdits?.length ? { acceptedEdits: context.acceptedEdits.map(({ signalId, before, after, lesson, transformation }) =>
-      transformation === 'proposed_name' ? { lesson } : { signalId, before, after, lesson }) } : {}),
+      transformation === 'proposed_name' ? {
+        lesson: context.domainTake && lesson === NAME_EDIT_LESSON
+          ? 'Keep the detail that lets a reader infer the judgment. Vary the form.' : lesson,
+      } : { signalId, before, after, lesson }) } : {}),
   };
 }
 
@@ -174,23 +179,28 @@ export function buildOriginalIdeationPrompt(subjects: OriginalIdeationSubject[])
   schema.properties.ideas.items.properties.briefId.enum = subjects.map(subject => subject.briefId);
   const contexts = subjects.map(s => s.context);
   const decisionFirst = useDecisionFirst(contexts);
+  const domainSearch = contexts.some(c => c.domainTake);
   if (decisionFirst) {
     const item = schema.properties.ideas.items;
     const { briefId, supportingReasoning, ...rest } = item.properties;
     // Reuse the existing private field. Have the model locate the decision
     // before writing the thought, without increasing the response budget.
     item.properties = { briefId, supportingReasoning: { ...supportingReasoning,
-      description: 'For the first opinion idea, briefly specify the situation, the alternative and the choice. No labels, self-evaluation or claims of evidence.' }, ...rest };
+      description: domainSearch
+        ? 'Briefly identify the assumption and what changes if it fails. Keep this private. No invented evidence.'
+        : 'For the first opinion idea, briefly specify the situation, the alternative and the choice. No labels, self-evaluation or claims of evidence.' }, ...rest };
     item.required = Object.keys(item.properties);
   }
   const voiceInstruction = subjects.map(subject => authoredVoiceInstruction(subject.context)).find(Boolean) || '';
   const takeInstruction = subjects.some(subject => subject.context.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION)
     ? ' ' + GROUNDED_IDEA_INSTRUCTIONS + (subjects.every(s => s.context.premiseJudgePolicy === 'owner-briefs-1') ? ' ' + CONSEQUENCE_GUIDANCE : '') : '';
-  const agiInstruction = subjects.some(subject => subject.context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION)
+  const agiInstruction = contexts.every(inviteAgi) && subjects.some(subject => subject.context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION)
     ? ' ' + SECOND_ORDER_AGI_IDEATION : '';
+  const discovery = domainSearch ? domainIdeaInstructions(contexts)
+    : (subjects.some(s => s.context.concreteChoicePolicy === CONCRETE_CHOICE_POLICY && s.context.subject.permittedModes.includes('opinion')) ? CHOICE_IDEAS : '')
+      + (decisionFirst ? DECISION_FIRST_IDEAS : usePremiseDiscovery(contexts) ? PREMISE_DISCOVERY_IDEAS : '');
   const spreadInstruction = (subjects.some(subject => subject.context.spreadEvidence?.length) ? ' ' + SPREAD_EVIDENCE_INSTRUCTIONS : '')
-    + (subjects.some(s => s.context.concreteChoicePolicy === CONCRETE_CHOICE_POLICY && s.context.subject.permittedModes.includes('opinion')) ? CHOICE_IDEAS : '')
-    + (decisionFirst ? DECISION_FIRST_IDEAS : usePremiseDiscovery(contexts) ? PREMISE_DISCOVERY_IDEAS : '')
+    + discovery
     + (subjects.some(s => audienceForModel(s.context)) ? AUDIENCE_IDEATION : '')
     + (subjects.some(s => s.context.audienceLearning?.decisionTrial === 'decision-v1' && audienceForModel(s.context))
       ? ' For each brief with audienceLearning, vary the argument across the three ideas. Try a concrete transaction and identify who gets paid, a decision someone would change, or a belief whose consequences the believer would personally resist. Drop any interchangeable scarcity forecast. Let the evidence decide which of these angles fits. Preserve the author’s specific reason to care without inventing firsthand access.' : '');
@@ -218,8 +228,9 @@ export function buildOriginalWritingPrompt(input: {
   schema.properties.drafts.items.properties.content.maxLength = maxCharacters;
   const voiceInstruction = authoredVoiceInstruction(context);
   const grounded = context.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
-  const agiInstruction = (context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_WRITING : '')
-    + (context.concreteChoicePolicy === CONCRETE_CHOICE_POLICY && idea.contentMode === 'opinion' ? CHOICE_WRITING : '')
+  const agiInstruction = (inviteAgi(context) && context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_WRITING : '')
+    + (context.domainTake && (idea.contentMode === 'opinion' || idea.contentMode === 'prediction') ? DOMAIN_WRITING
+      : context.concreteChoicePolicy === CONCRETE_CHOICE_POLICY && idea.contentMode === 'opinion' ? CHOICE_WRITING : '')
     + (audienceForModel(context) ? AUDIENCE_WRITING : '')
     + (context.audienceLearning?.decisionTrial === 'decision-v1' && audienceForModel(context)
       ? ' Keep the uncomfortable implication of the selected thought. Try one compact version that opens on the decision, price, or person affected. Let the last word land without explaining the lesson. Vary openings across versions. Skip routine prediction labels and generic AI setup. Use only supplied evidence for any personal detail.' : '');
