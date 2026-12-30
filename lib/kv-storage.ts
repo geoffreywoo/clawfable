@@ -1101,7 +1101,8 @@ function normalizeTweetRecord(tweet: Tweet): Tweet {
     storyClusterId: tweet.storyClusterId ?? null,
     ideaId: tweet.ideaId ?? null,
     draftCandidateId: tweet.draftCandidateId ?? null,
-    parentTweetId: tweet.parentTweetId ?? null,
+    parentTweetId: Number.isSafeInteger(tweet.parentTweetId)
+      ? String(tweet.parentTweetId) : tweet.parentTweetId ?? null,
     parentIdeaId: tweet.parentIdeaId ?? null,
     parentDraftCandidateId: tweet.parentDraftCandidateId ?? null,
     evidenceReferences: coerceNullableJson(tweet.evidenceReferences),
@@ -1170,6 +1171,9 @@ function normalizeTweetRecord(tweet: Tweet): Tweet {
 function serializeTweetRecord(tweet: Tweet): Record<string, unknown> {
   return {
     ...tweet,
+    // Operator edits have no generated posture. The client encodes null as
+    // "null", whereas undefined leaves a missing HSET argument.
+    posture: tweet.posture ?? null,
     featureTags: tweet.featureTags ? JSON.stringify(tweet.featureTags) : null,
     generationSelection: tweet.generationSelection ? JSON.stringify(tweet.generationSelection) : null,
     judgeBreakdown: tweet.judgeBreakdown ? JSON.stringify(tweet.judgeBreakdown) : null,

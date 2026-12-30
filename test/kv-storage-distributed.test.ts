@@ -133,6 +133,23 @@ async function seedExperiment(server: ReturnType<typeof redisServer>, storage: R
 }
 
 describe('storage across independent server instances', () => {
+  it('persists a queued operator edit without a generated posture and keeps its exact parent ID', async () => {
+    const server = redisServer(), storage = independentStorage(server);
+    const write = vi.spyOn(server, 'hset');
+    const child = await storage.createTweet({
+      agentId: '13', type: 'original', status: 'queued', content: 'An operator revision.',
+      topic: 'consumer', xTweetId: null, quoteTweetId: null, quoteTweetAuthor: null, scheduledAt: null,
+      contentProvenance: 'operator_written', generationSurface: 'original', parentTweetId: '13102',
+    });
+    // The Redis double would otherwise silently serialize undefined as "null".
+    const fields = write.mock.calls.find(([key]) => key === 'tweet:' + child.id)![1];
+    expect(Object.keys(fields).filter(key => fields[key] === undefined)).toEqual([]);
+    expect((await server.hgetall('tweet:' + child.id))?.parentTweetId).toBe(13102);
+    const reader = independentStorage(server);
+    expect(await reader.getQueuedTweets('13')).toMatchObject([{ id: child.id, parentTweetId: '13102' }]);
+    expect(await reader.getTweet(child.id, { fresh: true })).toMatchObject({ parentTweetId: '13102' });
+  });
+
   afterEach(() => vi.useRealTimers());
 
   it('preserves a full X user ID when normalizing legacy user hashes', async () => {
