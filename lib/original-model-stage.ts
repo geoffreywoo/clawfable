@@ -1,5 +1,5 @@
 import {
-  activeAiModelPolicy, generateText, getModelChainForTask, estimateAiUsageCostUsd,
+  activeAiModelPolicy, generateText, getModelChainForTask, estimateAiUsageCostUsd, SettledInvalidCopyAssessmentError,
   type GenerateTextOptions, type GenerateTextResult,
 } from './ai';
 import { GENERATION_RUN_LIMIT_USD, type AiSpendContext } from './ai-budget';
@@ -92,7 +92,19 @@ export async function runOriginalModelStage(
   } catch (error) {
     // Never release, replace or reinterpret a provider's uncertain charge here.
     // Reusing context.requestKey lets centralized reconciliation block or recover it.
-    await session.write(job => ({ ...job, blocker: error instanceof Error ? error.message : 'provider_failure' }));
+    const blocker = error instanceof Error ? error.message : 'provider_failure';
+    // A settled invalid response still contributes to the cost of the run.
+    // Record it once, without making it a successful stage checkpoint.
+    const failed: StageArtifact['call'] | null = blocker === 'copy_judgment_invalid_assessment'
+      && error instanceof SettledInvalidCopyAssessmentError
+      ? { ...error.usage, requestKey: key, stage, plannedModelStack: options.modelStack, modelCallRole: 'primary',
+          provider: error.provider, succeeded: false, error: blocker }
+      : null;
+    await session.write(job => {
+      const history = job.checkpoints.callHistory as StageArtifact['call'][] || [];
+      if (!failed || history.some(row => row.requestKey === key)) return { ...job, blocker };
+      return { ...job, blocker, checkpoints: { ...job.checkpoints, callHistory: [...history, failed] } };
+    });
     throw error;
   }
   const call: StageArtifact['call'] = {

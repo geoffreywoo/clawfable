@@ -194,6 +194,11 @@ export interface CriticVerdict {
 }
 
 export interface CandidateScoreProvenance {
+  selectionEvidence?: import('./audience-ranking').SelectionEvidence;
+  baseSelectionScore?: number;
+  audienceAdjustment?: number;
+  preferenceAdjustment?: number;
+  selectionScore?: number;
   predictionVersion?: 'human-spread-1' | 'human-spread-2' | 'ridge-logistic-spread-1' | 'ridge-logistic-spread-2' | 'ridge-logistic-spread-3' | 'ridge-logistic-spread-4' | 'ridge-logistic-spread-5';
   calibratorFeatures?: number[];
   calibration?: { pBeatHumanP50: number; pHitHumanP90: number; calibratedScore: number; empiricalScore: number; calibrationWeight: number; p50Active?: boolean; p90Active?: boolean; fittedAt: string | null; sampleCount: number };
@@ -434,6 +439,9 @@ export interface TournamentComparison {
     draftId: string; provider: string; model: string; criticGroupSize: number;
     rawEditorial: number; adjustedEditorial: number; rawBreakout: number; adjustedBreakout: number;
     rawOutcome: number; adjustedOutcome: number;
+    baseSelectionScore?: number;
+    audienceAdjustment?: number;
+    preferenceAdjustment?: number;
     selectionScore?: number;
     editorialWeight?: number;
     consequenceBonus?: number;
@@ -861,6 +869,7 @@ export interface IdeaCandidate {
   generatorRankScore?: number;
   premiseRanking?: { generator: number; novelty: number; consequence: number; steering: number; topicP90: number;
     prescriptivePenalty?: number; diagnosticPenalty?: number; freshSourceBoost?: number;
+    selectionEvidence?: import('./audience-ranking').SelectionEvidence; baseScore?: number;
     comparison?: number; comparisonProvider?: 'openai' | 'anthropic' | 'google'; comparisonModel?: string; score: number };
   /** Optional private explanation of the proposed thought, not additional evidence. */
   supportingReasoning?: string | null;
@@ -1065,6 +1074,7 @@ export interface GenerationModelCallTrace {
 }
 
 export interface GenerationRunTrace {
+  decisionTrial?: 'control-v1' | 'decision-v1';
   /** Commit that generated the comparison, or mixed for a cross-release resume. */
   editorialRelease?: string;
   generationPolicyVersion?: string;

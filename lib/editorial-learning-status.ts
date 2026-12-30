@@ -1,10 +1,12 @@
 import { getGenerationJob, getGenerationJobRecord, type GenerationJob } from './generation-job';
-import { getGenerationRuns, getPostLog, getTweets } from './kv-storage';
+import { getAiOperationalState, getGenerationOutcomeEvents, getGenerationRuns, getPostLog, getTweets } from './kv-storage';
+import type { AiSpendLedger } from './ai-budget';
 import { authorPerformance } from './author-performance';
+import { decisionTrialReport } from './decision-trial';
 import { loadEditorialPerformance } from './editorial-performance';
 import { getEditorialSteering, type EditorialSteeringReadback } from './editorial-steering';
 import { buildEditorialTopicOutcomeLearning } from './editorial-topic-learning';
-import type { GenerationRunTrace, PostLogEntry, Tweet, TweetPerformance } from './types';
+import type { GenerationOutcomeEvent, GenerationRunTrace, PostLogEntry, Tweet, TweetPerformance } from './types';
 import { createHash } from 'node:crypto';
 import { EDITORIAL_STEERING_GUIDANCE_LIMIT, EDITORIAL_STEERING_MAX_CHARS, selectEditorialSteeringRows } from './editorial-steering-policy';
 
@@ -88,6 +90,12 @@ function jobReport(job: GenerationJob, tweets: Tweet[]) {
         untilExclusive: audience.untilExclusive, evidenceIds: strings(audience.evidenceIds),
         ownerPosts: object(audience.owner)?.posts, generatedPosts: object(audience.generated)?.posts,
         conditionalOpenings: !!audience.conditionalOpenings,
+        ...(audience.decisionTrial === 'decision-v1' || audience.decisionTrial === 'control-v1'
+          ? { decisionTrial: audience.decisionTrial } : {}),
+        ...(Array.isArray(audience.ranking?.contrasts) ? { rankingFeatures: audience.ranking.contrasts
+          .filter((c: any) => typeof c?.feature === 'string' && Number.isFinite(c.adjustment))
+          .map((c: any) => ({ feature: c.feature, adjustment: c.adjustment,
+            withFeature: c.present?.posts, withoutFeature: c.absent?.posts })) } : {}),
       } } : {}),
       ...(Array.isArray(context.ownerComparisons) ? { ownerComparisonIds: rowIds(context.ownerComparisons) } : {}),
       ownerRestrictionIds: rowIds(context.ownerRestrictions),
@@ -107,6 +115,10 @@ function jobReport(job: GenerationJob, tweets: Tweet[]) {
     jobId: job.id, status: job.status, stage: job.stage, createdAt: validCreatedAt ? new Date(job.createdAt).toISOString() : null,
     gaps: validCreatedAt ? [] : ['job_created_at_missing_or_invalid'],
     contextPrepared: subjects.length > 0, subjects, frozenSteeringIds, contextSteeringIds,
+    restedReturnIds: strings(checkpoints.restedReturnIds),
+    priorBriefFailures: Array.isArray(checkpoints.priorBriefFailures)
+      ? checkpoints.priorBriefFailures.flatMap((failure: any) => typeof failure?.briefId === 'string'
+        ? [{ briefId: failure.briefId, jobId: failure.jobId, until: failure.until, reason: failure.reason }] : []) : [],
     acceptedEditSignalIds: [...new Set(subjects.flatMap(subject => subject.acceptedEditSignalIds))],
     steeringCoverage: frozenSteeringIds.map(id => ({ id,
       subjectIds: subjects.filter(subject => subject.steeringIds.includes(id)).map(subject => subject.subjectId),
@@ -136,6 +148,8 @@ export interface EditorialLearningStatusInput {
   tweets: Tweet[];
   performance: TweetPerformance[];
   postLog?: PostLogEntry[];
+  outcomes?: GenerationOutcomeEvent[];
+  ledger?: AiSpendLedger | null;
   gaps?: string[];
   now?: number;
 }
@@ -166,6 +180,8 @@ export function buildEditorialLearningStatus(input: EditorialLearningStatusInput
     completionPending: active?.completionPending || false,
     topicOutcomeLearning: active?.topicOutcomeLearning || { frozenSnapshotId: null, unavailable: false },
   };
+  const audience = input.gaps?.includes('performance_unavailable') ? null
+    : authorPerformance({ agentId: input.agentId, tweets, performance: input.performance, postLog: input.postLog, now });
   return { version: EDITORIAL_LEARNING_STATUS_VERSION, agentId: input.agentId, observedAt: new Date(now).toISOString(),
     activeJobId: input.activeJobId, activeContext, retention: { maximumRetainedJobs: EDITORIAL_LEARNING_RETAINED_JOB_LIMIT,
       returnedJobs: jobs.length, scope: 'active_and_bounded_retained_jobs' as const, lifetimeComplete: false as const },
@@ -175,8 +191,8 @@ export function buildEditorialLearningStatus(input: EditorialLearningStatusInput
       selectedCharacters: resolverPreview.characters, maximumDirections: EDITORIAL_STEERING_GUIDANCE_LIMIT,
       maximumCharacters: EDITORIAL_STEERING_MAX_CHARS,
       isHistoricalJobApplication: false as const, historicalResolverOmissionsAvailable: false as const },
-    authorPerformance: input.gaps?.includes('performance_unavailable') ? null
-      : authorPerformance({ agentId: input.agentId, tweets, performance: input.performance, postLog: input.postLog, now }),
+    authorPerformance: audience,
+    decisionTrial: input.outcomes ? decisionTrialReport(input.agentId, input.outcomes, tweets, input.performance, audience, input.ledger) : null,
     topicOutcomeLearning: buildEditorialTopicOutcomeLearning({ tweets, performance: input.performance, now }),
     interpretation: { contextInclusionIsNotGuaranteedAdherence: true, consumedIsNotPublication: true,
       publicationVerification: 'app_records_only_no_official_X_readback' as const } };
@@ -186,15 +202,18 @@ export function buildEditorialLearningStatus(input: EditorialLearningStatusInput
 export async function getEditorialLearningStatus(agentId: string, options: { jobId?: string } = {}, now = Date.now()) {
   if (!agentId) throw new EditorialLearningStatusError('Account required');
   if (options.jobId && !validEditorialLearningJobId(options.jobId)) throw new EditorialLearningStatusError('Invalid job ID');
-  const [active, runs, tweets, steeringRead, performanceRead, postLog] = await Promise.all([
+  const [active, runs, tweets, steeringRead, performanceRead, postLog, outcomes] = await Promise.all([
     getGenerationJob(agentId), getGenerationRuns(agentId, 24), getTweets(agentId),
     getEditorialSteering(agentId, now).then(value => ({ value, available: true }), () => ({ value: [] as EditorialSteeringReadback[], available: false })),
     // Use the worker's exact-copy provenance join so verified external posts
     // count toward topic outcomes consistently in the operator view.
     loadEditorialPerformance(agentId).then(value => ({ value, available: true }), () => ({ value: [] as TweetPerformance[], available: false })),
     getPostLog(agentId, 2000).catch(() => null),
+    getGenerationOutcomeEvents(agentId, 600).catch(() => null),
   ]);
   const retainedIds = retainedEditorialJobIds(agentId, runs, active?.id, options.jobId);
+  const hasTrial = outcomes?.some(event => event.metadata?.decisionTrial);
+  const ledger = hasTrial ? await getAiOperationalState<AiSpendLedger>(agentId, 'spend').catch(() => null) : null;
   const retained = await Promise.all(retainedIds.map(async id => {
     try { const job = await getGenerationJobRecord(agentId, id); return job?.id === id ? job : null; }
     catch { return null; }
@@ -205,9 +224,12 @@ export async function getEditorialLearningStatus(agentId: string, options: { job
     ...(!steeringRead.available ? ['steering_unavailable'] : []),
     ...(!performanceRead.available ? ['performance_unavailable'] : []),
     ...(!postLog ? ['publication_channel_unavailable'] : []),
+    ...(!outcomes ? ['trial_outcomes_unavailable'] : []),
+    ...(hasTrial && !ledger ? ['trial_spend_unavailable'] : []),
     ...retainedIds.filter((_id, index) => !retained[index]).map(id => `retained_job_unavailable:${id}`),
   ];
   return buildEditorialLearningStatus({ agentId, activeJobId: active?.id || null,
     jobs: [...(active ? [active] : []), ...retained.filter((job): job is GenerationJob => job !== null)],
-    steering: steeringRead.value, tweets, performance: performanceRead.value, postLog: postLog || [], gaps, now });
+    steering: steeringRead.value, tweets, performance: performanceRead.value, postLog: postLog || [],
+    outcomes: outcomes ?? undefined, ledger, gaps, now });
 }

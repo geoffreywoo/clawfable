@@ -45,6 +45,17 @@ it('counts completed candidate assessments across resumes without counting pendi
  expect(status.stageSample.retentionNote).toContain('not lifetime totals');
 });
 
+it('preserves selection when assessed drafts advance and does not count reserves or pending judgments',()=>{
+ const run={id:'generation-job-1',surface:'original',stageCounts:{}};
+ const drafts=['selected','queued','posted','quarantined','edited','deleted','reserve','rejected','pending_assessment']
+   .map((status,i)=>({id:String(i),ideaId:'a',generationRunId:run.id,surface:'original',status,
+     judgeScore:i===8?null:.8,rejectionCodes:[],updatedAt:'2026-09-27T09:00:00Z'}));
+ const sample=summarizeOriginalDelivery([], [run] as any,null,'2026-09-27',{ideas:[],drafts:drafts as any}).stageSample;
+ expect(sample.counts.selectedDrafts).toBe(6);
+ expect(sample.counts.assessedDrafts).toBe(8);
+ expect(sample.draftSelectionRate).toBe(6/9);
+});
+
 it('uses the newest artifact state and does not fill missing retained candidates with a misleading trace total',()=>{
  const run={id:'generation-job-1',surface:'original',stageCounts:{draftsGenerated:20,copyJudgeCandidates:20}};
  const older={id:'a',ideaId:'idea-a',generationRunId:run.id,surface:'original',judgeScore:null,status:'pending_assessment',updatedAt:'2026-09-27T09:00:00Z'};

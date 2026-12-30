@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { getAiOperationalState, mutateAiOperationalState } from './kv-storage';
+import { nextBriefFailures } from './original-subject-rotation';
 import { EFFICIENT_GENERATION_POLICY } from './generation-efficiency';
 import { EXPIRED_ORIGINAL_RECEIPT_MESSAGE } from './source-validity';
 import { captureOriginalPaidRecovery, ORIGINAL_PAID_RECOVERY_KEY } from './original-paid-recovery';
@@ -12,9 +13,10 @@ export const GENERATION_JOB_NAMESPACE = 'generation-job';
 // A deterministic rejection after the bounded recovery, or paid invalid
 // assessment, cannot improve on replay. Preserve it in the job archive.
 const terminalCopyErrors = new Set(['copy_judgment_schema_rejected', 'copy_judgment_invalid_assessment']);
+const MALFORMED_COOLDOWN_MS = 10 * 60_000;
 const PROVIDER_ATTEMPTS_EXHAUSTED = 'provider_attempts_exhausted';
 export function isTerminalOriginalRequest(reason: string) {
-  return reason === PROVIDER_ATTEMPTS_EXHAUSTED || terminalCopyErrors.has(reason);
+  return reason === PROVIDER_ATTEMPTS_EXHAUSTED || reason === 'malformed_output' || terminalCopyErrors.has(reason);
 }
 export interface GenerationJob {
   experimentHoldout?: boolean;
@@ -85,19 +87,32 @@ export async function claimGenerationJob(agentId: string, input: unknown, policy
     if (current && current.leaseUntil > now && current.owner) return {value: current, result: null, skip: true};
     // A policy change or expired subject cannot reset today's account allowance.
     if (current?.blocker === 'budget_daily_exhausted' && current.nextAttemptAt > now) return {value: current, result: null, skip: true};
+    // Older workers held deterministic parse failures until the 24h subject
+    // expiry. Only release that exact idle state. Live leases and daily limits
+    // have already been checked, and the old paid record stays archived.
+    if (current?.status === 'deferred' && current.blocker === 'malformed_output' && !current.owner
+      && current.nextAttemptAt === current.expiresAt && current.leaseUntil <= now) {
+      current = { ...current, status: 'failed', nextAttemptAt: current.createdAt + MALFORMED_COOLDOWN_MS };
+    }
     const batchCooldown = current?.status === 'failed' && (isTerminalOriginalRequest(current.blocker || '') || ['quality_empty','no_qualified_context','budget_job_exhausted','queue_rejected'].includes(current.blocker || ''));
     const expiredBatchCooldown = current?.status === 'failed' && (current.checkpoints.expiredIdeaIds as string[] | undefined)?.length
       && ['subject_expired', 'stale_evidence'].includes(current.blocker || '');
     const sameReview = recheck && current?.id === previous?.id && current?.revision === previous?.revision;
     if (current && !sameReview && current.nextAttemptAt > now && current.policy === policy && (current.expiresAt > now || batchCooldown || expiredBatchCooldown)) return {value: current, result: null, skip: true};
     const hasReserve = current?.status === 'queued' && (current.checkpoints.reserveIdeas as string[] || []).length > 0;
-    const reusable = current && (current.policy === policy || compatiblePolicy?.(current)) && current.expiresAt > now && (hasReserve || !['queued','failed'].includes(current.status));
+    const reparse = current?.blocker === 'malformed_output' && current.policy !== policy;
+    const reusable = current && (current.policy === policy || compatiblePolicy?.(current)) && current.expiresAt > now
+      && (hasReserve || reparse || !['queued','failed'].includes(current.status));
     if (!reusable && current && (current.id !== previous?.id || (current.revision || 0) !== (previous?.revision || 0))) return {value:current,result:null,skip:true};
     const value: GenerationJob = reusable ? {...current, policy, owner, leaseUntil: now + 300_000, status: current.status === 'assessed' ? 'assessed' : 'running',...(hasReserve ? {result:undefined,blocker:null,stage:'ideas_ready'} : {})} : {
       version: GENERATION_JOB_VERSION, id: `generation-job-${randomUUID()}`, policy, input,
       createdAt: now, expiresAt: now + 24*3600_000, owner, leaseUntil: now + 300_000,
       stage: 'subject_ready', status: 'running', blocker: null, nextAttemptAt: 0, failures: 0, checkpoints: {},
     };
+    if (!reusable && isPrimaryAgentId(agentId)) {
+      const failures = nextBriefFailures(current, now);
+      if (failures.length) value.checkpoints.priorBriefFailures = failures;
+    }
     if (sameReview) value.checkpoints = { ...value.checkpoints, legacyReviewRechecked: true };
     if (reusable && current.policy !== policy) {
       // Re-run deterministic normalization and assessment under the current
@@ -210,7 +225,7 @@ export class GenerationJobSession {
         failures: reserveIdeas.length ? 0 : current.failures,
         status: reserveIdeas.length ? 'deferred' : 'failed', stage: reserveIdeas.length ? 'ideas_ready' : current.stage,
         blocker: reserveIdeas.length ? 'reserve_ready' : outcome,
-        nextAttemptAt: now + (reserveIdeas.length ? 1000 : 30 * 60_000) };
+        nextAttemptAt: now + (reserveIdeas.length ? 1000 : outcome === 'malformed_output' ? MALFORMED_COOLDOWN_MS : 30 * 60_000) };
     });
   }
   async finish(result: unknown[], outcome: string, options: { budgetScope?: AiBudgetExhaustionScope } = {}) {
@@ -218,6 +233,7 @@ export class GenerationJobSession {
     if (outcome === EXPIRED_ORIGINAL_RECEIPT_MESSAGE) outcome = 'subject_expired';
     const activeIdea = this.selectedOriginalIdeaId;
     if (!result.length && (outcome === PROVIDER_ATTEMPTS_EXHAUSTED
+      || (outcome === 'malformed_output' && activeIdea)
       || (this.job.stage === 'copy_judgment' && terminalCopyErrors.has(outcome) && activeIdea))) {
       const selection = this.job.checkpoints.selectedIdeas as string[] || [];
       const failed = this.reviewingOriginalIdeaIds || (activeIdea ? [activeIdea] : []);
@@ -227,6 +243,13 @@ export class GenerationJobSession {
     if (!result.length && activeIdea && ['subject_expired', 'stale_evidence'].includes(outcome)
       && (this.job.checkpoints.selectedIdeas as string[] | undefined)?.includes(activeIdea)) {
       await this.finishExpiredOriginalIdeas([activeIdea], outcome);
+      return;
+    }
+    if (!result.length && outcome === 'malformed_output') {
+      // Replaying a frozen malformed response cannot fix it. Keep the raw
+      // checkpoint for a compatible parser upgrade and move on next tick.
+      await this.write(current => ({ ...current, result: undefined, status: 'failed', blocker: outcome,
+        nextAttemptAt: now + MALFORMED_COOLDOWN_MS, owner: null, leaseUntil: 0 }));
       return;
     }
     const jobBudgetExhausted = outcome === 'budget_exhausted' && options.budgetScope === 'job';
@@ -242,7 +265,7 @@ export class GenerationJobSession {
       status:result.length ? 'assessed' : operational ? 'deferred' : 'failed',
       blocker:result.length ? null : jobBudgetExhausted ? 'budget_job_exhausted' : dailyBudgetExhausted ? 'budget_daily_exhausted' : this.deferred ? 'stage_deferred' : reserve ? 'reserve_ready' : outcome,
       failures:current.failures + (operational && !this.deferred && !reserve && !dailyBudgetExhausted ? 1 : 0),
-      nextAttemptAt: result.length ? 0 : dailyBudgetExhausted ? nextAiBudgetDayAt(now) : outcome === 'malformed_output' ? current.expiresAt : now + (reserve || this.deferred ? 1000 : jobBudgetExhausted || terminalCopyError || ['quality_empty','no_qualified_context'].includes(outcome) ? 30*60_000 : Math.min(120,10*2**current.failures)*60_000),
+      nextAttemptAt: result.length ? 0 : dailyBudgetExhausted ? nextAiBudgetDayAt(now) : now + (reserve || this.deferred ? 1000 : jobBudgetExhausted || terminalCopyError || ['quality_empty','no_qualified_context'].includes(outcome) ? 30*60_000 : Math.min(120,10*2**current.failures)*60_000),
       owner:result.length ? current.owner : null,leaseUntil:result.length ? current.leaseUntil : 0}));
   }
 }

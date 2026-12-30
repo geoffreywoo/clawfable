@@ -3,8 +3,10 @@ import { verifiedHumanOriginal } from './human-spread';
 import { median } from './performance-signals';
 import { selectRegisterMatchedDictionAnchors } from './voice-anchor-selection';
 import type { Tweet, TweetPerformance } from './types';
+import { buildAudienceRanking, type AudienceRanking } from './audience-ranking';
+import { createHash } from 'node:crypto';
 
-type Observation = { id: string; text: string; impressions: number; clicks: number; likes: number };
+type Observation = { id: string; text: string; impressions: number; clicks: number; likes: number; bookmarks: number | null };
 function medians(rows: Observation[]) {
   const rate = (key: 'likes' | 'clicks') => median(rows.map(r => 1000 * r[key] / r.impressions), 0);
   return { posts: rows.length, medianImpressions: median(rows.map(r => r.impressions), 0),
@@ -13,6 +15,8 @@ function medians(rows: Observation[]) {
 type Summary = ReturnType<typeof medians>;
 export interface AudienceLearning {
   version: 'owner-outcomes-1';
+  ranking?: AudienceRanking;
+  decisionTrial?: 'control-v1' | 'decision-v1';
   from: string;
   untilExclusive: string;
   owner: Summary;
@@ -46,7 +50,7 @@ export function buildOriginalAudienceStudy(input: {
       || row.voiceCorpusDispositions?.some(d => d === 'excluded' || d === 'negative')) disallowed.add(row.xTweetId);
     const key = row.xTweetId + ':' + row.checkedAt;
     const prior = checks.get(key);
-    if (prior && (prior.impressions !== row.impressions || prior.likes !== row.likes
+    if (prior && (prior.impressions !== row.impressions || prior.likes !== row.likes || prior.bookmarks !== row.bookmarks
       || prior.profileClicks !== row.profileClicks || prior.authorshipProvenance !== row.authorshipProvenance))
       disallowed.add(row.xTweetId);
     checks.set(key, row);
@@ -59,7 +63,8 @@ export function buildOriginalAudienceStudy(input: {
       || metrics.likes > metrics.impressions || metrics.profileClicks > metrics.impressions) continue;
     const row = checks.get(id + ':' + metrics.checkedAt);
     if (!row?.content?.trim()) continue;
-    const observation = { id, text: row.content, impressions: metrics.impressions, clicks: metrics.profileClicks, likes: metrics.likes };
+    const observation = { id, text: row.content, impressions: metrics.impressions, clicks: metrics.profileClicks,
+      likes: metrics.likes, bookmarks: metrics.bookmarks ?? null };
     if (author === 'owner' && verifiedHumanOriginal(row) && row.voiceCorpusDispositions?.includes('diction_anchor')) {
       owner.push(observation);
     } else if (author === 'generated' && row.authorshipProvenance === 'known_clawfable_generated'
@@ -82,6 +87,7 @@ export function buildOriginalAudienceStudy(input: {
   const openings = conditional.length >= 5 && other.length >= 5
     ? { conditional: medians(conditional), other: medians(other) } : null;
   return { version: 'owner-outcomes-1', from: current.from, untilExclusive: current.untilExclusive,
+    ...buildAudienceRanking(generated),
     owner: medians(owner), generated: baseline, winners, evidenceIds: [...owner, ...generated].map(r => r.id).sort(),
     ...(openings && openings.conditional.medianImpressions < .8 * openings.other.medianImpressions
       && openings.conditional.medianClicksPer1000 < openings.other.medianClicksPer1000
@@ -91,11 +97,16 @@ export function buildOriginalAudienceStudy(input: {
 /** Only highlight an exact, independently eligible owner example already in the
  * six-example packet. Never freeze the text pool or project its IDs to a model. */
 export function freezeAudienceLearning(study: AudienceStudy | null | undefined,
-  examples: { id: string; content: string; topic?: string }[], subjectTexts: string[] = []): AudienceLearning | undefined {
+  examples: { id: string; content: string; topic?: string }[], subjectTexts: string[] = [], runId?: string): AudienceLearning | undefined {
   if (!study) return;
   const matches = examples.filter(e => study.winners.get(e.id) === e.content);
   const match = selectRegisterMatchedDictionAnchors(matches, subjectTexts)[0] || matches[0];
   if (!match) return;
   const { winners, ...summary } = study;
-  return { ...summary, ownerExampleId: match.id };
+  // Random job UUIDs give a stable split. Group the entire tournament so
+  // contenders sharing an ideation request never get opposing instructions.
+  const decisionTrial = runId?.startsWith('generation-job-') && !runId.startsWith('generation-job-regenerate-')
+    ? (createHash('sha256').update('decision-v1/' + runId).digest()[0] < 128 ? 'control-v1' : 'decision-v1')
+    : undefined;
+  return { ...summary, ownerExampleId: match.id, ...(decisionTrial ? { decisionTrial } : {}) };
 }

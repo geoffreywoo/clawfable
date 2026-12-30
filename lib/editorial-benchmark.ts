@@ -5,6 +5,7 @@ import type { DraftCandidate, IdeaCandidate } from './types';
 
 export type BenchmarkArm = {
   draftId: string; ideaId: string; topic: string; premise: string; wording: string; assessmentHash: string;
+  selectionEvidence?: import('./audience-ranking').SelectionEvidence;
   premiseRanking: IdeaCandidate['premiseRanking'] | null;
   editorial: number; outcome: number | null; calibrated: boolean; belowThreshold: boolean; diagnostics: string[];
 };
@@ -21,6 +22,7 @@ export function benchmarkArm(idea: IdeaCandidate, draft: DraftCandidate): Benchm
     draftId: draft.id, ideaId: idea.id, topic: idea.topic, premise: idea.publicMove || idea.claim,
     wording: draft.content, assessmentHash: decision.assessmentHash, premiseRanking: idea.premiseRanking || null,
     editorial: decision.assessment.editorialScore, outcome: Number.isFinite(draft.rewardPrediction) ? draft.rewardPrediction! : null,
+    ...(draft.scoreProvenance?.selectionEvidence ? { selectionEvidence: draft.scoreProvenance.selectionEvidence } : {}),
     calibrated: (draft.scoreProvenance?.calibration?.calibrationWeight || 0) > 0,
     belowThreshold: draft.rejectionCodes.includes('editorial_below_threshold'),
     diagnostics: draft.diagnosticCodes || draft.scoreProvenance?.editorialDiagnostics || [],
@@ -35,7 +37,7 @@ function predict(A: BenchmarkArm, B: BenchmarkArm, replay: boolean): Prediction 
   const premiseScore = (arm: BenchmarkArm) => arm.premiseRanking && replay
     ? premiseSelectionScore(arm.premiseRanking) : arm.premiseRanking?.score;
   const copyScore = (arm: BenchmarkArm) => arm.outcome == null ? undefined : continuousSelectionScore(
-    arm.editorial, arm.outcome, arm.wording, arm.diagnostics, A.calibrated && B.calibrated,
+    arm.editorial, arm.outcome, arm.wording, arm.diagnostics, A.calibrated && B.calibrated, arm.selectionEvidence,
   ).selectionScore;
   return {
     premise: pick(premiseScore(A), premiseScore(B)),

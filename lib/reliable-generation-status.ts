@@ -47,7 +47,10 @@ export function summarizeOriginalDelivery(tweets:Tweet[], runs:GenerationRunTrac
       eligibleIdeas:ideas.filter(i=>(hasScore(i) || Number.isFinite(i.generatorRankScore) && ['generated','selected','reserve'].includes(i.status)) && editorialRejectionCodes(i.rejectionCodes).length===0).length,
       selectedIdeas:new Set(drafts.map(d=>`${d.generationRunId}:${d.ideaId}`)).size,
       drafts:drafts.length,assessedDrafts:drafts.filter(hasScore).length,
-      selectedDrafts:drafts.filter(d=>d.status==='selected').length};
+      // Selection precedes queue admission, posting and subsequent disposition.
+      // Preserve that conversion after the mutable candidate advances.
+      selectedDrafts:drafts.filter(d=>hasScore(d) &&
+        ['selected','queued','posted','edited','quarantined','deleted'].includes(d.status)).length};
   }
   return {day,confirmedOriginals:published,queuedOriginals:queued,committedUsd:committed,
     costPerQueuedOriginalUsd:ratio(committed,queued),costPerPublishedOriginalUsd:ratio(committed,published),
@@ -65,7 +68,7 @@ export function originalGenerationNextAction(job: GenerationJob | null, publisha
   let action: string;
   if (job?.blocker === 'budget_daily_exhausted') action = `Resume generation after the Pacific-day allowance resets ${retry}; earlier spending remains charged.`;
   else if (job?.blocker === 'budget_job_exhausted') action = `Start a fresh job ${retry}, within the remaining daily allowance; retain paid artifacts.`;
-  else if (job?.blocker === 'malformed_output') action = `Inspect the saved response for a parser or contract correction; automatic retry ${retry}.`;
+  else if (job?.blocker === 'malformed_output') action = `Start a new job ${retry}. The malformed response stays archived.`;
   else if (job?.blocker === 'reserve_ready' || job?.status === 'queued' && (job.checkpoints.reserveIdeas as string[] || []).length) action = `Resume the next saved reserve idea ${retry}.`;
   else if (!job || job.status === 'failed' || job.status === 'queued' || job.expiresAt <= now) action = `Start a new eligible generation job ${retry}.`;
   else action = `Resume the saved ${job.stage} stage ${retry}; retain completed paid work.`;

@@ -338,18 +338,52 @@ describe('durable generation jobs',()=>{
   expect(next?.checkpoints.originalProductionVersion).toBe('simple-original-1');
   expect(next?.checkpoints.attemptedIdeas).toEqual(['already-used']);
  });
- it('holds malformed paid output for a parser or contract change instead of retrying every tick',async()=>{
+ it('permits a compatible parser correction to reuse archived malformed output before replacement',async()=>{
   const agentId=`job-malformed-${crypto.randomUUID()}`;
   const session=new GenerationJobSession(agentId,(await claimGenerationJob(agentId,{},'old'))!);
   const raw={result:{text:'malformed but paid provider output'}};
   await session.checkpoint('call:idea_generation:paid',async()=>raw);
   await session.finish([],'malformed_output');
-  expect(session.job).toMatchObject({status:'deferred',blocker:'malformed_output',nextAttemptAt:session.job.expiresAt});
-  expect(await claimGenerationJob(agentId,{},'old',Date.now()+10*60_000)).toBeNull();
+  expect(session.job).toMatchObject({status:'failed',blocker:'malformed_output',owner:null,leaseUntil:0});
+  expect(await claimGenerationJob(agentId,{},'old',session.job.nextAttemptAt-1)).toBeNull();
   const fixed=await claimGenerationJob(agentId,{},'parser-fix',Date.now()+10*60_000,()=>true);
   expect(fixed?.id).toBe(session.job.id);
   expect(fixed?.nextAttemptAt).toBe(0);
   expect(fixed?.checkpoints['call:idea_generation:paid']).toEqual(raw);
+ });
+ it('retires a malformed paid idea instead of stalling for the entire evidence window', async()=>{
+  const id='bad-ideas-'+crypto.randomUUID();
+  const session=new GenerationJobSession(id,(await claimGenerationJob(id,{},'policy'))!);
+  const raw={result:{text:'incomplete idea list'}};
+  await session.checkpoint('call:idea_generation:paid',async()=>raw);
+  const before=Date.now();
+  await session.finish([],'malformed_output');
+  expect(session.job.nextAttemptAt).toBeGreaterThanOrEqual(before+10*60_000);
+  expect(session.job.nextAttemptAt).toBeLessThanOrEqual(Date.now()+10*60_000);
+  expect(await claimGenerationJob(id,{},'policy',session.job.nextAttemptAt-1)).toBeNull();
+  const next=await claimGenerationJob(id,{},'policy',session.job.nextAttemptAt);
+  expect(next?.id).not.toBe(session.job.id);
+  expect(next?.checkpoints['call:idea_generation:paid']).toBeUndefined();
+  expect((await getGenerationJobRecord(id,session.job.id))?.checkpoints['call:idea_generation:paid']).toEqual(raw);
+ });
+ it('unblocks only idle legacy malformed jobs held until expiry',async()=>{
+  const id='old-ideas-'+crypto.randomUUID();
+  const session=new GenerationJobSession(id,(await claimGenerationJob(id,{},'policy'))!);
+  await session.write(current=>({...current,status:'deferred',blocker:'malformed_output',nextAttemptAt:current.expiresAt}));
+  expect(await claimGenerationJob(id,{},'policy',Date.now()+2_000)).toBeNull();
+  await session.write(current=>({...current,owner:null,leaseUntil:0}));
+  const next=await claimGenerationJob(id,{},'policy',Date.now()+11*60_000);
+  expect(next?.status).toBe('running');
+  expect(next?.id).not.toBe(session.job.id);
+ });
+ it('retains reserve ideas when malformed writing retires a single selection',async()=>{
+  const id='bad-writer-'+crypto.randomUUID();
+  const session=new GenerationJobSession(id,(await claimGenerationJob(id,{},'policy'))!);
+  session.selectedOriginalIdeaId='failed';
+  await session.write(current=>({...current,stage:'tweet_writing',checkpoints:{selectedIdeas:['failed'],reserveIdeas:['other']}}));
+  await session.finish([],'malformed_output');
+  expect(session.job).toMatchObject({status:'deferred',blocker:'reserve_ready',owner:null,
+   checkpoints:{exhaustedIdeaIds:['failed'],reserveIdeas:['other'],selectedIdeas:[]}});
  });
  it('preserves real rejection alongside selection or operational codes',()=>{
   const item={status:'rejected',rejectionCodes:['idea_not_selected']} as any;

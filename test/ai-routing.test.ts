@@ -1515,6 +1515,65 @@ describe('Google Gemini 4 Carbon third tournament arm', () => {
     ]);
   });
 
+  it('identifies a settled invalid judge on dispatch and replay, withholding permission for unpriced output', async () => {
+    const { generateText, options, attempts } = await durableBlindCritic();
+    const invalid = (usage: boolean) => new Response(JSON.stringify({
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{bad' }] } }],
+      ...(usage ? { usageMetadata: { promptTokenCount: 400, candidatesTokenCount: 100 } } : {}),
+    }));
+    const fetchMock = vi.fn().mockResolvedValueOnce(invalid(true)).mockResolvedValueOnce(invalid(false));
+    vi.stubGlobal('fetch',fetchMock);
+    const { SettledInvalidCopyAssessmentError } = await import('@/lib/ai');
+    for (let i=0;i<2;i++) {
+      await expect(generateText(options)).rejects.toBeInstanceOf(SettledInvalidCopyAssessmentError);
+      await expect(generateText({ ...options, spendContext: { ...options.spendContext!, requestKey:'unknown' } }))
+        .rejects.toThrow('provider_pending');
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(await attempts()).toMatchObject([
+      {state:'settled',reason:'copy_judgment_invalid_assessment'},
+      {state:'dispatched',observedUsd:null},
+    ]);
+  });
+
+  it('charges one failed stage and one independent recovery across a replay within the same run cap', async()=>{
+    const {options, anthropic, openai, text} = await durableBlindCritic();
+    const {getAiOperationalState} = await import('@/lib/kv-storage');
+    const {claimGenerationJob,GenerationJobSession} = await import('@/lib/generation-job');
+    const {runOriginalModelStage} = await import('@/lib/original-model-stage');
+    const {summarizeGenerationUsage} = await import('@/lib/generation-usage');
+    const {agentId} = options.spendContext!;
+    const session = new GenerationJobSession(agentId,(await claimGenerationJob(agentId,{},'fallback-test'))!);
+    const invalid = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+      candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{invalid' }] } }],
+      usageMetadata: { promptTokenCount: 900, candidatesTokenCount: 200 },
+    })));
+    vi.stubGlobal('fetch',invalid);
+    anthropic.mockResolvedValueOnce({content:[{type:'text',text}],stop_reason:'end_turn',usage:{input_tokens:1100,output_tokens:650}});
+    const judge = (excludeProviders: import('@/lib/ai').AiProvider[],runLimitUsd=3) => runOriginalModelStage({
+      session,stage:'copy_judgment',deadlineAt:Date.now()+240_000,
+      spendContext:{agentId,operation:'generation',runId:session.job.id,runLimitUsd},
+      options:{system:options.system,prompt:options.prompt,maxTokens:options.maxTokens,timeoutMs:90_000,
+        jsonSchema:options.jsonSchema,excludeProviders},
+    });
+    for (let i=0;i<2;i++) {
+      await expect(judge(['openai','anthropic'])).rejects.toThrow('copy_judgment_invalid_assessment');
+      if (!i) await expect(judge(['openai','google'],.01)).rejects.toMatchObject({code:'budget_exhausted',scope:'job'});
+      await expect(judge(['openai','google'])).resolves.toMatchObject({provider:'anthropic',text});
+    }
+    expect(invalid).toHaveBeenCalledTimes(1);
+    expect(anthropic).toHaveBeenCalledTimes(1);
+    expect(openai).not.toHaveBeenCalled();
+    const ledger = await getAiOperationalState<import('@/lib/ai-budget').AiSpendLedger>(agentId,'spend');
+    const paid=Object.values(ledger!.attempts).filter(a=>a.runId===session.job.id);
+    expect(new Set(paid.map(a=>a.requestKey)).size).toBe(2);
+    expect(paid).toHaveLength(2);
+    expect(summarizeGenerationUsage(session.job.checkpoints.callHistory as any)).toMatchObject({
+      logicalCalls:2,providerAttempts:2,totalInputTokens:2000,totalOutputTokens:850,costDataStatus:'complete',
+      estimatedCostUsd:Number(paid.reduce((sum,a)=>sum+a.observedUsd!,0).toFixed(6)),
+    });
+  });
+
   it('never retries an ambiguous Google response, even after a released grammar error', async () => {
     const { generateText, options, attempts } = await durableBlindCritic();
     const fetchMock = vi.fn().mockResolvedValueOnce(rejectSchema()).mockResolvedValueOnce(rejectSchema(grammarError, 503));

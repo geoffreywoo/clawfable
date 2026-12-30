@@ -38,6 +38,21 @@ function cohort() {
 }
 
 describe('matched audience evidence for original generation', () => {
+  it('assigns once per scheduled job, never on challenges or jobs without an eligible owner anchor', () => {
+    const sample = cohort(), study = buildOriginalAudienceStudy(sample)!;
+    const examples = sample.performance.slice(0, 2).map(row => ({ id: row.xTweetId, content: row.content }));
+    const arms = new Set();
+    for (let i = 0; i < 40; i++) {
+      const run = 'generation-job-' + i;
+      const a = freezeAudienceLearning(study, [examples[0]], [], run);
+      const b = freezeAudienceLearning(study, [examples[1]], [], run);
+      expect(a?.decisionTrial).toBe(b?.decisionTrial);
+      arms.add(a?.decisionTrial);
+    }
+    expect(arms).toEqual(new Set(['control-v1','decision-v1']));
+    expect(freezeAudienceLearning(study, examples, [], 'generation-job-regenerate-123')?.decisionTrial).toBeUndefined();
+    expect(freezeAudienceLearning(study, [], [], 'generation-job-123')).toBeUndefined();
+  });
   it('uses per-post medians, preserves exact IDs and includes manually dispatched generated drafts', () => {
     const input = cohort();
     const [owner] = input.performance;
@@ -180,4 +195,30 @@ describe('matched audience evidence for original generation', () => {
     input.performance.reverse();
     expect(buildOriginalAudienceStudy(input)).toBeNull();
   });
+});
+
+it('freezes rank evidence from complete generated observations alone and drops conflicted or held-out training rows', () => {
+  const input = cohort();
+  for (const [i, tweet] of input.tweets.entries()) {
+    const row = input.performance[i + 5];
+    row.bookmarks = 1;
+    if (i >= 5) continue;
+    row.content = tweet.content = 'who gets a refund on migration ' + i + '?';
+    Object.assign(row, { impressions: 1000, profileClicks: 10, likes: 12, bookmarks: 3 });
+  }
+  const owner = input.performance[0];
+  const study = buildOriginalAudienceStudy(input)!;
+  const frozen = freezeAudienceLearning(study, [{ id: owner.xTweetId, content: owner.content }], [], 'generation-job-example');
+  expect(frozen?.ranking).toMatchObject({
+    posts: 10, contrasts: [{ feature: 'question', adjustment: .01, present: { posts: 5 }, absent: { posts: 5 } }],
+  });
+  const sample = input.performance[5];
+  sample.bookmarks = null;
+  expect(buildOriginalAudienceStudy(input)?.ranking).toBeUndefined();
+  sample.bookmarks = 3;
+  input.performance.push({ ...sample, bookmarks: 1 });
+  expect(buildOriginalAudienceStudy(input)).toBeNull();
+  input.performance.pop();
+  input.tweets[0].experimentHoldout = true;
+  expect(buildOriginalAudienceStudy(input)).toBeNull();
 });
