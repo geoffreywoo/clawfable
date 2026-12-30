@@ -42,12 +42,42 @@ export function restingBrief(failures: BriefFailure[], brief: Pick<GenerationBri
     && !brief.qualifiedClaimIds.some(id => !row.qualifiedClaimIds?.includes(id)));
 }
 
-function recentReturnQuarantines(tweets: Tweet[], now: number) {
+function recentQueueFailures(tweets: Tweet[], now: number) {
   return tweets.filter(tweet => {
-    if (tweet.status !== 'quarantined' || !tweet.priorWinningPostId || !tweet.quarantinedAt) return false;
+    if (tweet.status !== 'quarantined' || !tweet.quarantinedAt || tweet.xTweetId || tweet.type === 'reply'
+      || tweet.followupForTweetId || (tweet.generationSurface && tweet.generationSurface !== 'original')
+      || (tweet.preQuarantineStatus && tweet.preQuarantineStatus !== 'queued')
+      || /^(?:Operator queue refresh:|Superseded by operator-written child |Replaced by #|Soft-archived by operator)/i.test(tweet.quarantineReason || '')) return false;
     const age = now - Date.parse(tweet.quarantinedAt);
     return age >= 0 && age < BRIEF_REPEAT_FAILURE_COOLDOWN_MS;
   });
+}
+
+function recentReturnQuarantines(tweets: Tweet[], now: number) {
+  return recentQueueFailures(tweets, now).filter(t => t.priorWinningPostId);
+}
+
+/** Surface exact repeated references to the operator. Do not infer a shared
+ * premise from free text, similar topics or the name of a company. */
+export function repeatedQueueAlerts(tweets: Tweet[], ideas: IdeaCandidate[], now = Date.now()) {
+  const briefs = new Map(ideas.map(i => [JSON.stringify([i.generationRunId, i.id]), i.briefId]));
+  const groups = new Map<string, Map<string, Tweet>>();
+  for (const t of recentQueueFailures(tweets, now)) {
+    if (t.preQuarantineStatus !== 'queued') continue;
+    const brief = t.ideaId && briefs.get(JSON.stringify([t.generationRunId, t.ideaId]));
+    const key = t.priorWinningPostId ? 'winner:' + t.priorWinningPostId
+      : brief ? 'brief:' + brief : t.ideaId ? 'idea:' + t.ideaId : null;
+    if (!key) continue;
+    const group = groups.get(key) || new Map<string, Tweet>();
+    group.set(String(t.id), t);
+    groups.set(key, group);
+  }
+  return Array.from(groups).filter(([, group]) => group.size > 1).map(([reference, group]) => ({
+    code: 'repeated_queue_quarantine' as const, reference, windowHours: BRIEF_REPEAT_FAILURE_COOLDOWN_MS / 3600000,
+    count: group.size,
+    attempts: Array.from(group.values(), t => ({ tweetId: String(t.id), jobId: t.generationRunId || null,
+      draftId: t.draftCandidateId || null, quarantinedAt: t.quarantinedAt })),
+  }));
 }
 
 /** Quarantine is a planning signal only. Never turn it into a publication,

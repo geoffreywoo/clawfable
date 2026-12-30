@@ -27,7 +27,7 @@ import {
   type GenerateTweetBatchV2Input, type GenerationBriefV2, type DraftEvaluation,
 } from './generation-v2';
 import { runOriginalProduction } from './original-production';
-import { runOriginalModelStage, type OriginalModelOptions } from './original-model-stage';
+import { alternateReviewCounts, runOriginalModelStage, type OriginalModelOptions } from './original-model-stage';
 import { hasOriginalModelJudgment, ORIGINAL_PAID_RECOVERY_KEY, type OriginalPaidRecovery } from './original-paid-recovery';
 import { MIN_ORIGINAL_VOICE_EXAMPLES, SUPPORTED_ORIGINAL_CONTEXT_VERSIONS, EditorialContextError, buildOriginalEditorialContext, contextForOriginalMode, type OriginalEditorialContext } from './original-editorial-context';
 import { buildOriginalIdeationPrompt, buildOriginalWritingPrompt, originalTakeMode } from './original-prompts';
@@ -184,13 +184,13 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
       ideasSelected: ideas.filter(i => i.status === 'selected').length, draftsGenerated: drafts.length,
       draftsSelected: trace.selectedDraftIds.length, ideaGenerationCalls: trace.modelCalls.filter(c => c.stage === 'idea_generation').length,
       ideaJudgmentCalls: trace.modelCalls.filter(c => c.stage === 'idea_judgment').length, writingCalls: trace.modelCalls.filter(c => c.stage === 'tweet_writing').length,
-      finalJudgmentCalls: trace.modelCalls.filter(c => c.stage === 'copy_judgment').length, retryUsed: 0 };
+      finalJudgmentCalls: trace.modelCalls.filter(c => c.stage === 'copy_judgment').length, ...alternateReviewCounts(session.job.checkpoints) };
     if (trace.status !== 'running') trace = finalizeTrace(trace);
     input.onArtifacts?.({ ideas, drafts }); input.onTrace?.(trace);
     await saveGenerationRun(input.agentId, trace);
   };
-  const call = async (stage: GenerationModelCallTrace['stage'], options: OriginalModelOptions) => runOriginalModelStage({
-    session, stage, options, deadlineAt,
+  const call = async (stage: GenerationModelCallTrace['stage'], options: OriginalModelOptions, alternateReview = false) => runOriginalModelStage({
+    session, stage, options, deadlineAt, alternateReview,
     spendContext: { ...aiSpendContext(input.agentId, 'generation', runId, GENERATION_RUN_LIMIT_USD), ...input.spendContext,
       ...(tournament ? { dailyLimitUsd: Math.min(input.spendContext?.dailyLimitUsd ?? GEOFFREY_DAILY_AI_LIMIT_USD, GEOFFREY_DAILY_AI_LIMIT_USD) } : {}),
       downstreamReserveUsd: stage === 'idea_generation' || stage === 'idea_judgment' ? (tournament ? 1.65 : 1.1)
@@ -200,7 +200,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
   // cannot retry, purchase rewrites, or silently switch to the candidate policy.
   const assessmentInput: GenerateTweetBatchV2Input = { ...input, count: 1,
     ...(continuous ? { originalEditorialPolicy: ORIGINAL_EDITORIAL_POLICY_VERSION } : {}),
-    originalModelCall: async (stage, options) => call(stage, { ...options, timeoutMs: 90_000 }),
+    originalModelCall: async (stage, options, _calls, role) => call(stage, { ...options, timeoutMs: 90_000 }, role === 'alternate_review'),
   };
   await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, originalProductionVersion: ORIGINAL_PRODUCTION_VERSION,
     originalRoutingPolicy: activeAiModelPolicy(), editorialRelease } }));

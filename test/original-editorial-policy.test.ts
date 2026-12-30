@@ -1,3 +1,5 @@
+import { alternateReviewCounts, runOriginalModelStage } from '@/lib/original-model-stage';
+import { claimGenerationJob, GenerationJobSession } from '@/lib/generation-job';
 import { buildAudienceRanking } from '@/lib/audience-ranking';
 import { describe, expect, it, vi } from 'vitest';
 import { normalizeIdeaCandidatesV2, preflightDraft, qualifyContinuousOriginalDrafts, originalMultiPremiseAssessmentContext, originalReturnComparisonTexts, selectContinuousTournamentWinner, type GenerateTweetBatchV2Input } from '@/lib/generation-v2';
@@ -579,12 +581,20 @@ describe('independent recovery after a settled invalid tournament judgment', () 
     f.evaluations[1].draft.generationModel = 'claude-fable-5';
     f.evaluations[1].draft.content = 'a private dinner with zero phones, please.';
     f.call.mockRejectedValueOnce(new SettledInvalidCopyAssessmentError('google',usage));
-    return { ...f, run: () => qualifyContinuousOriginalDrafts({ input:f.input, evaluations:f.evaluations, calls:[] }) };
+    const agentId = 'alternate-' + crypto.randomUUID();
+    const session = f.input.jobSession = new GenerationJobSession(agentId, (await claimGenerationJob(agentId, {}, 'policy'))!);
+    const original = f.input.originalModelCall!;
+    f.input.originalModelCall = (stage, options, calls, role) => role !== 'alternate_review'
+      ? original(stage, options, calls, role)
+      : runOriginalModelStage({ session, stage, alternateReview: true, options: { ...options, timeoutMs: 90_000 },
+        spendContext: { agentId, runId: session.job.id, operation: 'generation' }, deadlineAt: Date.now() + 240_000 },
+        { generate: () => original(stage, options, calls, role) });
+    return { ...f, counts: () => alternateReviewCounts(session.job.checkpoints), run: () => qualifyContinuousOriginalDrafts({ input:f.input, evaluations:f.evaluations, calls:[] }) };
   }
 
   it('narrows the alternate review to independent copy and preserves the threshold and provenance', async () => {
     try {
-      const {run, call, evaluations, assessments} = await setup();
+      const {run, call, evaluations, assessments, counts} = await setup();
       assessments[0].hardBlockers = ['unsupported_fact'];
       call.mockImplementationOnce(async (_stage, options) => {
         expect(options.excludeProviders).toEqual(['openai','google']);
@@ -598,6 +608,7 @@ describe('independent recovery after a settled invalid tournament judgment', () 
       });
       const [winner] = await run();
       expect(call).toHaveBeenCalledTimes(2);
+      expect(counts()).toMatchObject({ retryUsed: 1, alternateReviewSucceeded: 1, alternateReviewFailed: 0 });
       expect(winner).toMatchObject({draftCandidateId:'draft-2',generationProvider:'openai',judgeProvider:'anthropic'});
       expect(evaluations[0].draft.rejectionCodes).toContain('editorial_unsupported_fact');
       expect(evaluations[1].draft).toMatchObject({status:'pending_assessment',rejectionCodes:['copy_judgment_invalid_assessment']});
@@ -607,7 +618,7 @@ describe('independent recovery after a settled invalid tournament judgment', () 
 
   it.each(['same writer','invalid alternate','no eligible copy','budget exhausted'])('bounds fallback on %s', async failure=>{
     try {
-      const {run,call,assessments} = await setup();
+      const {run,call,assessments,counts} = await setup();
       const { SettledInvalidCopyAssessmentError } = await import('@/lib/ai');
       if (failure === 'budget exhausted') call.mockRejectedValueOnce(new Error('budget_exhausted'));
       if (failure === 'invalid alternate') call.mockRejectedValueOnce(new SettledInvalidCopyAssessmentError('anthropic',{ ...usage, model:'claude-fable-5' }));
@@ -615,7 +626,24 @@ describe('independent recovery after a settled invalid tournament judgment', () 
         text:JSON.stringify({assessments:[0,2].map(i=>({id:'draft-'+i,assessment:{...assessments[i],editorialScore:.3}}))})});
       await expect(run()).rejects.toThrow(failure === 'same writer' ? 'copy_judgment_failed' :
         failure === 'budget exhausted' ? 'budget_exhausted' : 'copy_judgment_invalid_assessment');
+      expect(counts()).toMatchObject({ retryUsed: 1, alternateReviewSucceeded: 0,
+        alternateReviewFailed: failure === 'budget exhausted' ? 0 : 1,
+        alternateReviewPending: failure === 'budget exhausted' ? 1 : 0,
+        alternateReviewNoEligible: failure === 'no eligible copy' ? 1 : 0,
+        alternateReviewSettledInvalid: failure === 'invalid alternate' ? 1 : 0 });
       expect(call).toHaveBeenCalledTimes(2);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each(['malformed_output', 'provider_pending'])('separates invalid output from an unconfirmed alternate on %s', async reason => {
+    try {
+      const { run, call, counts } = await setup();
+      if (reason === 'provider_pending') call.mockRejectedValueOnce(new Error(reason));
+      else call.mockResolvedValueOnce({ provider:'anthropic', model:'claude-fable-5', stopReason:'stop', text:'untrusted content' });
+      await expect(run()).rejects.toThrow(reason);
+      expect(counts()).toMatchObject({ alternateReviewPending: reason === 'provider_pending' ? 1 : 0,
+        alternateReviewFailed: reason === 'malformed_output' ? 1 : 0, alternateReviewSettledInvalid: 0 });
+      expect(JSON.stringify(counts())).not.toContain('untrusted');
     } finally { vi.unstubAllEnvs(); }
   });
 
