@@ -19,3 +19,11 @@ npm exec -- tsx scripts/eval-topic.ts --result --trial-id UUID --arm discovery -
 ```
 
 For a paired comparison, run the same topic with `--arm control --trial-id UUID --commit SHA` using the first run's values. Matching IDs pin provider routing across eligible arms. Each arm is a separate paid request.
+
+## Reading a recovery
+
+Fresh discovery trials report `recoveryPolicy`. When a source-free opinion fails only the unsupported fact check, a single additional idea-generation request can propose a hypothetical choice for each such opinion. The original proposal, its score and the rejection stay under `idea.premiseRecovery.original`. A recovered idea gets a new ID and competes for a writing slot. A failed attempt stays rejected with a reason. If an explanation was removed from a name proposal, `fullProposal` retains the model output.
+
+The control arm predates premise discovery. To isolate recovery in a regression test, compare the same saved ideation response with and without the recovery marker, keeping the discovery policy and all other inputs fixed. Count eligibility, entry into writing and final selection separately.
+
+If a writer adds an unsupported explanation after a complete recovered decision, one verbatim opening per writer can compete after fresh preflight. The opening must match the recovered judgment, and the only original blocker must be the unsupported assertion. Check `draft.deterministicRepairs` for `standalone_decision`. The original paid response stays in the stage checkpoint.

@@ -867,6 +867,13 @@ export interface IdeaCandidate {
   publicMove?: string;
   /** Writer's own ranking estimate, never a final editorial approval. */
   generatorRankScore?: number;
+  /** Audit only. Rejected copy and scores never go to the judge or writers. */
+  premiseRecovery?: {
+    original: { id: string; publicMove: string; generatorRankScore?: number; rejectionCodes: string[] };
+    outcome: 'recovered' | 'kept_rejected';
+    fullProposal?: string;
+    reason?: string;
+  };
   premiseRanking?: { generator: number; novelty: number; consequence: number; steering: number; topicP90: number;
     prescriptivePenalty?: number; diagnosticPenalty?: number; freshSourceBoost?: number;
     selectionEvidence?: import('./audience-ranking').SelectionEvidence; baseScore?: number;
