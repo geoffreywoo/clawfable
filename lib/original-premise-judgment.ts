@@ -3,7 +3,7 @@ import type { GenerationBriefV2 } from './generation-v2';
 import type { IdeaCandidate } from './types';
 import { originalModelContext } from './original-prompts';
 import { CHOICE_JUDGMENT, CONCRETE_CHOICE_POLICY } from './concrete-choice';
-import { PREMISE_DISCOVERY_JUDGMENT, usePremiseDiscovery } from './premise-discovery';
+import { DECISION_FIRST_JUDGMENT, PREMISE_DISCOVERY_JUDGMENT, useDecisionFirst, usePremiseDiscovery } from './premise-discovery';
 import { AUDIENCE_RANKING, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
 import { isNegativeSteeringInstruction } from './editorial-steering-policy';
 import type { EditorialSteeringGuidance } from './editorial-steering';
@@ -45,9 +45,10 @@ function judgeContext(context: OriginalEditorialContext) {
 }
 
 export function buildOriginalPremiseJudgePrompt(subjects: Subject[], qualified: Premise[]) {
+  const contexts = subjects.map(s => s.editorialContext);
   const system = COMPARISON
     + (subjects.every(s => s.editorialContext.concreteChoicePolicy === CONCRETE_CHOICE_POLICY) ? CHOICE_JUDGMENT : '')
-    + (usePremiseDiscovery(subjects.map(s => s.editorialContext)) ? PREMISE_DISCOVERY_JUDGMENT : '')
+    + (useDecisionFirst(contexts) ? DECISION_FIRST_JUDGMENT : usePremiseDiscovery(contexts) ? PREMISE_DISCOVERY_JUDGMENT : '')
     + (subjects.every(s => s.editorialContext.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION) ? ' ' + SECOND_ORDER_AGI_RANKING : '');
   const premises = qualified.map(row => ({
     id: row.id,

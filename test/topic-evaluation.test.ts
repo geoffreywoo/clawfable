@@ -8,8 +8,12 @@ import * as performance from '@/lib/editorial-performance';
 import * as ownership from '@/lib/owner-authorship';
 import * as soul from '@/lib/soul-parser';
 import { EDITORIAL_DIMENSIONS } from '@/lib/editorial-contract';
-import { parseTopicTrial, runTopicTrial, type TopicTrial } from '@/lib/topic-evaluation';
-import { POST } from '@/app/api/internal/generation/topic-evaluation/route';
+import { parseTopicTrial, planTopicTrial, type TopicTrial } from '@/lib/topic-evaluation';
+import { GET, POST } from '@/app/api/internal/generation/topic-evaluation/route';
+
+const scheduled = vi.hoisted(() => vi.fn());
+vi.mock('next/server', async original => ({ ...await original<typeof import('next/server')>(), after: scheduled }));
+const runTopicTrial = async (trial: TopicTrial, commit: string) => (await planTopicTrial(trial, commit))();
 
 const trial: TopicTrial = { topic: 'Business software renewals', arm: 'discovery', trialId: 'd11547a6-9128-4d00-8996-b308ac5043e0' };
 const commit = 'c'.repeat(40);
@@ -113,5 +117,32 @@ describe('private original topic trials', () => {
     vi.mocked(budget.evaluationSpendContext).mockRejectedValueOnce(new budget.AiBudgetError('evaluation_deferred'));
     await expect(runTopicTrial(trial, commit)).rejects.toThrow('evaluation_deferred');
     expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('polls a private receipt across a client disconnect without calling any writer twice', async () => {
+    const { generate } = setup();
+    vi.stubEnv('VERCEL_GIT_COMMIT_SHA', commit);
+    vi.stubEnv('CRON_SECRET', 'test-auth');
+    const next = { ...trial, trialId: '710547a6-9128-4d00-8996-b308ac5043e0' };
+    const poll = (token: string) => GET(new Request('https://example.test/?arm=discovery&trialId=' + next.trialId,
+      { headers: { authorization: 'Bearer ' + token, 'x-evaluation-commit': commit } }));
+    expect((await poll('test-auth')).status).toBe(404);
+    expect((await post('test-auth', commit, next)).status).toBe(202);
+    expect((await poll('test-auth')).status).toBe(202);
+    expect((await post('test-auth', commit, next)).status).toBe(409);
+    expect(scheduled).toHaveBeenCalledTimes(1);
+    expect(generate).not.toHaveBeenCalled();
+    await scheduled.mock.calls[0][0]();
+    expect((await poll('wrong')).status).toBe(401);
+    for (let i=0; i<2; i++) {
+      const reply = await poll('test-auth');
+      expect(reply.status).toBe(200);
+      expect(reply.headers.get('cache-control')).toContain('no-store');
+      const report = await reply.json();
+      expect(report.selected).toHaveLength(1);
+      expect(report.calls).toHaveLength(5);
+      expect(report.trialId).toBe(next.trialId);
+    }
+    expect(generate).toHaveBeenCalledTimes(5);
   });
 });

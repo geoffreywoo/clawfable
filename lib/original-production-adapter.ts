@@ -405,7 +405,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
           tweets: target ? tweets.filter(row => row.id !== target.tweetId) : tweets,
           performance, agentId: input.agentId, priorWinningPostId, priorWinningPostIds,
           query: [...ideasForContext.map(item => item.publicMove || item.claim), ...evaluations.map(entry => entry.draft.content)].join('\n'),
-          now: Date.now(), viralLikesThreshold: input.analysis?.engagementPatterns?.viralThreshold,
+          now: trial?.job.createdAt ?? Date.now(), viralLikesThreshold: input.analysis?.engagementPatterns?.viralThreshold,
         });
       });
     };

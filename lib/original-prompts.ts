@@ -6,7 +6,7 @@ import { AUDIENCE_IDEATION, AUDIENCE_WRITING, GROUNDED_TAKE_POLICY_VERSION, SECO
   SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_WRITING } from './grounded-take-policy';
 import type { originalIdeaCues } from './generation-v2';
 import { CHOICE_IDEAS, CHOICE_WRITING, CONCRETE_CHOICE_POLICY } from './concrete-choice';
-import { PREMISE_DISCOVERY_IDEAS, usePremiseDiscovery } from './premise-discovery';
+import { DECISION_FIRST_IDEAS, PREMISE_DISCOVERY_IDEAS, useDecisionFirst, usePremiseDiscovery } from './premise-discovery';
 
 export const ORIGINAL_PROMPT_VERSION = 'original-prompts-5';
 export const ORIGINAL_VARIANTS_PER_SUBJECT = 3;
@@ -172,6 +172,17 @@ export function buildOriginalIdeationPrompt(subjects: OriginalIdeationSubject[])
   const schema = structuredClone(ORIGINAL_IDEATION_SCHEMA) as any;
   schema.properties.ideas.minItems = schema.properties.ideas.maxItems = subjects.length * ORIGINAL_VARIANTS_PER_SUBJECT;
   schema.properties.ideas.items.properties.briefId.enum = subjects.map(subject => subject.briefId);
+  const contexts = subjects.map(s => s.context);
+  const decisionFirst = useDecisionFirst(contexts);
+  if (decisionFirst) {
+    const item = schema.properties.ideas.items;
+    const { briefId, supportingReasoning, ...rest } = item.properties;
+    // Reuse the existing private field. Have the model locate the decision
+    // before writing the thought, without increasing the response budget.
+    item.properties = { briefId, supportingReasoning: { ...supportingReasoning,
+      description: 'For the first opinion idea, briefly specify the situation, the alternative and the choice. No labels, self-evaluation or claims of evidence.' }, ...rest };
+    item.required = Object.keys(item.properties);
+  }
   const voiceInstruction = subjects.map(subject => authoredVoiceInstruction(subject.context)).find(Boolean) || '';
   const takeInstruction = subjects.some(subject => subject.context.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION)
     ? ' ' + GROUNDED_IDEA_INSTRUCTIONS + (subjects.every(s => s.context.premiseJudgePolicy === 'owner-briefs-1') ? ' ' + CONSEQUENCE_GUIDANCE : '') : '';
@@ -179,7 +190,7 @@ export function buildOriginalIdeationPrompt(subjects: OriginalIdeationSubject[])
     ? ' ' + SECOND_ORDER_AGI_IDEATION : '';
   const spreadInstruction = (subjects.some(subject => subject.context.spreadEvidence?.length) ? ' ' + SPREAD_EVIDENCE_INSTRUCTIONS : '')
     + (subjects.some(s => s.context.concreteChoicePolicy === CONCRETE_CHOICE_POLICY && s.context.subject.permittedModes.includes('opinion')) ? CHOICE_IDEAS : '')
-    + (usePremiseDiscovery(subjects.map(s => s.context)) ? PREMISE_DISCOVERY_IDEAS : '')
+    + (decisionFirst ? DECISION_FIRST_IDEAS : usePremiseDiscovery(contexts) ? PREMISE_DISCOVERY_IDEAS : '')
     + (subjects.some(s => audienceForModel(s.context)) ? AUDIENCE_IDEATION : '')
     + (subjects.some(s => s.context.audienceLearning?.decisionTrial === 'decision-v1' && audienceForModel(s.context))
       ? ' For each brief with audienceLearning, vary the argument across the three ideas. Try a concrete transaction and identify who gets paid, a decision someone would change, or a belief whose consequences the believer would personally resist. Drop any interchangeable scarcity forecast. Let the evidence decide which of these angles fits. Preserve the author’s specific reason to care without inventing firsthand access.' : '');

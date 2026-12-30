@@ -256,6 +256,25 @@ export async function getAiOperationalState<T>(agentId: string, namespace: strin
   return kvGet<T>(key);
 }
 
+// Private trial reports are short-lived and never enter the publishing or
+// learning namespaces. Polls may be served by a different function instance.
+export interface TopicTrialReport {
+  gitCommit: string;
+  status: number;
+  body: Record<string, unknown>;
+}
+
+export async function getTopicTrialReport(agentId: string, id: string) {
+  const key = `agent:${agentId}:topic-trial:${id}`;
+  invalidateAllNamespaces(key);
+  return kvGet<TopicTrialReport>(key);
+}
+
+export async function saveTopicTrialReport(agentId: string, id: string, report: TopicTrialReport) {
+  if (!await kvSet(`agent:${agentId}:topic-trial:${id}`, report, { ex: 3600 }))
+    throw new Error('trial_report_unavailable');
+}
+
 // When a real client is configured, a failed command is retried once and then
 // rethrown. Falling back to the process-local memStore would report success
 // while KV truth stays unchanged, which callers cannot detect.
