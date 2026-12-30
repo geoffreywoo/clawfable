@@ -68,8 +68,10 @@ export async function prepareTopicTrial({ topic, arm, trialId }: TopicTrial, cre
   const references = corpusVoiceReferenceRows(corpus, history, [
     ...reference?.pinnedExamples || [], ...reference?.bestPerformers || [], ...reference?.startupRegisterExamples || [],
   ]);
-  const tokens = (text: string) => (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])
-    .filter(word => word.length >= 3 || word === 'ai' || word === 'vc');
+  const tokens = (text: string) => {
+    const words: string[] = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+    return words.filter(word => word.length >= 3 || word === 'ai' || word === 'vc');
+  };
   const words = new Set(tokens(topic));
   // Authorship checks still see all internal drafts, even those excluded from prompts.
   const examples = selectOriginalProductionVoiceExamples({
