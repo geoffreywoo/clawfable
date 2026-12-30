@@ -439,12 +439,14 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         const priorBriefFailures = session.job.checkpoints.priorBriefFailures as BriefFailure[] || [];
         const priorReturnLanePauseAt = Number(session.job.checkpoints.priorReturnLanePauseAt || 0);
         const restedReturnIds = target ? [] : quarantinedReturnIds(input.allTweets, now.getTime());
+        const relatedReturnRests = new Map<string, { tweetId:string; restedId:string; reason:string }>();
         const pause = !target && !input.requestedTopic
           ? returnLanePause(input.allTweets, priorBriefFailures, now.getTime(), priorReturnLanePauseAt) : undefined;
         const build = (requestedTopic?: string | null) => buildGenerationBriefsV2({ count: 1, requestedTopic, stories, documents,
           voiceProfile: input.voiceProfile, analysis: input.analysis, learnings: input.learnings, style: input.style,
           trending: input.trending, allTweets: input.allTweets, signals: input.signals, blocks, recentIdeas,
           priorBriefFailures, restedReturnIds, priorReturnLanePauseAt, now,
+          onRelatedReturn: (tweetId, restedId, reason) => relatedReturnRests.set(tweetId, { tweetId, restedId, reason }),
           seedRotationKey: runId, dynamicIdeaSeeds, durable: true, topicOutcomeLearning, agentId: input.agentId, performance: performance || [] });
         const combined = target ? [target.brief] : rankOriginalSubjects(build, { runId, requestedTopic: input.requestedTopic, durable: true, steering,
           style: input.style, voiceProfile: input.voiceProfile });
@@ -454,6 +456,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         // Existing receipt/status readers address this stable artifact name.
         await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints, briefs: subjects,
           ...(restedReturnIds.length ? { restedReturnIds } : {}),
+          ...(relatedReturnRests.size ? { relatedReturnRests: Array.from(relatedReturnRests.values()) } : {}),
           ...(pause ? { returnLanePause: pause } : {}),
           editorialSteeringUse: { contextIds, topicSelectionId: topicSelectionId || null,
             omittedIds: steering.filter(row => !contextIds.includes(row.id) && row.id !== topicSelectionId).map(row => row.id) } } }));

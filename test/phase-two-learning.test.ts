@@ -275,6 +275,20 @@ describe('spaced human returns in funded subject selection', () => {
     expect(pick([winner], { ...blocked, quarantinedAt: iso(1) })).toBe(id);
   });
 
+  it('skips the same exit incentive across winner IDs without excluding a different founder argument', () => {
+    const prior = { ...winner, content: 'Founder liquidity eases pressure to sell the company.' };
+    const sibling = measurement(901, 265, { postedAt: iso(32), checkedAt: iso(31),
+      content: 'A founder taking cash off the table can turn down an acquisition and stay independent.' });
+    const different = measurement(902, 245, { postedAt: iso(33), checkedAt: iso(32),
+      content: 'Founder secondary pricing can distort a preferred valuation when the liquidation preferences differ.' });
+    const q = { id: 'bad', status:'quarantined', priorWinningPostId:'timeline:' + prior.xTweetId, quarantinedAt:iso(.2) } as Tweet;
+    const rows = [prior, sibling, different, ...recent];
+    const selected = (t: Tweet) => build(rows, [t]).find(b => b.sourceLane === 'banger_return')?.priorWinningPostId;
+    expect(selected(q)).toBe('timeline:' + different.xTweetId);
+    expect(selected({ ...q, quarantinedAt: iso(1) })).toBe('timeline:' + prior.xTweetId);
+    expect(build(rows, [q], { requestedTopic: 'AI' })[0]?.topic).toBe('AI');
+  });
+
   it('skips proactive returns for a single round before considering a different eligible winner', () => {
     const history = [winner, ...recent];
     const quarantines = ['12583', '12438'].map((id, i) => ({ id: String(i), agentId: '13', type: 'original',

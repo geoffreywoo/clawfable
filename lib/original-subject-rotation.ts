@@ -2,6 +2,7 @@ import type { GenerationJob } from './generation-job';
 import type { GenerationBriefV2 } from './generation-v2';
 import type { IdeaCandidate, Tweet } from './types';
 import { BRIEF_FIRST_FAILURE_COOLDOWN_MS, BRIEF_REPEAT_FAILURE_COOLDOWN_MS } from './generation-efficiency';
+import { researchTokenSimilarity, significantResearchTokens } from './research-utils';
 
 export type BriefFailure = {
   briefId: string;
@@ -87,6 +88,19 @@ export function quarantinedReturnIds(tweets: Tweet[], now: number): string[] {
 }
 
 export type ReturnLanePause = { at: number; failedJobId?: string; quarantinedTweetIds: string[] };
+
+// Only planning automatic returns. A mechanism and its personal incentive
+// have to match. Other investing, founder and secondary-market takes stay open.
+const founderExitPressure = (copy: string) => /\bfounders?\b/i.test(copy)
+  && /\b(?:secondary|secondaries|liquidity|(?:money|cash) off the table)\b/i.test(copy)
+  && /\b(?:financial anxiety|rent off .{0,10}mind|desperate to sell|turn down an acquisition|pressure to sell|forced to sell|avoid an early exit)\b/i.test(copy);
+
+export function relatedReturnReason(left: string, right: string) {
+  if (founderExitPressure(left) && founderExitPressure(right)) return 'founder_liquidity_exit_pressure';
+  if (Math.min(new Set(significantResearchTokens(left)).size, new Set(significantResearchTokens(right)).size) >= 6
+    && researchTokenSimilarity(left, right) >= 0.72) return 'substantial_word_overlap';
+  return null;
+}
 
 /** A successful round may have no failed briefs. Retain its pause timestamp
  * so the same quarantines cannot also consume every subsequent round. */
