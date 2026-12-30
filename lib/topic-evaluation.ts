@@ -68,11 +68,13 @@ export async function prepareTopicTrial({ topic, arm, trialId }: TopicTrial, cre
   const references = corpusVoiceReferenceRows(corpus, history, [
     ...reference?.pinnedExamples || [], ...reference?.bestPerformers || [], ...reference?.startupRegisterExamples || [],
   ]);
-  const words = new Set(topic.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu));
+  const tokens = (text: string) => (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])
+    .filter(word => word.length >= 3 || word === 'ai' || word === 'vc');
+  const words = new Set(tokens(topic));
   // Authorship checks still see all internal drafts, even those excluded from prompts.
   const examples = selectOriginalProductionVoiceExamples({
     agentId, references, tweets, drafts, attestation, seedRotationKey: trialId, subjectTexts: [],
-    excludeExample: text => (text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || []).some(word => words.has(word)),
+    excludeExample: text => tokens(text).some(word => words.has(word)),
   });
   const editorialContext = buildOriginalEditorialContext({
     voiceProfile, subject, editorialTopic: topic, contentMode: 'opinion', voiceExamples: examples,
@@ -80,8 +82,13 @@ export async function prepareTopicTrial({ topic, arm, trialId }: TopicTrial, cre
   });
   if (editorialContext.voiceExamples.length < MIN_ORIGINAL_VOICE_EXAMPLES) throw new Error('voice_not_ready');
   if (arm === 'control') {
-    delete editorialContext.premiseDiscoveryPolicy;
-    delete editorialContext.premiseRecoveryPolicy;
+    // Isolate the domain change against the preceding release. Unrelated
+    // topics retain their established discovery vs. legacy control.
+    if (editorialContext.domainTake) delete editorialContext.domainTake;
+    else {
+      delete editorialContext.premiseDiscoveryPolicy;
+      delete editorialContext.premiseRecoveryPolicy;
+    }
   }
   const prompt = buildOriginalIdeationPrompt([{ briefId: brief.id, context: editorialContext, ideaCues: originalIdeaCues(brief) }]);
   const runId = 'topic-eval-' + trialId + '-' + arm;
@@ -111,7 +118,11 @@ export async function planTopicTrial(request: TopicTrial, gitCommit: string) {
   if (spendContext.agentId !== '13') throw new Error('primary_agent_unavailable');
   const prepared = await prepareTopicTrial(request, prior?.started || started);
   const { prompt } = prepared;
-  const contextHash = digest(JSON.parse(prompt.prompt));
+  // Policy differs between arms. Fingerprint the identical topic, evidence
+  // and voice packet, retaining the full request hash in each receipt.
+  const packet = JSON.parse(prompt.prompt);
+  delete packet.sharedContext.domainTake;
+  const contextHash = digest(packet);
   if (!await claimTopicTrial(request, digest([gitCommit, request.topic, contextHash]), started))
     throw new Error('trial_already_claimed');
   return () => executeTopicTrial(request, gitCommit, contextHash, spendContext, prepared);
@@ -132,6 +143,7 @@ async function executeTopicTrial(request: TopicTrial, gitCommit: string, context
   return {
     ...request, gitCommit, runId: session.job.id, routing: activeAiModelPolicy(),
     policy: editorialContext.premiseDiscoveryPolicy || 'control', recoveryPolicy: editorialContext.premiseRecoveryPolicy ?? null,
+    ...(editorialContext.domainTake ? { domainTake: editorialContext.domainTake } : {}),
     outcome: trace?.outcomeCode,
     input: { voiceExamples: editorialContext.voiceExamples.length, ideaPromptHash: digest(prompt),
       contextHash, topicOnly: true },

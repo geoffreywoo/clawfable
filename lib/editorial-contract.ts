@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { CHOICE_JUDGMENT, CONCRETE_CHOICE_POLICY } from './concrete-choice';
+import { inviteAgi, judgmentForSubjects } from './domain-take';
 import { AUDIENCE_RANKING, GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
 import type { IdeaCandidate } from './types';
 import type { originalAssessmentContext, originalMultiPremiseAssessmentContext } from './generation-v2';
@@ -65,10 +65,15 @@ export function editorialAssessmentRequest(input: {
     ? (input.assessmentContext as ReturnType<typeof originalMultiPremiseAssessmentContext>).sharedContext
     : (input.assessmentContext as ReturnType<typeof originalAssessmentContext> | undefined)?.originalEditorialContext;
   const voiceInstruction = shared ? authoredVoiceInstruction(shared) : '';
+  // Domains describe individual subjects. A mixed batch can share the same
+  // assessment policy while keeping the different domains on their own rows.
+  const subjects = input.assessmentContext && 'premiseContexts' in input.assessmentContext
+    ? Object.values(input.assessmentContext.premiseContexts).map(ctx => ({ ...shared, ...ctx }))
+    : [shared ?? {}];
   const rubric = (shared?.premiseJudgePolicy ? CONSEQUENCE_ASSESSMENT : GROUNDED_TAKE_ASSESSMENT)
-    + (shared?.concreteChoicePolicy === CONCRETE_CHOICE_POLICY ? CHOICE_JUDGMENT : '');
+    + judgmentForSubjects(subjects, 'copy');
   const groundedTake = shared?.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
-  const agiInstruction = shared?.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_RANKING : '';
+  const agiInstruction = subjects.every(inviteAgi) && shared?.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_RANKING : '';
   const multiPremiseRule = multiPremise
     ? ' Each candidate carries its ideaId. Merge sharedContext with premiseContexts[candidate.ideaId] (appending premiseContexts[candidate.ideaId].ownerRestrictions to sharedContext.ownerRestrictions) and judge each candidate strictly within its own premiseContext (its own subject, contentMode, supportedFacts, unresolvedClaims, selectedThought, and sourceComparators). Never borrow facts, entities, or claims from another premiseContext. Compare all candidates on the same editorial scale.'
     : '';

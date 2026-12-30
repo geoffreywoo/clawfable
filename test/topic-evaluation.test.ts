@@ -113,35 +113,64 @@ describe('private original topic trials', () => {
     unexpected.forEach(spy => expect(spy).not.toHaveBeenCalled());
   });
 
+  it('keeps the domain policy out of the common input fingerprint and the control arm', async () => {
+    const { unexpected } = setup();
+    const request = { ...trial, topic: 'AI software', trialId: '717bf324-6c43-4957-a910-763a81247774' };
+    const fresh = await runTopicTrial(request, commit);
+    const prior = await runTopicTrial({ ...request, arm: 'control' }, commit);
+    expect(fresh.domainTake).toEqual({ version: 'domain-take-1', domains: ['ai'] });
+    expect(prior.domainTake).toBeUndefined();
+    expect(prior.policy).toBe('premise-discovery-2');
+    expect(prior.recoveryPolicy).toBe('hypothetical-2');
+    const filter = vi.mocked(voice.selectOriginalProductionVoiceExamples).mock.calls[0][0].excludeExample!;
+    expect(filter('AI changes this.')).toBe(true);
+    expect(filter('train tickets')).toBe(false);
+    expect(prior.input.contextHash).toBe(fresh.input.contextHash);
+    expect(prior.input.ideaPromptHash).not.toBe(fresh.input.ideaPromptHash);
+    unexpected.forEach(spy => expect(spy).not.toHaveBeenCalled());
+  });
+
   const rejected = 'the real low-caffeine buyer skips the 3pm coffee today.';
   const choice = 'if i were making a low caffeine drink i’d call it “3pm”';
   const drink = { ...trial, topic: 'Low-caffeine energy demand', trialId: 'f45ae696-c41b-4edf-8f03-801c51ecd902' };
-  function recoveryHarness(proposal: string | Error, firstMode = 'opinion', sibling?: string) {
+  function recoveryHarness(proposal: string | Error, firstMode = 'opinion', sibling?: string, original = rejected) {
     const { generate, unexpected } = setup();
     const ordinary = generate.getMockImplementation()!;
     generate.mockImplementation(async options => {
       const data = JSON.parse(options.prompt!);
       if (data.rejected) {
         expect(data.rejected).toHaveLength(1);
-        expect(data.rejected[0].thought).toBe(rejected);
+        expect(data.rejected[0].thought).toBe(original);
         if (proposal instanceof Error) throw proposal;
         return { ...options.modelChain![0], stopReason: 'stop',
           text: JSON.stringify({ proposals: [{ id: data.rejected[0].id, choice: proposal, rankScore: .95 }] }) };
       }
       const response = await ordinary(options);
       if (options.task !== 'idea_generation') {
-        expect(options.prompt).not.toContain(rejected);
+        expect(options.prompt).not.toContain(original);
         expect(options.prompt).not.toContain('unsafe private claim');
         return response;
       }
       const payload = JSON.parse(response.text);
       if (sibling) payload.ideas[1].publicMove = sibling;
-      Object.assign(payload.ideas[0], { publicMove: rejected, contentMode: firstMode,
+      Object.assign(payload.ideas[0], { publicMove: original, contentMode: firstMode,
         rankScore: .52, supportingReasoning: 'unsafe private claim' });
       return { ...response, text: JSON.stringify(payload) };
     });
     return { generate, unexpected };
   }
+
+  it('recovers an unsupported investing opinion without steering the model toward a clock or product label', async () => {
+    const original = 'the real software investor skips the biggest seed round today.';
+    const decision = 'if i were a software investor i’d ask what the seed round buys';
+    const { generate } = recoveryHarness(decision, 'opinion', undefined, original);
+    const result = await runTopicTrial({ ...trial, topic: 'Software investing', trialId: 'a89d0a5a-7dde-4d72-9367-1f838412a221' }, commit);
+    expect(result.ideas.find(i => i.premiseRecovery)?.publicMove).toBe(decision);
+    const request = generate.mock.calls[1][0];
+    expect(request.system).toContain('a decision the speaker controls');
+    expect(request.system).not.toMatch(/clock time|proposed name/);
+    expect(JSON.parse(request.prompt!).rejected[0].domainTake.domains).toEqual(['investing']);
+  });
 
   it('checks an independent decision in the rejected slot, then sends only the revision to the judges and writers', async () => {
     const { generate, unexpected } = recoveryHarness(choice);
