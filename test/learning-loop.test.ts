@@ -6,6 +6,7 @@ import {
   summarizeEditDelta,
   buildEditLearningMetadata,
   selectApprovedEditExamples,
+  modelEditExample,
   recoverEditLearningSignals,
 } from '@/lib/learning-loop';
 import type { FeedbackEntry, LearningSignal, Tweet } from '@/lib/types';
@@ -65,6 +66,39 @@ describe('buildPersonalizationMemory', () => {
       voiceProfile: { tone: 'direct', topics: [], antiGoals: [], communicationStyle: '', summary: '' } });
     expect(memory.neverDoThisAgain).not.toContain('More named technical examples.');
     expect(memory.alwaysDoMoreOfThis).toContain('More named technical examples.');
+  });
+
+  it('learns the proposed name from both old and new accepted edits, without overriding explicit reasons', () => {
+    const before = 'The most interesting new market for a lower caffeine drink is a customer who wants to keep drinking coffee in the afternoon.';
+    const after = 'if i were launching a low caffeine energy drink i’d just call it “3pm”';
+    const metadata = buildEditLearningMetadata(before, after);
+    expect(metadata.editTransformation).toBe('proposed_name');
+    expect(metadata.preferenceHint).toMatch(/product name/);
+    expect(metadata.addedTechnicalCredibility).toBeUndefined();
+    const spaced = buildEditLearningMetadata(before, 'if we were launching a timer app, we would name it "11 AM".');
+    expect(spaced.editedHook).not.toEqual('data_point');
+    expect(spaced.editedSpecificity).not.toEqual('data_driven');
+    const automaticReason = 'Operators often tighten drafts before approving them.';
+    const signal = learningSignal({ signalType: 'edited_before_queue', reason: automaticReason,
+      metadata: { originalDraft: before, editedDraft: after, acceptedEdit: true, preferenceHint: automaticReason } });
+    const snapshot = structuredClone(signal);
+    expect(selectApprovedEditExamples([signal])[0]).toMatchObject({
+      before, after, transformation: 'proposed_name', lesson: metadata.preferenceHint,
+    });
+    expect(signal).toEqual(snapshot);
+    const missing = { ...signal, metadata: { preferenceHint: automaticReason, parentTweetId: 'old' } };
+    const recovered = recoverEditLearningSignals([missing], [
+      { id: 'old', agentId: signal.agentId, pipelineVersion: 'v2', content: before },
+      { id: signal.tweetId, agentId: signal.agentId, parentTweetId: 'old', content: after, status: 'queued' },
+    ] as Tweet[]);
+    expect(selectApprovedEditExamples(recovered).map(modelEditExample)).toEqual([{ lesson: metadata.preferenceHint }]);
+    const reason = 'Keep this as a hypothetical.';
+    expect(selectApprovedEditExamples([{ ...signal, reason }])[0].lesson).toEqual(reason);
+    expect(selectApprovedEditExamples([signal, learningSignal({ signalType: 'deleted_from_queue',
+      createdAt: '2026-06-08T00:00:00Z' })])).toEqual([]);
+    for (const other of ['i’d call it “great”', 'we launched a drink called “3pm”', 'afternoons are for coffee.']) {
+      expect(buildEditLearningMetadata(before, other).editTransformation).toBeUndefined();
+    }
   });
 
   it('preserves complete edit pairs and deduplicates queue and post observations', () => {

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { CHOICE_JUDGMENT, CONCRETE_CHOICE_POLICY } from './concrete-choice';
 import { AUDIENCE_RANKING, GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
 import type { IdeaCandidate } from './types';
 import type { originalAssessmentContext, originalMultiPremiseAssessmentContext } from './generation-v2';
@@ -53,7 +54,7 @@ export function editorialAssessmentRequest(input: {
   const multiPremise = Boolean(input.assessmentContext && 'premiseContexts' in input.assessmentContext);
   if (multiPremise) {
     const premiseContexts = Object.values((input.assessmentContext as ReturnType<typeof originalMultiPremiseAssessmentContext>).premiseContexts || {});
-    if (premiseContexts.some(ctx => ctx && ('groundedTakePolicy' in ctx || 'authoredVoicePolicy' in ctx || 'secondOrderAgiPolicy' in ctx || 'premiseJudgePolicy' in ctx))) {
+    if (premiseContexts.some(ctx => ctx && ('groundedTakePolicy' in ctx || 'authoredVoicePolicy' in ctx || 'secondOrderAgiPolicy' in ctx || 'premiseJudgePolicy' in ctx || 'concreteChoicePolicy' in ctx))) {
       throw new Error('mixed_editorial_policy_in_batch');
     }
   }
@@ -64,7 +65,8 @@ export function editorialAssessmentRequest(input: {
     ? (input.assessmentContext as ReturnType<typeof originalMultiPremiseAssessmentContext>).sharedContext
     : (input.assessmentContext as ReturnType<typeof originalAssessmentContext> | undefined)?.originalEditorialContext;
   const voiceInstruction = shared ? authoredVoiceInstruction(shared) : '';
-  const rubric = shared?.premiseJudgePolicy ? CONSEQUENCE_ASSESSMENT : GROUNDED_TAKE_ASSESSMENT;
+  const rubric = (shared?.premiseJudgePolicy ? CONSEQUENCE_ASSESSMENT : GROUNDED_TAKE_ASSESSMENT)
+    + (shared?.concreteChoicePolicy === CONCRETE_CHOICE_POLICY ? CHOICE_JUDGMENT : '');
   const groundedTake = shared?.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
   const agiInstruction = shared?.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_RANKING : '';
   const multiPremiseRule = multiPremise

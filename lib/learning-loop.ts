@@ -31,6 +31,7 @@ import {
 import { classifyTasteFeedbackReason } from './account-taste';
 import { isMaturePerformance, summarizeFollowerGrowth, weightedSpreadEngagement } from './performance-signals';
 import { filterLearningEvidence } from './learning-evidence';
+import { NAME_EDIT_LESSON, proposedNameEdit } from './concrete-choice';
 
 export { summarizeEditDelta };
 export type { EditDeltaSummary };
@@ -50,12 +51,18 @@ export function buildEditLearningMetadata(original: string, edited: string, topi
 
 export interface ApprovedEditExample {
   signalId: string;
+  transformation?: 'proposed_name';
   topic?: string;
   tweetId?: string;
   before: string;
   after: string;
   lesson: string;
   createdAt: string;
+}
+
+/** Keep ordinary examples intact and transfer only the naming lesson. */
+export function modelEditExample(edit: ApprovedEditExample) {
+  return edit.transformation === 'proposed_name' ? { lesson: edit.lesson } : edit;
 }
 
 /** Recover missing examples in a derived view; never rewrite the raw signal ledger. */
@@ -81,6 +88,7 @@ export function recoverEditLearningSignals(signals: LearningSignal[], tweets: Tw
     if (typeof signal.metadata?.editedLength === 'number' && signal.metadata.editedLength !== after.length) return signal;
     return { ...signal, metadata: { ...signal.metadata,
       ...buildEditLearningMetadata(before, after, child.topic || undefined),
+        ...(signal.reason && signal.reason === signal.metadata?.preferenceHint ? { recoveredAutomaticReason: true } : {}),
       acceptedEdit: signal.metadata?.acceptedEdit !== false && (child.status === 'queued' || child.status === 'posted'),
       parentTweetId: parent.id, editPairRecovered: true, editPairRecoverySource: creationPair ? 'immutable_parent_child' : 'accepted_in_place_edit',
     } };
@@ -139,7 +147,13 @@ export function selectApprovedEditExamples(signals: LearningSignal[], topic?: st
       return Boolean(newer.after && newer.after !== after);
     });
     if (superseded) return [];
-    const lesson = signal.reason || 'Match the owner’s revised judgment, detail, and rhythm.';
+    // Derive from accepted, unsuperseded pairs, including those saved before
+    // this rule shipped. Leave the raw signal and any human reason intact.
+    const nameEdit = proposedNameEdit(before, after);
+    const explicitReason = signal.reason && signal.metadata?.recoveredAutomaticReason !== true
+      && signal.reason !== signal.metadata?.preferenceHint ? signal.reason : undefined;
+    const lesson = nameEdit ? explicitReason || NAME_EDIT_LESSON
+      : signal.reason || 'Match the owner’s revised judgment, detail, and rhythm.';
     const featureLesson = [lesson, signal.metadata?.preferenceHints, signal.metadata?.editedHook,
       signal.metadata?.editedTone, signal.metadata?.editedSpecificity, signal.metadata?.editedStructure].join(' ').toLowerCase();
     const relevance = [...topicWords].filter((word) => featureLesson.includes(word)).length;
@@ -149,7 +163,8 @@ export function selectApprovedEditExamples(signals: LearningSignal[], topic?: st
     // Transferable lesson matches dominate recency. Prefer cross-topic examples
     // when relevance is close so calibration does not become premise copying.
     const score = relevance + (1 / (1 + ageDays / 14)) + (crossTopic ? 0.15 : 0);
-    return [{ signalId: signal.id, ...(sourceTopic ? { topic: sourceTopic } : {}), tweetId: signal.tweetId, before, after, lesson, createdAt: signal.createdAt, score }];
+    return [{ signalId: signal.id, ...(sourceTopic ? { topic: sourceTopic } : {}), tweetId: signal.tweetId, before, after, lesson,
+      ...(nameEdit ? { transformation: 'proposed_name' as const } : {}), createdAt: signal.createdAt, score }];
   }).sort((a, b) => b.score - a.score || Date.parse(b.createdAt) - Date.parse(a.createdAt));
   const seen = new Set<string>();
   const selected: ApprovedEditExample[] = [];
@@ -282,6 +297,10 @@ function summarizeOperatorPreferences(signals: LearningSignal[], remixPatterns: 
     // Rejections are reinterpreted from the owner's reason below. Old derived
     // hints can contradict it, e.g. "too technical" used to ask for more depth.
     if (signal.metadata?.acceptedEdit === false || isTasteRejection(signal)) continue;
+    // Use the bounded, supersession-aware edit examples for this move.
+    // A single name should never become a standing preference for numbers.
+    if (typeof signal.metadata?.originalDraft === 'string' && typeof signal.metadata.editedDraft === 'string'
+      && proposedNameEdit(signal.metadata.originalDraft, signal.metadata.editedDraft)) continue;
     for (const hint of readPreferenceHints(signal.metadata)) {
       counts[hint] = (counts[hint] || 0) + 1;
     }

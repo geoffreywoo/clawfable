@@ -1,6 +1,7 @@
 import { CONSEQUENCE_ASSESSMENT, EDITORIAL_ASSESSMENT_SCHEMA, GROUNDED_TAKE_ASSESSMENT, editorialHash, editorialPrompt, parseEditorialAssessment, type EditorialAssessment, type EditorialContext } from './editorial-contract';
 import { GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_RANKING } from './grounded-take-policy';
 import type { originalAssessmentContext } from './generation-v2';
+import { CHOICE_JUDGMENT, CONCRETE_CHOICE_POLICY } from './concrete-choice';
 
 export const EDITORIAL_BATCH_VERSION = 'independent-editorial-batch-1';
 export interface EditorialBatchItem {
@@ -29,7 +30,8 @@ export const INDEPENDENT_EDITORIAL_BATCH_INSTRUCTION = 'Each candidate has its o
 
 export function editorialBatchRequest(items: EditorialBatchItem[], model: string) {
   const empty: EditorialContext = { contentMode: 'opinion', ownerGuidance: [], supportedFacts: [], unresolvedClaims: [], voiceExamples: [], previousPremises: [] };
-  const rubric = items.every(item => item.context.originalEditorialContext.premiseJudgePolicy) ? CONSEQUENCE_ASSESSMENT : GROUNDED_TAKE_ASSESSMENT;
+  const rubric = (items.every(item => item.context.originalEditorialContext.premiseJudgePolicy) ? CONSEQUENCE_ASSESSMENT : GROUNDED_TAKE_ASSESSMENT)
+    + (items.every(item => item.context.originalEditorialContext.concreteChoicePolicy === CONCRETE_CHOICE_POLICY) ? CHOICE_JUDGMENT : '');
   const groundedTake = items.some(item => item.context.originalEditorialContext.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION);
   const agiInstruction = items.some(item => item.context.originalEditorialContext.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION)
     ? ` Only for candidates marked ${SECOND_ORDER_AGI_POLICY_VERSION}: ${SECOND_ORDER_AGI_RANKING}` : '';

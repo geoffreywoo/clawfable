@@ -13,6 +13,8 @@ import { endorsementGatedSpreadEngagement, isMaturePerformance } from './perform
 import { deriveMaturePerformanceReward } from './performance-rewards';
 import { isEditorialLearningSignal } from './learning-evidence';
 import { assessAccountTaste, assessTechnicalCredibility } from './account-taste';
+import { NAME_EDIT_LESSON, proposedNameEdit } from './concrete-choice';
+import { productNameAssertions } from './claim-evidence';
 
 export interface EditDeltaSummary {
   summary: string;
@@ -45,8 +47,8 @@ function classifyLengthDirection(original: string, edited: string): 'shorter' | 
 }
 
 export function summarizeEditDelta(original: string, edited: string): EditDeltaSummary {
-  const originalTags = extractCandidateFeatureTags(original);
-  const editedTags = extractCandidateFeatureTags(edited);
+  const originalTags = extractCandidateFeatureTags(productNameAssertions(original));
+  const editedTags = extractCandidateFeatureTags(productNameAssertions(edited));
   const originalTaste = assessAccountTaste(original, { featureTags: originalTags });
   const editedTaste = assessAccountTaste(edited, { featureTags: editedTags });
   const originalTechnical = assessTechnicalCredibility(original);
@@ -74,6 +76,11 @@ export function summarizeEditDelta(original: string, edited: string): EditDeltaS
     editedStatusTextureRisk: editedTaste.statusTextureRisk,
   };
 
+  const nameEdit = proposedNameEdit(original, edited);
+  if (nameEdit) {
+    preferenceHints.push(NAME_EDIT_LESSON);
+    metadata.editTransformation = 'proposed_name';
+  }
   const lengthDirection = classifyLengthDirection(original, edited);
   if (lengthDirection) {
     metadata.lengthDirection = lengthDirection;
@@ -123,7 +130,7 @@ export function summarizeEditDelta(original: string, edited: string): EditDeltaS
     preferenceHints.push('Operators sharpen the core claim when the original thesis feels fuzzy.');
   }
 
-  if (editedTechnical.score > originalTechnical.score + 0.12) {
+  if (!nameEdit && editedTechnical.score > originalTechnical.score + 0.12) {
     metadata.addedTechnicalCredibility = true;
     changedFeatures.push('technical_credibility');
     preferenceHints.push('Operators add harder technical anchors, mechanisms, constraints, or process details before approval.');

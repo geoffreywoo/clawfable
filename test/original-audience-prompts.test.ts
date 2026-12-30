@@ -60,6 +60,43 @@ function checkLesson(value: unknown, ownerExampleIndex: number) {
   expect(value).not.toHaveProperty('ownerExampleId');
 }
 
+describe('expressing an opinion through a specific decision', () => {
+  it('guides fresh briefs and both final comparison paths while preserving existing jobs', () => {
+    const { concreteChoicePolicy, ...prior } = legacy;
+    expect(concreteChoicePolicy).toBe('concrete-choice-1');
+    const write = (context: OriginalEditorialContext) => buildOriginalWritingPrompt({ context, idea: idea('a') });
+    const ideate = (context: OriginalEditorialContext) => buildOriginalIdeationPrompt([{ briefId: 'a', context }]);
+    expect(ideate(legacy).system).toContain('decision that would reveal it');
+    expect(write(legacy).system).toContain('one of the three drafts');
+    expect(write(legacy).system).not.toMatch(/3pm|@ketone/i);
+    expect(write(legacy).jsonSchema).toEqual(write(prior).jsonSchema);
+    for (const request of [final(legacy), final(legacy, legacy)]) {
+      expect(request.system).toContain('the specific argument from a name');
+      expect(request.system).toContain('alone earns no advantage');
+    }
+    for (const request of [write(prior), ideate(prior), final(prior), final(prior, prior)]) {
+      expect(request.system + request.prompt).not.toMatch(/concreteChoicePolicy|one of the three drafts|the specific argument from a name/);
+    }
+    expect(() => final(legacy, prior)).toThrow(/mixed_editorial_policy/);
+    const prediction: OriginalEditorialContext = { ...legacy, contentMode: 'prediction',
+      subject: { ...legacy.subject, permittedModes: ['prediction'] } };
+    expect(buildOriginalWritingPrompt({ context: prediction, idea: { ...idea('a'), contentMode: 'prediction' } }).system)
+      .not.toContain('one of the three drafts');
+  });
+
+  it('keeps the original edit on the frozen record and projects only its lesson into model requests', () => {
+    const edit = { signalId: 'private-edit-id', before: 'before-private', after: 'after-private',
+      createdAt: base.subject.observedAt, transformation: 'proposed_name' as const, lesson: 'Infer the use case.' };
+    const context = buildOriginalEditorialContext({ ...base, acceptedEdits: [edit] });
+    expect(context.acceptedEdits).toEqual([edit]);
+    for (const request of [buildOriginalIdeationPrompt([{ briefId: 'a', context }]),
+      buildOriginalWritingPrompt({ context, idea: idea('a') }), final(context), final(context, context)]) {
+      expect(request.prompt).toContain(edit.lesson);
+      expect(request.prompt).not.toMatch(/private-edit-id|before-private|after-private/);
+    }
+  });
+});
+
 describe('matched audience learning in original prompts', () => {
   it('leaves control requests byte-identical and limits the experiment to ideas and copy', () => {
     const context = frozen(0);

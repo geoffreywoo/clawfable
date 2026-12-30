@@ -5,6 +5,7 @@ import { AUTHORED_VOICE_POLICY_VERSION, authoredVoiceInstruction } from './autho
 import { AUDIENCE_IDEATION, AUDIENCE_WRITING, GROUNDED_TAKE_POLICY_VERSION, SECOND_ORDER_AGI_IDEATION,
   SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_WRITING } from './grounded-take-policy';
 import type { originalIdeaCues } from './generation-v2';
+import { CHOICE_IDEAS, CHOICE_WRITING, CONCRETE_CHOICE_POLICY } from './concrete-choice';
 
 export const ORIGINAL_PROMPT_VERSION = 'original-prompts-5';
 export const ORIGINAL_VARIANTS_PER_SUBJECT = 3;
@@ -99,6 +100,7 @@ export function originalModelContext(context: OriginalEditorialContext, options:
   return {
     author: context.author, subject: context.subject, contentMode: context.contentMode,
     ...(context.premiseJudgePolicy === 'owner-briefs-1' ? { premiseJudgePolicy: context.premiseJudgePolicy } : {}),
+    ...(context.concreteChoicePolicy === CONCRETE_CHOICE_POLICY ? { concreteChoicePolicy: context.concreteChoicePolicy } : {}),
     ...(context.ownerComparisons?.length ? {
       ownerComparisons: context.ownerComparisons.map(({ topicA, topicB, premise, wording, reason, chosenTraits }) =>
         ({ topicA, topicB, premise, wording, reason, ...(chosenTraits?.length ? {
@@ -137,7 +139,8 @@ export function originalModelContext(context: OriginalEditorialContext, options:
     ...(context.editorialSteering?.length ? { editorialSteering: context.editorialSteering.map(({ id, kind, instruction, scope, topic }) => ({ id, kind, instruction, scope, ...(topic ? { topic } : {}) })) } : {}),
     ...(context.spreadEvidence?.length ? { spreadEvidence: context.spreadEvidence.map(({ feature, shape, withShape, otherShapes }) =>
       ({ feature, shape, withShape, otherShapes })) } : {}),
-    ...(context.acceptedEdits?.length ? { acceptedEdits: context.acceptedEdits.map(({ signalId, before, after, lesson }) => ({ signalId, before, after, lesson })) } : {}),
+    ...(context.acceptedEdits?.length ? { acceptedEdits: context.acceptedEdits.map(({ signalId, before, after, lesson, transformation }) =>
+      transformation === 'proposed_name' ? { lesson } : { signalId, before, after, lesson }) } : {}),
   };
 }
 
@@ -174,6 +177,7 @@ export function buildOriginalIdeationPrompt(subjects: OriginalIdeationSubject[])
   const agiInstruction = subjects.some(subject => subject.context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION)
     ? ' ' + SECOND_ORDER_AGI_IDEATION : '';
   const spreadInstruction = (subjects.some(subject => subject.context.spreadEvidence?.length) ? ' ' + SPREAD_EVIDENCE_INSTRUCTIONS : '')
+    + (subjects.some(s => s.context.concreteChoicePolicy === CONCRETE_CHOICE_POLICY && s.context.subject.permittedModes.includes('opinion')) ? CHOICE_IDEAS : '')
     + (subjects.some(s => audienceForModel(s.context)) ? AUDIENCE_IDEATION : '')
     + (subjects.some(s => s.context.audienceLearning?.decisionTrial === 'decision-v1' && audienceForModel(s.context))
       ? ' For each brief with audienceLearning, vary the argument across the three ideas. Try a concrete transaction and identify who gets paid, a decision someone would change, or a belief whose consequences the believer would personally resist. Drop any interchangeable scarcity forecast. Let the evidence decide which of these angles fits. Preserve the author’s specific reason to care without inventing firsthand access.' : '');
@@ -202,6 +206,7 @@ export function buildOriginalWritingPrompt(input: {
   const voiceInstruction = authoredVoiceInstruction(context);
   const grounded = context.groundedTakePolicy === GROUNDED_TAKE_POLICY_VERSION;
   const agiInstruction = (context.secondOrderAgiPolicy === SECOND_ORDER_AGI_POLICY_VERSION ? ' ' + SECOND_ORDER_AGI_WRITING : '')
+    + (context.concreteChoicePolicy === CONCRETE_CHOICE_POLICY && idea.contentMode === 'opinion' ? CHOICE_WRITING : '')
     + (audienceForModel(context) ? AUDIENCE_WRITING : '')
     + (context.audienceLearning?.decisionTrial === 'decision-v1' && audienceForModel(context)
       ? ' Keep the uncomfortable implication of the selected thought. Try one compact version that opens on the decision, price, or person affected. Let the last word land without explaining the lesson. Vary openings across versions. Skip routine prediction labels and generic AI setup. Use only supplied evidence for any personal detail.' : '');
