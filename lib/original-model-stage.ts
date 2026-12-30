@@ -18,10 +18,35 @@ interface StageArtifact {
 export interface OriginalModelStageInput {
   session: GenerationJobSession;
   stage: Stage;
+  alternateReview?: boolean;
   options: OriginalModelOptions;
   spendContext: AiSpendContext;
   /** One deadline for the entire worker, normally its start time plus 240 seconds. */
   deadlineAt: number;
+}
+
+type AlternateOutcome = 'pending' | 'qualified' | 'no_eligible' | 'invalid' | 'settled_invalid';
+const alternates = (cp: Record<string, unknown>) => (cp.alternateReviews || {}) as Record<string, AlternateOutcome>;
+
+/** One prospective diagnostic per distinct request. Never infer a retry from
+ * historical calls, a reserve assessment, or the order of providers. */
+export function alternateReviewCounts(cp: Record<string, unknown>) {
+  const states = Object.values(alternates(cp));
+  const count = (state: AlternateOutcome) => states.filter(value => value === state).length;
+  return { retryUsed: states.length ? 1 : 0, alternateReviewSucceeded: count('qualified'),
+    alternateReviewFailed: count('invalid') + count('settled_invalid') + count('no_eligible'),
+    alternateReviewNoEligible: count('no_eligible'), alternateReviewSettledInvalid: count('settled_invalid'),
+    alternateReviewPending: count('pending') };
+}
+
+export async function finishAlternateReview(session: GenerationJobSession | undefined, key: string | undefined,
+  outcome: Exclude<AlternateOutcome, 'pending'>) {
+  if (!session || !key || alternates(session.job.checkpoints)[key] !== 'pending') return;
+  // A lost diagnostic leaves the attempt unconfirmed. It cannot invalidate
+  // a paid assessment or turn a provider failure into an editorial rejection.
+  await session.write(job => ({ ...job, checkpoints: { ...job.checkpoints,
+    alternateReviews: { ...alternates(job.checkpoints), [key]: outcome },
+  } })).catch(() => undefined);
 }
 
 /** Worker timing is not part of content identity; changing it cannot repurchase a completed call. */
@@ -45,7 +70,7 @@ export function originalModelRequestKey(stage: Stage, options: OriginalModelOpti
  * generateText remains the sole owner of reservations, recovery and unknown costs.
  */
 export async function runOriginalModelStage(
-  { session, stage, options, spendContext, deadlineAt }: OriginalModelStageInput,
+  { session, stage, options, spendContext, deadlineAt, alternateReview }: OriginalModelStageInput,
   dependencies: { generate?: typeof generateText; now?: () => number } = {},
 ): Promise<GenerateTextResult> {
   const key = originalModelRequestKey(stage, options);
@@ -74,7 +99,13 @@ export async function runOriginalModelStage(
     requestKey: key,
   };
   // Fence the worker before dispatch. Persistence latency consumes the same deadline.
-  await session.write(job => ({ ...job, stage }));
+  const isAlternate = alternateReview && stage === 'copy_judgment';
+  const modelCallRole = isAlternate ? 'alternate_review' : 'primary';
+  await session.write(job => {
+    const prior = alternates(job.checkpoints);
+    if (!isAlternate || prior[key]) return { ...job, stage };
+    return { ...job, stage, checkpoints: { ...job.checkpoints, alternateReviews: { ...prior, [key]: 'pending' } } };
+  });
   requireTime();
   const startedAt = now();
   const responseKey = `${key}:responses`;
@@ -97,7 +128,7 @@ export async function runOriginalModelStage(
     // Record it once, without making it a successful stage checkpoint.
     const failed: StageArtifact['call'] | null = blocker === 'copy_judgment_invalid_assessment'
       && error instanceof SettledInvalidCopyAssessmentError
-      ? { ...error.usage, requestKey: key, stage, plannedModelStack: options.modelStack, modelCallRole: 'primary',
+      ? { ...error.usage, requestKey: key, stage, plannedModelStack: options.modelStack, modelCallRole,
           provider: error.provider, succeeded: false, error: blocker }
       : null;
     await session.write(job => {
@@ -108,7 +139,7 @@ export async function runOriginalModelStage(
     throw error;
   }
   const call: StageArtifact['call'] = {
-    requestKey: key, stage, plannedModelStack: options.modelStack, modelCallRole: 'primary',
+    requestKey: key, stage, plannedModelStack: options.modelStack, modelCallRole,
     provider: result.provider, model: result.model, providerModel: result.providerModel,
     requestedProvider: result.requestedProvider, requestedModel: result.requestedModel,
     reasoningEffort: result.reasoningEffort, cachedInputTokens: result.cachedInputTokens,

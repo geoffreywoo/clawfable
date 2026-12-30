@@ -2,6 +2,15 @@ import {expect,it} from 'vitest';
 import {summarizeOriginalDelivery,originalGenerationNextAction} from '@/lib/reliable-generation-status';
 import type {GenerationJob} from '@/lib/generation-job';
 
+it('reports alternate outcomes only for measured jobs and never infers them from multiple reviews', () => {
+ const job={id:'generation-job-A',surface:'original',stageCounts:{alternateReviewSucceeded:1,alternateReviewFailed:2,
+  alternateReviewSettledInvalid:1,alternateReviewNoEligible:1,alternateReviewPending:1}};
+ const legacy={...job,id:'generation-job-B',stageCounts:{finalJudgmentCalls:3}};
+ const { stageSample }=summarizeOriginalDelivery([], [job,job,legacy] as any,null);
+ expect(stageSample.alternateReviews).toEqual({ trackedJobs:1,untrackedJobs:1,succeeded:1,failed:2,
+   settledInvalid:1,noEligible:1,pending:1 });
+});
+
 it('reports one ready original while refill waits for its actual retry',()=>{
  const now=Date.parse('2026-10-01T18:00:00Z');
  const job={status:'failed',stage:'assessment',blocker:'quality_empty',nextAttemptAt:now+1800000,expiresAt:now+3600000,checkpoints:{}} as GenerationJob;

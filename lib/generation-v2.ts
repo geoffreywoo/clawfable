@@ -16,7 +16,7 @@ import { assessSourceCopy, bindSourceCopyAssessment, SOURCE_COPY_ASSESSMENT_VERS
 import { createOriginalAssessmentReceipt, getOriginalAssessmentReceiptIssue } from './original-assessment-receipt';
 import { buildOriginalRepetitionContext, assessOriginalRepetition, compactOriginalRepetitionContext, matchesOriginalCopy, matchesRecentOriginalStory, matchesRecentOriginalSource, sameOriginalSource, hasNewOriginalDevelopment, isProactiveReturnWinner, hasRequiredReturnProof, parseOriginalRepetitionAssessment, type OriginalRepetitionComparator, type OriginalRepetitionContext } from './original-repetition';
 import { finalCopyRejectionCodes } from './final-copy-policy';
-import { originalModelRequestKey, runOriginalModelStage } from './original-model-stage';
+import { finishAlternateReview, originalModelRequestKey, runOriginalModelStage } from './original-model-stage';
 import { EDITORIAL_PRINCIPLES as DURABLE_EDITORIAL_CONTRACT, editorialAssessmentRequest, EDITORIAL_ASSESSMENT_SCHEMA, parseEditorialAssessment, candidateEditorialDecision, editorialHash, type EditorialAssessment } from './editorial-contract';
 import { blendCalibratedOutcome, criticCalibratorFeatures, extractCalibratorFeatures, predictOutcomeCalibrator, OUTCOME_CALIBRATOR_VERSION, type OutcomeCalibrator } from './outcome-calibrator';
 import { ORIGINAL_PRODUCTION_VERSION, ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_CRITIC_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD, originalEditorialPreflightBlockers, breakoutTakeRankScore, type OriginalEditorialDecision } from './original-editorial-policy';
@@ -7722,8 +7722,10 @@ export function selectContinuousTournamentWinner(pool: RankedProtocolTweet[], mo
   return { ...winner, assessmentReceipt: createOriginalAssessmentReceipt({ ...winner, agentId: receipt.agentId }, { ...receipt, tournamentComparison: comparison }) };
 }
 
+type AlternateReview = { failedCritic: AiProvider; key?: string; received?: boolean };
 async function assessContinuousGroup(eligible: DraftEvaluation[], input: GenerateTweetBatchV2Input, calls: GenerationModelCallTrace[],
-  failedCritic?: AiProvider) {
+  retry?: AlternateReview) {
+  const failedCritic = retry?.failedCritic;
   const writerProviders = [...new Set(
     eligible.map(entry => entry.draft.generationProvider).filter((provider): provider is AiProvider => Boolean(provider)),
   )];
@@ -7764,7 +7766,7 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
   const repetitionGuidance = repetitionContext ? `\nFor every candidate, return repetition: {verdict: fresh|repeat|uncertain, matchedTweetIds: [], explanation: string}. Compare its underlying judgment and consequence against repetitionContext.comparators, including paraphrases with different words. Shared topics alone are not the same take. List every supplied prior ID expressing the same core take. A new company wrapper, example, housing expense or synonym does not make the same conclusion fresh. Fresh requires no same-core matches. A repeat needs at least one matched reuseEligible proven winner. List all same-core matches: the server checks every match and its latest family publication for spacing, deleted status and queue reservations. Other returns need not themselves become viral again. The server verifies the winner’s mature measured performance and return capacity. Missing performance is not proof of virality. Otherwise mark substantive_duplicate regardless of a high editorial score. Uncertain comparison cannot authorize publication. Comparators supply no facts, experience or permission to copy wording. A returning take must still satisfy the current evidence and owner restrictions.` : '';
   const system = `${request.system}\nAssess whether each variant is worthwhile, naturally on voice and ready to publish. Return each supplied id exactly once. ${ORIGINAL_EDITORIAL_CRITIC_VERSION}.${repetitionGuidance}`;
   const requestKey = editorialHash([system, request.prompt, model]);
-  const result = await input.originalModelCall!('copy_judgment', { task: 'copy_judgment', modelStack: input.modelStack,
+  const options: GenerateTextOptions = { task: 'copy_judgment', modelStack: input.modelStack,
     ...(usesTournamentRouting() && writerProviders.length > 0 ? { modelChain: independentChain, excludeProviders: excluded } : critic ? { modelChain: [critic] } : {}),
     system, prompt: request.prompt, openAiReasoningEffort: 'medium', maxTokens: orderedEligible.length > 3 ? 8192 : 4096, timeoutMs: 90_000,
     jsonSchema: { type: 'object', additionalProperties: false, required: ['assessments'], properties: {
@@ -7779,7 +7781,10 @@ async function assessContinuousGroup(eligible: DraftEvaluation[], input: Generat
                 explanation: { type: 'string' },
               } } } : {}) } } },
     } },
-  }, calls);
+  };
+  if (retry) retry.key = originalModelRequestKey('copy_judgment', { ...options, timeoutMs: 90_000 });
+  const result = await input.originalModelCall!('copy_judgment', options, calls, retry ? 'alternate_review' : 'primary');
+  if (retry) retry.received = true;
   if (usesTournamentRouting() && excluded.includes(result.provider)) {
     throw new Error('copy_judgment_failed');
   }
@@ -7865,7 +7870,20 @@ export async function qualifyContinuousOriginalDrafts({ evaluations, input, call
       const writer = group[0].draft.generationProvider;
       if (!writer || writer === error.provider || !resolveTournamentBlindCriticTarget([writer, error.provider])) throw error;
       const retained = group.filter(entry => entry.draft.generationProvider === writer);
-      const alternate = await assessContinuousGroup(retained, input, calls, error.provider);
+      const retry: AlternateReview = { failedCritic: error.provider };
+      let alternate: DraftEvaluation[];
+      try {
+        alternate = await assessContinuousGroup(retained, input, calls, retry);
+      } catch (failure) {
+        // A timeout, unavailable budget or ambiguous charge is not evidence
+        // of an invalid review. Its pending marker can resolve on replay.
+        if (failure instanceof SettledInvalidCopyAssessmentError)
+          await finishAlternateReview(input.jobSession, retry.key, 'settled_invalid');
+        else if (retry.received && failure instanceof Error && ['malformed_output', 'copy_judgment_failed'].includes(failure.message))
+          await finishAlternateReview(input.jobSession, retry.key, 'invalid');
+        throw failure;
+      }
+      await finishAlternateReview(input.jobSession, retry.key, alternate.length ? 'qualified' : 'no_eligible');
       if (retained.length < group.length && !alternate.length) throw error;
       for (const entry of group) {
         if (entry.draft.generationProvider === writer) continue;

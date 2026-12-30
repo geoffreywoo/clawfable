@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { runOriginalModelStage, originalModelRequestKey, type OriginalModelOptions } from '@/lib/original-model-stage';
+import { alternateReviewCounts, finishAlternateReview, runOriginalModelStage, originalModelRequestKey, type OriginalModelOptions } from '@/lib/original-model-stage';
 import { claimGenerationJob, GenerationJobSession, getGenerationJob } from '@/lib/generation-job';
 import { getAiOperationalState, mutateAiOperationalState } from '@/lib/kv-storage';
 import { committedAiSpend, type AiSpendLedger } from '@/lib/ai-budget';
@@ -32,6 +32,27 @@ describe('explicit original model stages', () => {
     expect(await runOriginalModelStage({ ...args, session: recovered, deadlineAt: 0 }, { generate })).toEqual(output);
     expect(generate).toHaveBeenCalledTimes(1);
     expect(job.checkpoints[originalModelRequestKey(args.stage, options)]).toMatchObject({ result: output });
+  });
+
+  it('tracks one alternate by its original billing key, with no backfill, repurchase or inflation on resume', async () => {
+    const args = { ...await input('alternate'), stage: 'copy_judgment' as const };
+    const generate = vi.fn(async () => output);
+    await runOriginalModelStage(args, { generate });
+    await runOriginalModelStage({ ...args, alternateReview: true }, { generate });
+    const { session } = args;
+    expect(alternateReviewCounts(session.job.checkpoints).retryUsed).toBe(0);
+    const alternate = { ...args, alternateReview: true, options: { ...options, prompt: 'Review independent copy.' } };
+    const key = originalModelRequestKey(args.stage, alternate.options);
+    await runOriginalModelStage(alternate, { generate });
+    expect(session.job.checkpoints[key]).toMatchObject({ call: { requestKey: key, modelCallRole: 'alternate_review' } });
+    expect(alternateReviewCounts(session.job.checkpoints)).toMatchObject({ retryUsed: 1, alternateReviewPending: 1 });
+    await runOriginalModelStage(alternate, { generate });
+    await finishAlternateReview(session, key, 'qualified');
+    await finishAlternateReview(session, key, 'qualified');
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(alternateReviewCounts(session.job.checkpoints)).toMatchObject({
+      retryUsed: 1, alternateReviewPending: 0, alternateReviewSucceeded: 1, alternateReviewFailed: 0,
+    });
   });
 
   it('checkpoints two distinct simultaneous calls independently', async () => {

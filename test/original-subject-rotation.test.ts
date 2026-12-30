@@ -3,11 +3,28 @@ import { DEFAULT_CONTENT_STYLE } from '@/lib/content-style';
 import { BRIEF_FIRST_FAILURE_COOLDOWN_MS } from '@/lib/generation-efficiency';
 import { claimGenerationJob, GenerationJobSession, getGenerationJobRecord, type GenerationJob } from '@/lib/generation-job';
 import { buildGenerationBriefsV2, rankOriginalSubjects } from '@/lib/generation-v2';
-import { nextBriefFailures, quarantinedReturnIds, restingBrief, returnLanePause, type BriefFailure } from '@/lib/original-subject-rotation';
+import { nextBriefFailures, quarantinedReturnIds, repeatedQueueAlerts, restingBrief, returnLanePause, type BriefFailure } from '@/lib/original-subject-rotation';
 import type { AccountAnalysis, Tweet } from '@/lib/types';
 import { mutateAiOperationalState } from '@/lib/kv-storage';
 
 const now = Date.parse('2026-12-30T13:30:00Z');
+it('alerts once per repeated reference over 24 hours and excludes routine archives from rotation', () => {
+  const t = { id: '1', status: 'quarantined', type: 'original', priorWinningPostId: '42',
+    preQuarantineStatus: 'queued', quarantinedAt: new Date(now-1000).toISOString() } as Tweet;
+  const rows = [t, t, { ...t, id: '2', priorWinningPostId: 42 as any },
+    { ...t, id: '3', type: 'reply' }, { ...t, id: '4', quarantinedAt: new Date(now-86400000).toISOString() },
+    { ...t, id: '5', preQuarantineStatus: 'draft' as const },
+    { ...t, id: '6', quarantineReason: 'Superseded by operator-written child 17.' },
+    { ...t, id: '7', quarantineReason: 'Replaced by #26 after a blind same-subject comparison.' },
+    { ...t, id: '8', priorWinningPostId: '67', quarantineReason: 'Operator queue refresh: archived' }];
+  expect(quarantinedReturnIds(rows, now)).toEqual(['42']);
+  expect(repeatedQueueAlerts(rows, [], now)).toMatchObject([{ reference: 'winner:42', count: 2,
+    attempts: [{tweetId:'1'}, {tweetId:'2'}] }]);
+  const sameTopic = ['a','b'].map(id => ({ ...t, id, generationRunId:id, ideaId:id, priorWinningPostId:null, topic:'ai' }));
+  expect(repeatedQueueAlerts(sameTopic, [], now)).toEqual([]);
+  expect(repeatedQueueAlerts(sameTopic, sameTopic.map(row=>({ ...row, briefId:'shared' })) as any, now))
+    .toMatchObject([{ reference:'brief:shared', count:2 }]);
+});
 const profile = { accountHandle: 'geoffwoo', summary: 'Founder and investor.', antiGoals: [],
   topics: ['markets', 'energy', 'robotics', 'investing', 'health', 'space', 'engineering', 'startups'],
   tone: 'direct', communicationStyle: 'Be concrete.' };

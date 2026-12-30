@@ -6,6 +6,7 @@ import type {GenerationRunTrace, Tweet, IdeaCandidate, DraftCandidate} from './t
 import {editorialRejectionCodes} from './candidate-disposition';
 import {getOriginalPostDispatch} from './original-post-dispatch';
 import {generationFailureDiagnostics} from './original-queue-blocker';
+import {repeatedQueueAlerts} from './original-subject-rotation';
 import {ORIGINAL_EDITORIAL_POLICY_VERSION, ORIGINAL_EDITORIAL_QUALITY_THRESHOLD} from './original-editorial-policy';
 import {
   ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT,
@@ -26,6 +27,16 @@ export function summarizeOriginalDelivery(tweets:Tweet[], runs:GenerationRunTrac
   // idea batch, or include replies/follows in publishing conversions.
   const sample=[...new Map(runs.filter(r=>r.surface==='original' && r.id.startsWith('generation-job-')).map(r=>[r.id,r])).values()];
   const count=(key:string)=>sample.reduce((n,r)=>n+(r.stageCounts[key] || 0),0);
+  // Multiple reviewers, reserves and replays can all produce copy calls.
+  // Only attribute a retry to a job with explicit alternate outcome counters.
+  const tracked=sample.filter(r=>Number.isInteger(r.stageCounts.alternateReviewFailed));
+  const reviews=(key:string)=>tracked.reduce((sum,r)=>sum+(r.stageCounts[key] || 0),0);
+  const alternateReviews={
+    trackedJobs:tracked.length, untrackedJobs:sample.length-tracked.length,
+    succeeded:reviews('alternateReviewSucceeded'), failed:reviews('alternateReviewFailed'),
+    pending:reviews('alternateReviewPending'), noEligible:reviews('alternateReviewNoEligible'),
+    settledInvalid:reviews('alternateReviewSettledInvalid'),
+  };
   let counts={jobs:sample.length,ideas:count('ideasGenerated'),eligibleIdeas:count('ideasEligible'),selectedIdeas:count('ideasSelected'),drafts:count('draftsGenerated'),assessedDrafts:count('copyJudgeCandidates'),selectedDrafts:count('draftsSelected')};
   if (artifacts) {
     const jobs=new Set(sample.map(run=>run.id));
@@ -57,7 +68,7 @@ export function summarizeOriginalDelivery(tweets:Tweet[], runs:GenerationRunTrac
     costBasis:'Pacific-day AI commitments, including unresolved attempts, divided by same-day originals' as const,
     stageSample:{scope:artifacts ? 'retained candidates for recent durable original jobs' : 'latest checkpoint per recent durable original job',
       retentionNote:artifacts ? 'Candidate storage is bounded; this is a retained sample, not lifetime totals. Selected ideas count distinct ideas with written drafts.' : null,
-      counts,ideaEligibilityRate:ratio(counts.eligibleIdeas,counts.ideas),draftAssessmentRate:ratio(counts.assessedDrafts,counts.drafts),draftSelectionRate:ratio(counts.selectedDrafts,counts.drafts)},
+      counts,alternateReviews,ideaEligibilityRate:ratio(counts.eligibleIdeas,counts.ideas),draftAssessmentRate:ratio(counts.assessedDrafts,counts.drafts),draftSelectionRate:ratio(counts.selectedDrafts,counts.drafts)},
   };
 }
 
@@ -100,7 +111,8 @@ export async function getReliableGenerationStatus(agentId:string) {
       expiresAt: ANTIFUND_PORTFOLIO_SNAPSHOT_EXPIRES_AT,
       expired: isAntiFundPortfolioSnapshotExpired(),
     },
-    productionFlow: agentId === '13' ? {version:'continuous-original-1',stages:['subjects','ideas','drafts','assessment','queue'],maximumModelCallsPerAttempt:3,automaticRewrites:0,activeJobFlow:job?.checkpoints.originalProductionVersion || 'legacy-existing-job',editorialPolicy:ORIGINAL_EDITORIAL_POLICY_VERSION,editorialQualityThreshold:ORIGINAL_EDITORIAL_QUALITY_THRESHOLD,sourceCopyPolicy:'semantic-assessment-with-receipt',qualification:'one-shared-final-decision'} : null,
+    queueAlerts:repeatedQueueAlerts(tweets,ideas),
+    productionFlow: agentId === '13' ? {version:'continuous-original-1',stages:['subjects','ideas','drafts','assessment','queue'],maximumAlternateReviewsPerInvalidAssessment:1,automaticRewrites:0,activeJobFlow:job?.checkpoints.originalProductionVersion || 'legacy-existing-job',editorialPolicy:ORIGINAL_EDITORIAL_POLICY_VERSION,editorialQualityThreshold:ORIGINAL_EDITORIAL_QUALITY_THRESHOLD,sourceCopyPolicy:'semantic-assessment-with-receipt',qualification:'one-shared-final-decision'} : null,
     rejectionCounts:failureDiagnostics.assessedDrafts ? failureDiagnostics.assessedRejectionCounts : failureDiagnostics.hasActiveSelection ? failureDiagnostics.currentPreflightRejectionCounts : trace?.rejectionCounts || {},
     failureDiagnostics,historicalRejectionCounts:trace?.rejectionCounts || {},
     publication:dispatch?{tweetId:dispatch.tweetId,state:dispatch.state,xTweetId:dispatch.receipt?.tweetId || null,nextReconcileAt:dispatch.nextReconcileAt}:null,

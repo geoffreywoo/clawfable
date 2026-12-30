@@ -38,6 +38,10 @@ After a failed automatic return or two distinct quarantined returns in 24 hours,
 
 When the queue is empty and a post is due, the worker can start one fresh job after five minutes instead of thirty if copy review exhausted every eligible draft and reserve. The worker records the retry timestamp and can accelerate at most once per rolling hour. Provider waits, active leases, spending limits and publication checks still apply.
 
+In the authenticated briefing, inspect `autopilot.generation.queueAlerts` for two or more distinct queued originals quarantined in 24 hours against the same earlier post, brief or idea. Each alert links the affected tweet, job and draft IDs. Routine edits and operator replacements are excluded. Topic similarity alone cannot trigger an alert.
+
+The same report shows `delivery.stageSample.alternateReviews` for retained jobs with explicit counters. A successful alternate review qualified a draft. Failed reviews include settled invalid assessments and valid responses with no qualifying draft. Pending requests remain separate. These counts measure review outcomes, so use the spending ledger to track charges. Earlier jobs with no explicit counters are untracked.
+
 ## Optional owner direction
 
 The authenticated `/api/agents/[id]/editorial-steering` endpoint stores direction separately from outcome feedback and account restrictions. POST accepts `requestId`, `kind` (`topic`, `take`, `copy`), `instruction`, `scope` (`one_off`, `standing`), and optional `topic`, `ideaId`, `draftId`, `expiresAt`. Use a stable requestId when retrying an owner message. Conflicting reuse returns 409. Linked candidates must belong to the account. GET returns durable records and lifecycle status; DELETE accepts `id` and a new `requestId` and revokes direction for future jobs.

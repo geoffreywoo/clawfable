@@ -1044,7 +1044,7 @@ export interface GenerationModelCallTrace {
   requestedModel?: string | null;
   /** Stack selected by the generation branch before provider routing or fallback. */
   plannedModelStack?: GenerationModelStackId;
-  modelCallRole?: 'primary' | 'postcritic_repair';
+  modelCallRole?: 'primary' | 'postcritic_repair' | 'alternate_review';
   /** Model identifier reported by the provider, including a resolved snapshot when returned. */
   providerModel?: string | null;
   responseProgress?: GenerationResponseProgress;
