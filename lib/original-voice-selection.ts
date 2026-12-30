@@ -120,8 +120,10 @@ export function corpusVoiceReferenceRows(corpus: VoiceCorpusSnapshot | null | un
 export function selectOriginalProductionVoiceExamples(input: OriginalVoiceInputs & {
   subjectTexts: string[]; seedRotationKey?: string;
   audienceWinners?: ReadonlyMap<string, string>;
+  excludeExample?: (text: string) => boolean;
 }): OriginalVoiceExample[] {
-  const eligible = eligibleOriginalVoiceExamples(authoredReferences(input, () => true));
+  const eligible = eligibleOriginalVoiceExamples(authoredReferences(input, () => true))
+    .filter(row => !input.excludeExample?.(row.content));
   const metrics = new Map(input.references.map(row => [row.xTweetId, row]));
   const spread = (example: OriginalVoiceExample) => endorsementGatedSpreadEngagement(metrics.get(example.id)!);
   const rank = (example: OriginalVoiceExample) => createHash('sha256').update(`${input.seedRotationKey}:${example.id}`).digest('hex');

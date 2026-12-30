@@ -6,6 +6,7 @@ import { AUDIENCE_IDEATION, AUDIENCE_WRITING, GROUNDED_TAKE_POLICY_VERSION, SECO
   SECOND_ORDER_AGI_POLICY_VERSION, SECOND_ORDER_AGI_WRITING } from './grounded-take-policy';
 import type { originalIdeaCues } from './generation-v2';
 import { CHOICE_IDEAS, CHOICE_WRITING, CONCRETE_CHOICE_POLICY } from './concrete-choice';
+import { PREMISE_DISCOVERY_IDEAS, usePremiseDiscovery } from './premise-discovery';
 
 export const ORIGINAL_PROMPT_VERSION = 'original-prompts-5';
 export const ORIGINAL_VARIANTS_PER_SUBJECT = 3;
@@ -178,6 +179,7 @@ export function buildOriginalIdeationPrompt(subjects: OriginalIdeationSubject[])
     ? ' ' + SECOND_ORDER_AGI_IDEATION : '';
   const spreadInstruction = (subjects.some(subject => subject.context.spreadEvidence?.length) ? ' ' + SPREAD_EVIDENCE_INSTRUCTIONS : '')
     + (subjects.some(s => s.context.concreteChoicePolicy === CONCRETE_CHOICE_POLICY && s.context.subject.permittedModes.includes('opinion')) ? CHOICE_IDEAS : '')
+    + (usePremiseDiscovery(subjects.map(s => s.context)) ? PREMISE_DISCOVERY_IDEAS : '')
     + (subjects.some(s => audienceForModel(s.context)) ? AUDIENCE_IDEATION : '')
     + (subjects.some(s => s.context.audienceLearning?.decisionTrial === 'decision-v1' && audienceForModel(s.context))
       ? ' For each brief with audienceLearning, vary the argument across the three ideas. Try a concrete transaction and identify who gets paid, a decision someone would change, or a belief whose consequences the believer would personally resist. Drop any interchangeable scarcity forecast. Let the evidence decide which of these angles fits. Preserve the author’s specific reason to care without inventing firsthand access.' : '');

@@ -43,6 +43,7 @@ import {
 import { aiSpendContext, AiBudgetError, GEOFFREY_DAILY_AI_LIMIT_USD, GENERATION_RUN_LIMIT_USD, releaseAiCompletionHold } from './ai-budget';
 import { normalizeCandidateDisposition } from './candidate-disposition';
 import { jobFingerprint, queuedOriginalSiblingIds } from './generation-job';
+import { TopicTrialSession } from './topic-trial-session';
 import { stableResearchId } from './research-utils';
 import type { DraftCandidate, IdeaCandidate, GenerationModelCallTrace, GenerationRunTrace, SemanticBlock, SourceDocument } from './types';
 import type { RankedPublishingCandidate } from './publishing-candidate';
@@ -122,7 +123,11 @@ export async function generateOriginalProduction(input: GenerateTweetBatchV2Inpu
 
 async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Promise<RankedPublishingCandidate[]> {
   const session = input.jobSession!;
-  const startedAt = Date.now(), deadlineAt = startedAt + 240_000;
+  const trial = session instanceof TopicTrialSession ? session : undefined;
+  if (trial && (input.mode !== 'preview' || input.persistArtifacts !== false || !input.spendContext?.evaluation
+    || input.spendContext.operation !== 'evaluation' || input.queueChallenge || !trial.job.checkpoints.subjects_ready))
+    throw new Error('invalid_topic_evaluation');
+  const startedAt = Date.now(), deadlineAt = startedAt + (trial ? 680_000 : 240_000);
   const runId = session.job.id;
   const commit = process.env.VERCEL_GIT_COMMIT_SHA || '';
   const build = /^[a-f0-9]{40}$/.test(commit) ? commit.slice(0, 12) : 'unknown';
@@ -187,7 +192,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
       finalJudgmentCalls: trace.modelCalls.filter(c => c.stage === 'copy_judgment').length, ...alternateReviewCounts(session.job.checkpoints) };
     if (trace.status !== 'running') trace = finalizeTrace(trace);
     input.onArtifacts?.({ ideas, drafts }); input.onTrace?.(trace);
-    await saveGenerationRun(input.agentId, trace);
+    if (!trial) await saveGenerationRun(input.agentId, trace);
   };
   const call = async (stage: GenerationModelCallTrace['stage'], options: OriginalModelOptions, alternateReview = false) => runOriginalModelStage({
     session, stage, options, deadlineAt, alternateReview,
@@ -217,7 +222,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
       getIdeaCandidates(input.agentId, 300), getDynamicIdeaSeeds(input.agentId),
     ]));
     const [documents, stories, , recentIdeas, rawSeeds] = context;
-    const [liveTweets, blocks, knownDrafts] = await Promise.all([
+    const [liveTweets, blocks, knownDrafts] = trial ? [[], [], []] : await Promise.all([
       getTweets(input.agentId), getSemanticBlocks(input.agentId), getDraftCandidates(input.agentId, 1000),
     ]);
     const target = input.queueChallenge;
@@ -228,7 +233,8 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
     ])] };
     assessmentInput.allTweets = input.allTweets; assessmentInput.recentPosts = input.recentPosts;
     const validate = async (subjects: Subject[], selectedIdea?: IdeaCandidate) => {
-      validateOriginalSubjects(subjects, documents, await getSourceDocuments(input.agentId, 300), Date.now(), selectedIdea);
+      validateOriginalSubjects(subjects, documents, trial ? [] : await getSourceDocuments(input.agentId, 300), Date.now(), selectedIdea);
+      if (trial) return;
       const required = selectedIdea ? subjects.filter(subject => subject.id === selectedIdea.briefId) : subjects;
       const liveStories = await getStoryClusters(input.agentId, 200);
       if (required.some(subject => subject.storyClusterId && !liveStories.some(story => story.id === subject.storyClusterId && isStoryEditoriallyQualifiedV2(story) && !story.blockReason))) throw new Error('stale_evidence');
@@ -370,9 +376,9 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         [ORIGINAL_PAID_RECOVERY_KEY]: { ...recovery, excludedIdeaIds: [...excluded] } } }));
     }
     const ideationTargets = tournament
-      ? await session.checkpoint('tournament_ideation_targets', async () => resolveTournamentIdeationTargets(runId))
+      ? await session.checkpoint('tournament_ideation_targets', async () => resolveTournamentIdeationTargets(trial?.seed ?? runId))
       : [];
-    writers = tournament ? await session.checkpoint('tournament_writer_targets', async () => resolveTournamentWriterTargets(runId)) : [];
+    writers = tournament ? await session.checkpoint('tournament_writer_targets', async () => resolveTournamentWriterTargets(trial?.seed ?? runId)) : [];
     const loadRepetitionContextForAssessment = async (
       ideasForContext: IdeaCandidate[],
       subjectsForContext: Subject[],
@@ -390,7 +396,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         // Paid generation can outlive a request-scoped history read. Only
         // a new comparison checkpoint refreshes; retries reuse its bytes.
         resetReadCache();
-        const [tweets, performance] = await Promise.all([
+        const [tweets, performance] = trial ? [[], []] : await Promise.all([
           getTweets(input.agentId), loadEditorialPerformance(input.agentId),
         ]);
         const priorWinningPostIds = [...new Set(subjectsForContext.map(subject => subject.priorWinningPostId).filter((id): id is string => Boolean(id)))];
@@ -407,6 +413,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
       tournamentWriters: writers,
       hasBlindThirdPartyCritic: Boolean(tournament && resolveTournamentBlindCriticTarget(writers.map(writer => writer.provider))),
       loadSubjects: async () => {
+        if (trial) throw new Error('missing_trial_subject');
         const steering = await session.checkpoint('editorial_steering', async () => {
           if (target) return (await activeEditorialSteering(input.agentId)).filter(row => row.scope !== 'one_off');
           try { return await claimEditorialSteeringForJob(input.agentId, runId); }
@@ -595,8 +602,16 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
         if (evaluations.some(e => e.draft.rejectionCodes.includes('copy_judge_unavailable'))) throw new Error('copy_judgment_failed');
         return selected;
       },
-      persistIdeas: async values => { ideas = values.map(normalizeCandidateDisposition); await upsertIdeaCandidates(input.agentId, ideas); await record(); },
-      persistDrafts: async values => { drafts = values.map(normalizeCandidateDisposition); await upsertDraftCandidates(input.agentId, drafts); await record(); },
+      persistIdeas: async values => {
+        ideas = values.map(normalizeCandidateDisposition);
+        if (!trial) await upsertIdeaCandidates(input.agentId, ideas);
+        await record();
+      },
+      persistDrafts: async values => {
+        drafts = values.map(normalizeCandidateDisposition);
+        if (!trial) await upsertDraftCandidates(input.agentId, drafts);
+        await record();
+      },
     } });
     const selectedIdeaId = result.selected[0]?.ideaId || (session.job.checkpoints.selectedIdeas as string[] || [])[0];
     const selectedIdea = result.ideas.find(idea => idea.id === selectedIdeaId);
@@ -625,7 +640,7 @@ async function executeOriginalProduction(input: GenerateTweetBatchV2Input): Prom
     trace.selectedDraftIds = result.selected.flatMap(c => c.draftCandidateId ? [c.draftCandidateId] : []);
     trace.status = result.selected.length ? 'completed' : 'empty'; trace.outcomeCode = result.outcome;
     await record();
-    if ((session.job.checkpoints.editorial_steering as EditorialSteeringGuidance[] | undefined)?.some(row => row.scope === 'one_off')
+    if (!trial && (session.job.checkpoints.editorial_steering as EditorialSteeringGuidance[] | undefined)?.some(row => row.scope === 'one_off')
       && (result.selected.length || ['quality_empty', 'no_qualified_context'].includes(result.outcome))) {
       try {
         await completeEditorialSteeringJob(input.agentId, runId);
